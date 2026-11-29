@@ -10,12 +10,14 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
       runtimeLibs = with pkgs; [
+        libGL
         libxkbcommon
+        vulkan-loader
         wayland
-        xorg.libX11
-        xorg.libXcursor
-        xorg.libXi
-        xorg.libXrandr
+        libx11
+        libxcursor
+        libxi
+        libxrandr
       ];
       kilnCockpitGui = pkgs.rustPlatform.buildRustPackage {
         pname = "kiln-cockpit-gui";
