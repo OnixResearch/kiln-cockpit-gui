@@ -1147,9 +1147,18 @@ name = "kiln-cockpit-gui"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "kiln-ui-core",
  "serde",
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "kiln-ui-core"
+version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=cd3bde4d318e35af52a2e8df5f3326aab6ec4dfa#cd3bde4d318e35af52a2e8df5f3326aab6ec4dfa"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

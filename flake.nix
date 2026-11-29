@@ -19,11 +19,28 @@
         libxi
         libxrandr
       ];
+      importCargoLock = pkgs.rustPlatform.importCargoLock.override {
+        fetchgit = args:
+          pkgs.fetchgit (args // {
+            # OnixResearch/kiln commits .cairn/ and Nix test fixtures referencing
+            # /nix/store paths that Nix forbids inside fixed-output derivations.
+            postFetch = ''
+              rm -rf "$out/.cairn"
+              find "$out" -path "$out/crates/kiln-ui-core" -prune -o -type l -exec rm -f {} +
+              find "$out" -path "$out/crates/kiln-ui-core" -prune -o -type f -exec sed -i 's|/nix/store/|/nix/STORE/|g' {} +
+            '';
+          });
+      };
       kilnCockpitGui = pkgs.rustPlatform.buildRustPackage {
         pname = "kiln-cockpit-gui";
         version = "0.1.0";
         src = ./.;
-        cargoLock.lockFile = ./Cargo.lock;
+        cargoDeps = importCargoLock {
+          lockFile = ./Cargo.lock;
+          outputHashes = {
+            "kiln-ui-core-0.1.0" = "sha256-Xf3qgqOU+dLpa4r6K48DVK2WoZi3oK+GJu0qwbTiGuw=";
+          };
+        };
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
         buildInputs = runtimeLibs;
         postInstall = ''

@@ -14,14 +14,25 @@
 use iced::border::{self, Radius};
 use iced::widget::{button, container, progress_bar, rule, text_editor, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme, Vector};
+use kiln_ui_core::identity::{self, DARK_PALETTE, KilnIdentityPalette, KilnRgb, LIGHT_PALETTE};
+
+pub use kiln_ui_core::identity::SignalTone;
+
+/// Convert a [`KilnRgb`] from `kiln-ui-core` into an `iced::Color`.
+#[must_use]
+pub const fn from_kiln_rgb(rgb: KilnRgb) -> Color {
+    Color {
+        r: rgb.r as f32 / 255.0,
+        g: rgb.g as f32 / 255.0,
+        b: rgb.b as f32 / 255.0,
+        a: 1.0,
+    }
+}
 
 /// Convert a 24-bit RGB hex literal (`0xRRGGBB`) into an `iced::Color`.
 #[must_use]
 pub const fn hex(rgb: u32) -> Color {
-    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
-    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
-    let b = (rgb & 0xFF) as f32 / 255.0;
-    Color { r, g, b, a: 1.0 }
+    from_kiln_rgb(KilnRgb::from_hex(rgb))
 }
 
 /// Convert a 24-bit RGB hex literal with explicit alpha (`0.0..=1.0`).
@@ -33,40 +44,31 @@ pub const fn hex_alpha(rgb: u32, a: f32) -> Color {
 }
 
 /// NASA Red (PMS 179) — strictly reserved for brand mark, title rule, and active rail mark.
-pub const BRAND_RED: Color = hex(0xFC3D21);
+pub const BRAND_RED: Color = hex(identity::BRAND_RED);
 /// Brand mark kiln door (idle).
-pub const BRAND_DOOR_IDLE: Color = hex(0x0B0B0B);
+pub const BRAND_DOOR_IDLE: Color = hex(identity::BRAND_DOOR_IDLE);
 /// Brand mark kiln door (live firing work).
-pub const BRAND_DOOR_LIVE: Color = hex(0xFFC23D);
+pub const BRAND_DOOR_LIVE: Color = hex(identity::BRAND_DOOR_LIVE);
 
 /// Always-dark navigation rail tokens (`--sidebar`).
-pub const SIDEBAR_BG: Color = hex(0x000000);
+pub const SIDEBAR_BG: Color = hex(identity::SIDEBAR_BG);
 pub const SIDEBAR_SURFACE: Color = hex(0x141414);
 pub const SIDEBAR_HOVER: Color = hex(0x1D1D1D);
 pub const SIDEBAR_BORDER: Color = hex(0x262626);
-pub const SIDEBAR_FG: Color = hex(0xF0F0F0);
+pub const SIDEBAR_FG: Color = from_kiln_rgb(DARK_PALETTE.foreground);
 pub const SIDEBAR_MUTED: Color = hex(0x9A9A9A);
 
 /// Always-dark log/terminal/code editor tokens (`--editor-*`).
-pub const EDITOR_BG: Color = hex(0x050505);
-pub const EDITOR_FG: Color = hex(0xE6E6E6);
-pub const EDITOR_MUTED: Color = hex(0x9B9B9B);
-pub const EDITOR_BORDER: Color = hex(0x333333);
+pub const EDITOR_BG: Color = hex(identity::EDITOR_BG);
+pub const EDITOR_FG: Color = hex(identity::EDITOR_FG);
+pub const EDITOR_MUTED: Color = hex(identity::EDITOR_MUTED_FG);
+pub const EDITOR_BORDER: Color = from_kiln_rgb(DARK_PALETTE.border);
 
-/// Signal-light semantic tones matching `identity.css`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SignalTone {
-    Success,
-    Danger,
-    Info,
-    Warning,
-    Queued,
-}
-
-/// Complete semantic palette matching `crates/kiln-dashboard/src/render/identity.css`.
+/// Complete semantic palette sourced from `kiln_ui_core::identity`.
 #[derive(Clone, Copy, Debug)]
 pub struct KilnPalette {
     pub dark: bool,
+    identity: &'static KilnIdentityPalette,
     pub background: Color,
     pub foreground: Color,
     pub muted: Color,
@@ -81,81 +83,59 @@ pub struct KilnPalette {
     pub primary_hover: Color,
     pub primary_foreground: Color,
     pub success: Color,
-    pub success_bg: Color,
     pub danger: Color,
     pub danger_bg: Color,
     pub info: Color,
     pub info_bg: Color,
     pub warning: Color,
     pub warning_bg: Color,
-    pub queued: Color,
-    pub queued_bg: Color,
     pub shadow_color: Color,
 }
 
 impl KilnPalette {
+    #[must_use]
+    const fn from_identity(
+        dark: bool,
+        pal: &'static KilnIdentityPalette,
+        shadow_alpha: f32,
+    ) -> Self {
+        Self {
+            dark,
+            identity: pal,
+            background: from_kiln_rgb(pal.background),
+            foreground: from_kiln_rgb(pal.foreground),
+            muted: from_kiln_rgb(pal.muted),
+            muted_foreground: from_kiln_rgb(pal.muted_foreground),
+            secondary: from_kiln_rgb(pal.secondary),
+            accent: from_kiln_rgb(pal.accent),
+            list_hover: from_kiln_rgb(pal.list_hover),
+            border: from_kiln_rgb(pal.border),
+            border_emphasis: from_kiln_rgb(pal.border_emphasis),
+            frame: from_kiln_rgb(pal.frame),
+            primary: from_kiln_rgb(pal.primary),
+            primary_hover: from_kiln_rgb(pal.primary_hover),
+            primary_foreground: from_kiln_rgb(pal.primary_foreground),
+            success: from_kiln_rgb(pal.success),
+            danger: from_kiln_rgb(pal.danger),
+            danger_bg: from_kiln_rgb(pal.danger_background),
+            info: from_kiln_rgb(pal.info),
+            info_bg: from_kiln_rgb(pal.info_background),
+            warning: from_kiln_rgb(pal.warning),
+            warning_bg: from_kiln_rgb(pal.warning_background),
+            shadow_color: hex_alpha(0x000000, shadow_alpha),
+        }
+    }
+
     /// Light mode: crisp ink on white paper panels over `#ececec` canvas.
     #[must_use]
     pub const fn light() -> Self {
-        Self {
-            dark: false,
-            background: hex(0xECECEC),
-            foreground: hex(0x0B0B0B),
-            muted: hex(0xF4F4F4),
-            muted_foreground: hex(0x545454),
-            secondary: hex(0xFFFFFF),
-            accent: hex(0xE2E2E2),
-            list_hover: hex(0xF0F0F0),
-            border: hex(0xC8C8C8),
-            border_emphasis: hex(0x8A8A8A),
-            frame: hex(0x0B0B0B),
-            primary: hex(0x0B0B0B),
-            primary_hover: hex(0x333333),
-            primary_foreground: hex(0xFFFFFF),
-            success: hex(0x0B6A30),
-            success_bg: hex(0xE2F0E6),
-            danger: hex(0xB0001B),
-            danger_bg: hex(0xFBE5E8),
-            info: hex(0x0B3D91),
-            info_bg: hex(0xE4EBF7),
-            warning: hex(0x844800),
-            warning_bg: hex(0xFAEED7),
-            queued: hex(0x4F4F4F),
-            queued_bg: hex(0xEBEBEB),
-            shadow_color: hex_alpha(0x000000, 0.16),
-        }
+        Self::from_identity(false, &LIGHT_PALETTE, 0.16)
     }
 
     /// Dark mode: exact `identity.css` dark inversion (`#0a0a0a` canvas / `#121212` panels).
     #[must_use]
     pub const fn dark() -> Self {
-        Self {
-            dark: true,
-            background: hex(0x0A0A0A),
-            foreground: hex(0xF0F0F0),
-            muted: hex(0x171717),
-            muted_foreground: hex(0xA4A4A4),
-            secondary: hex(0x121212),
-            accent: hex(0x242424),
-            list_hover: hex(0x1B1B1B),
-            border: hex(0x333333),
-            border_emphasis: hex(0x5E5E5E),
-            frame: hex(0x7A7A7A),
-            primary: hex(0xF0F0F0),
-            primary_hover: hex(0xCFCFCF),
-            primary_foreground: hex(0x000000),
-            success: hex(0x6FD98A),
-            success_bg: hex(0x0D2615),
-            danger: hex(0xFF7E8A),
-            danger_bg: hex(0x360C12),
-            info: hex(0x8FB6FF),
-            info_bg: hex(0x0E1B36),
-            warning: hex(0xF2BD5C),
-            warning_bg: hex(0x2F2108),
-            queued: hex(0xC2C2C2),
-            queued_bg: hex(0x202020),
-            shadow_color: hex_alpha(0x000000, 0.72),
-        }
+        Self::from_identity(true, &DARK_PALETTE, 0.72)
     }
 
     #[must_use]
@@ -169,13 +149,8 @@ impl KilnPalette {
 
     #[must_use]
     pub const fn signal(self, tone: SignalTone) -> (Color, Color) {
-        match tone {
-            SignalTone::Success => (self.success, self.success_bg),
-            SignalTone::Danger => (self.danger, self.danger_bg),
-            SignalTone::Info => (self.info, self.info_bg),
-            SignalTone::Warning => (self.warning, self.warning_bg),
-            SignalTone::Queued => (self.queued, self.queued_bg),
-        }
+        let (fg, bg) = self.identity.signal_pair(tone);
+        (from_kiln_rgb(fg), from_kiln_rgb(bg))
     }
 
     /// Build the root `iced::Theme` so default text/background inherit exact tokens.
@@ -596,7 +571,7 @@ pub fn input_style(p: KilnPalette) -> impl Fn(&Theme, text_input::Status) -> tex
             icon: p.muted_foreground,
             placeholder: p.muted_foreground,
             value: p.foreground,
-            selection: hex_alpha(0xFFF1B3, 0.55),
+            selection: hex_alpha(LIGHT_PALETTE.code_selection.to_hex(), 0.55),
         }
     }
 }
@@ -613,7 +588,7 @@ pub fn editor_style() -> impl Fn(&Theme, text_editor::Status) -> text_editor::St
             icon: EDITOR_MUTED,
             placeholder: EDITOR_MUTED,
             value: EDITOR_FG,
-            selection: hex(0x3A3313),
+            selection: from_kiln_rgb(DARK_PALETTE.code_selection),
         }
     }
 }

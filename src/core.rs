@@ -1,33 +1,29 @@
 //! Pure functional core for `kiln-cockpit-gui`.
 //!
-//! Zero I/O, zero `iced` coupling. Owns snapshot parsing, the 30-second
-//! `CONTROL_FRESHNESS_MS` fail-closed mutation safety guard, live filtering,
-//! pending operator confirmation transitions, and Rex OSC 7501 parsing.
+//! Zero I/O, zero `iced` coupling. Delegates snapshot parsing, filter predicates,
+//! freshness constants, and Rex OSC 7501 parsing to `kiln-ui-core` while owning
+//! desktop-specific 60 FPS gauge interpolation and offline Egglog verification.
 
 use std::collections::BTreeMap;
 
+use kiln_ui_core::fleet_snapshot;
+use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
 use serde_json::Value;
 
-/// Kiln's authoritative 30-second snapshot freshness window for state mutations
-/// (matching `kiln_ui_core::safety::CONTROL_FRESHNESS_MS`).
-pub const CONTROL_FRESHNESS_MS: u64 = 30_000;
+pub use kiln_ui_core::DEFAULT_NUDGE_TEMPLATE;
+pub use kiln_ui_core::fleet_snapshot::{
+    ClaimSnapshot as ClaimRow, CockpitSection as CockpitTab, PaneSnapshot as PaneRow,
+    WorkSnapshot as WorkRow,
+};
+/// Kiln's authoritative 30-second snapshot freshness window for state mutations.
+pub use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
+
 /// Lease extension duration used by Claim Renew actions.
 pub const CLAIM_RENEW_MINUTES: u64 = 30;
 /// Default local loopback `kiln-fleet` endpoint.
 pub const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:8095";
 /// Default tailnet/production Kiln Factory console endpoint.
 pub const DEFAULT_REMOTE_URL: &str = "https://kiln.blr.dev";
-
-const OSC_7501_MAX_BYTES: usize = 4_096;
-const OSC_7501_MAX_KEY_BYTES: usize = 16;
-const OSC_7501_MAX_MSG_ENCODED: usize = 2_732;
-const OSC_7501_MAX_MSG_DECODED: usize = 2_048;
-const OSC_7501_MAX_TITLE_ENCODED: usize = 256;
-const OSC_7501_MAX_TITLE_DECODED: usize = 192;
-const OSC_7501_MAX_ID_BYTES: usize = 128;
-const OSC_7501_MAX_SEGMENT_BYTES: usize = 32;
-const OSC_7501_MAX_ID_DEPTH: usize = 8;
-const OSC_7501_MAX_RECORDS: usize = 256;
 
 /// Sample Egglog workflow-equivalence request pre-loaded into the Verifier tab.
 pub const SAMPLE_EGGLOG_WORKFLOW: &str = r#"{
@@ -53,35 +49,22 @@ pub const SAMPLE_EGGLOG_MERGE: &str = r#"{
   "candidate": { "a": 10, "b": 20 }
 }"#;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CockpitTab {
-    #[default]
-    Machines,
-    Claims,
-    Work,
-    Panes,
-    Egglog,
-}
+/// Ordered cockpit tabs paired with their desktop UI labels.
+pub const COCKPIT_TABS: [(CockpitTab, &str); 5] = [
+    (CockpitTab::Machines, "Machines"),
+    (CockpitTab::Claims, "Claims"),
+    (CockpitTab::Work, "Work Queue"),
+    (CockpitTab::Panes, "Live Panes"),
+    (CockpitTab::Egglog, "Egglog Verifier"),
+];
 
-impl CockpitTab {
-    pub const ALL: [Self; 5] = [
-        Self::Machines,
-        Self::Claims,
-        Self::Work,
-        Self::Panes,
-        Self::Egglog,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Machines => "Machines",
-            Self::Claims => "Claims",
-            Self::Work => "Work Queue",
-            Self::Panes => "Live Panes",
-            Self::Egglog => "Egglog Verifier",
-        }
-    }
+/// Return the display label for a [`CockpitTab`].
+#[must_use]
+pub fn tab_label(tab: CockpitTab) -> &'static str {
+    COCKPIT_TABS
+        .iter()
+        .find(|(candidate, _)| *candidate == tab)
+        .map_or(tab.as_str(), |(_, label)| *label)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -96,36 +79,6 @@ pub struct MachineRow {
     pub free_slots: u64,
     pub cap_slots: u64,
 }
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ClaimRow {
-    pub identity: String,
-    pub scope: String,
-    pub holder: String,
-    pub fence: u64,
-    pub purpose: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WorkRow {
-    pub repository: String,
-    pub title: String,
-    pub priority: u64,
-    pub blocked: bool,
-    pub interactive: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PaneRow {
-    pub machine: String,
-    pub pane_id: String,
-    pub title: String,
-    pub command: String,
-}
-
-/// Default nudge template pre-filled into the Attempt Steering input (never blind 1-key fire).
-pub const DEFAULT_NUDGE_TEMPLATE: &str =
-    "Status check: summarize blockers or hand off current progress.";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AttemptRow {
@@ -319,69 +272,47 @@ pub fn api_prefix(base_url: &str) -> &'static str {
 
 #[must_use]
 pub fn matches_filter(filter: &str, haystack: &str) -> bool {
-    let q = filter.trim();
-    if q.is_empty() {
-        return true;
-    }
-    haystack
-        .to_ascii_lowercase()
-        .contains(&q.to_ascii_lowercase())
+    fleet_snapshot::matches_filter(haystack, filter.trim())
 }
 
 #[must_use]
 pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
-    let Some(rows) = value.get("machines").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .map(|m| {
-            let name = m
-                .get("machine")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let health = m
-                .get("health")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let draining = m.get("draining").and_then(Value::as_bool).unwrap_or(false);
-            let pressure = m.get("pressure").and_then(Value::as_object);
-            let cpu_pct = pressure
-                .and_then(|p| p.get("cpu_permille"))
-                .and_then(Value::as_u64)
-                .map(|v| v / 10);
-            let mem_pct = pressure
-                .and_then(|p| p.get("memory_permille"))
-                .and_then(Value::as_u64)
-                .map(|v| v / 10);
-            let gpu_pct = pressure
-                .and_then(|p| p.get("gpu_permille"))
-                .and_then(Value::as_u64)
-                .map(|v| v / 10);
-            let overloaded = pressure
-                .and_then(|p| p.get("overloaded"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let (free_slots, cap_slots) = m
-                .get("slots")
-                .and_then(Value::as_object)
-                .map(|slots| {
-                    slots.values().fold((0u64, 0u64), |(f, c), entry| {
-                        let ef = entry.get("free").and_then(Value::as_u64).unwrap_or(0);
-                        let ec = entry.get("capacity").and_then(Value::as_u64).unwrap_or(0);
-                        (f.saturating_add(ef), c.saturating_add(ec))
-                    })
+    let snapshots = fleet_snapshot::parse_machines_json(&value.to_string());
+    let slot_rows: Vec<(u64, u64)> = value
+        .get("machines")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|m| m.is_object())
+                .map(|m| {
+                    m.get("slots")
+                        .and_then(Value::as_object)
+                        .map(|slots| {
+                            slots.values().fold((0u64, 0u64), |(f, c), entry| {
+                                let ef = entry.get("free").and_then(Value::as_u64).unwrap_or(0);
+                                let ec = entry.get("capacity").and_then(Value::as_u64).unwrap_or(0);
+                                (f.saturating_add(ef), c.saturating_add(ec))
+                            })
+                        })
+                        .unwrap_or((0, 0))
                 })
-                .unwrap_or((0, 0));
+                .collect()
+        })
+        .unwrap_or_default();
+
+    snapshots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let (free_slots, cap_slots) = slot_rows.get(idx).copied().unwrap_or((0, 0));
             MachineRow {
-                name,
-                health,
-                draining,
-                cpu_pct,
-                mem_pct,
-                gpu_pct,
-                overloaded,
+                name: s.name,
+                health: s.health,
+                draining: s.draining,
+                cpu_pct: s.cpu_pct,
+                mem_pct: s.mem_pct,
+                gpu_pct: s.gpu_pct,
+                overloaded: s.overloaded,
                 free_slots,
                 cap_slots,
             }
@@ -391,114 +322,17 @@ pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
 
 #[must_use]
 pub fn parse_claims_json(value: &Value) -> Vec<ClaimRow> {
-    let Some(rows) = value.get("claims").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .map(|c| {
-            let identity = c
-                .get("identity")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let scope = c
-                .pointer("/scope/target/repository")
-                .or_else(|| c.pointer("/scope/target/machine"))
-                .and_then(Value::as_str)
-                .unwrap_or("scope")
-                .to_owned();
-            let tool = c
-                .pointer("/holder/tool")
-                .and_then(Value::as_str)
-                .unwrap_or("agent");
-            let host = c
-                .pointer("/holder/host")
-                .and_then(Value::as_str)
-                .unwrap_or("host");
-            let fence = c.get("fence").and_then(Value::as_u64).unwrap_or(0);
-            let purpose = c
-                .get("purpose")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            ClaimRow {
-                identity,
-                scope,
-                holder: format!("{tool}@{host}"),
-                fence,
-                purpose,
-            }
-        })
-        .collect()
+    fleet_snapshot::parse_claims_json(&value.to_string())
 }
 
 #[must_use]
 pub fn parse_work_json(value: &Value) -> Vec<WorkRow> {
-    let mut out = Vec::new();
-    for (key, blocked) in [("ranked", false), ("blocked", true)] {
-        if let Some(rows) = value.get(key).and_then(Value::as_array) {
-            for w in rows {
-                let repository = w
-                    .get("repository")
-                    .and_then(Value::as_str)
-                    .unwrap_or("repo")
-                    .to_owned();
-                let title = w
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("(untitled)")
-                    .to_owned();
-                let priority = w.get("priority").and_then(Value::as_u64).unwrap_or(0);
-                let interactive = w
-                    .get("interactive")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                out.push(WorkRow {
-                    repository,
-                    title,
-                    priority,
-                    blocked,
-                    interactive,
-                });
-            }
-        }
-    }
-    out
+    fleet_snapshot::parse_work_json(&value.to_string())
 }
 
 #[must_use]
 pub fn parse_windows_json(machine: &str, value: &Value) -> Vec<PaneRow> {
-    let Some(rows) = value.get("windows").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .map(|w| {
-            let pane_id = w
-                .get("pane_id")
-                .or_else(|| w.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("pane")
-                .to_owned();
-            let title = w
-                .get("title")
-                .or_else(|| w.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let command = w
-                .get("command")
-                .or_else(|| w.get("current_command"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            PaneRow {
-                machine: machine.to_owned(),
-                pane_id,
-                title,
-                command,
-            }
-        })
-        .collect()
+    fleet_snapshot::parse_windows_json(machine, &value.to_string())
 }
 
 #[must_use]
@@ -706,273 +540,32 @@ pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
     out
 }
 
-/// Pure Rex OSC 7501 state extracted from captured Herdr pane text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OscState {
-    Idle,
-    Working,
-    Done,
-    Blocked,
-    Error,
-    Clear,
-}
-
-impl OscState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Working => "working",
-            Self::Done => "done",
-            Self::Blocked => "blocked",
-            Self::Error => "error",
-            Self::Clear => "clear",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OscStatusRecord {
-    pub state: OscState,
-    pub id: Option<String>,
-    pub app: Option<String>,
-    pub msg: Option<String>,
-}
-
-/// Summarize all valid OSC 7501 reports found inside a captured terminal stream.
+/// Summarize all valid OSC 7501 reports found inside a captured terminal stream
+/// using `kiln_ui_core::terminal_protocol`.
 #[must_use]
 pub fn summarize_pane_osc7501(stream: &str) -> Option<String> {
-    const PREFIX: &str = "\x1b]7501;";
-    let mut records: BTreeMap<String, (u64, OscStatusRecord)> = BTreeMap::new();
-    let mut tick = 0u64;
-    let mut saw_any = false;
-    let mut rest = stream;
-
-    while let Some(start) = rest.find(PREFIX) {
-        let after = rest.get(start + PREFIX.len()..).unwrap_or("");
-        let st_pos = after.find("\x1b\\");
-        let bel_pos = after.find('\x07');
-        let (end, advance) = match (st_pos, bel_pos) {
-            (Some(s), Some(b)) if s < b => (s, s + 2),
-            (Some(_), Some(b)) => (b, b + 1),
-            (Some(s), None) => (s, s + 2),
-            (None, Some(b)) => (b, b + 1),
-            (None, None) => break,
-        };
-        if let Some(body) = after.get(..end)
-            && PREFIX.len() + body.len() + 2 <= OSC_7501_MAX_BYTES
-            && let Some(rec) = parse_osc7501_body(body)
-        {
-            saw_any = true;
-            tick = tick.saturating_add(1);
-            if rec.state == OscState::Clear {
-                match rec.id.as_deref() {
-                    None => records.clear(),
-                    Some(target) => {
-                        let pfx = format!("{target}/");
-                        records.retain(|k, _| k != target && !k.starts_with(&pfx));
-                    }
-                }
-            } else {
-                let key = rec.id.clone().unwrap_or_default();
-                if !records.contains_key(&key)
-                    && records.len() >= OSC_7501_MAX_RECORDS
-                    && let Some(oldest) = records
-                        .iter()
-                        .min_by_key(|(_, (ts, _))| *ts)
-                        .map(|(k, _)| k.clone())
-                {
-                    records.remove(&oldest);
-                }
-                records.insert(key, (tick, rec));
-            }
-        }
-        rest = after.get(advance..).unwrap_or("");
-    }
-
-    if !saw_any {
+    let events = extract_osc7501_sequences(stream);
+    if events.is_empty() {
         return None;
     }
-    if records.is_empty() {
+    let mut store = ProgramStatusStore::default();
+    events.into_iter().for_each(|ev| store.apply(ev));
+    let active = store.active_records();
+    if active.is_empty() {
         return Some("OSC 7501: cleared".to_owned());
     }
-    let parts: Vec<String> = records
-        .values()
-        .map(|(_, rec)| {
-            let app = rec.app.as_deref().unwrap_or("agent");
-            match rec.msg.as_deref() {
-                Some(m) if !m.is_empty() => format!("{app}:{} ({m})", rec.state.as_str()),
-                _ => format!("{app}:{}", rec.state.as_str()),
+    let summary = active
+        .into_iter()
+        .map(|rec| {
+            let app = store.effective_app(rec.id.as_deref()).unwrap_or("agent");
+            match rec.msg.as_deref().filter(|m| !m.is_empty()) {
+                Some(msg) => format!("{app}:{} ({msg})", rec.state.as_str()),
+                None => format!("{app}:{}", rec.state.as_str()),
             }
         })
-        .collect();
-    Some(format!("OSC 7501: {}", parts.join(" | ")))
-}
-
-fn parse_osc7501_body(body: &str) -> Option<OscStatusRecord> {
-    if body.len() > OSC_7501_MAX_BYTES || body.trim() == "?" {
-        return None;
-    }
-    let mut state: Option<OscState> = None;
-    let mut id: Option<String> = None;
-    let mut app: Option<String> = None;
-    let mut msg: Option<String> = None;
-
-    for raw in body.split(':') {
-        let Some((rk, rv)) = raw.split_once('=') else {
-            continue;
-        };
-        let k = rk.trim();
-        let v = rv.trim();
-        if k.len() > OSC_7501_MAX_KEY_BYTES {
-            return None;
-        }
-        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_lowercase()) {
-            continue;
-        }
-        if !v.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
-        }) {
-            continue;
-        }
-        match k {
-            "state" => {
-                state = match v {
-                    "idle" => Some(OscState::Idle),
-                    "working" => Some(OscState::Working),
-                    "done" => Some(OscState::Done),
-                    "blocked" => Some(OscState::Blocked),
-                    "error" => Some(OscState::Error),
-                    "clear" => Some(OscState::Clear),
-                    _ => return None,
-                };
-            }
-            "id" => {
-                if !valid_osc_id(v) {
-                    return None;
-                }
-                id = Some(v.to_owned());
-            }
-            "app" => {
-                app = valid_osc_segment(v).then(|| v.to_owned());
-            }
-            "title" => {
-                if v.len() > OSC_7501_MAX_TITLE_ENCODED {
-                    return None;
-                }
-                let decoded = base64_decode(v)?;
-                if decoded.len() > OSC_7501_MAX_TITLE_DECODED {
-                    return None;
-                }
-                let text = String::from_utf8(decoded).ok()?;
-                if has_control_char(&text) {
-                    return None;
-                }
-            }
-            "msg" => {
-                if v.len() > OSC_7501_MAX_MSG_ENCODED {
-                    return None;
-                }
-                let decoded = base64_decode(v)?;
-                if decoded.len() > OSC_7501_MAX_MSG_DECODED {
-                    return None;
-                }
-                let text = String::from_utf8(decoded).ok()?;
-                if has_control_char(&text) {
-                    return None;
-                }
-                msg = Some(text);
-            }
-            _ => {}
-        }
-    }
-    Some(OscStatusRecord {
-        state: state?,
-        id,
-        app,
-        msg,
-    })
-}
-
-fn valid_osc_segment(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= OSC_7501_MAX_SEGMENT_BYTES
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
-}
-
-fn valid_osc_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > OSC_7501_MAX_ID_BYTES {
-        return false;
-    }
-    let mut depth = 0usize;
-    for seg in id.split('/') {
-        depth += 1;
-        if depth > OSC_7501_MAX_ID_DEPTH || !valid_osc_segment(seg) {
-            return false;
-        }
-    }
-    true
-}
-
-fn has_control_char(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c as u32, 0x00..=0x1F | 0x7F | 0x80..=0x9F))
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut pads = 0usize;
-    let mut clean = bytes.len();
-    while clean > 0 && bytes.get(clean - 1) == Some(&b'=') {
-        pads += 1;
-        clean -= 1;
-    }
-    if pads > 2 || (pads > 0 && !bytes.len().is_multiple_of(4)) || clean % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity((clean * 3) / 4);
-    let mut i = 0usize;
-    while i + 4 <= clean {
-        let v0 = b64_val(*bytes.get(i)?)?;
-        let v1 = b64_val(*bytes.get(i + 1)?)?;
-        let v2 = b64_val(*bytes.get(i + 2)?)?;
-        let v3 = b64_val(*bytes.get(i + 3)?)?;
-        out.push((v0 << 2) | (v1 >> 4));
-        out.push((v1 << 4) | (v2 >> 2));
-        out.push((v2 << 6) | v3);
-        i += 4;
-    }
-    match clean % 4 {
-        2 => {
-            let v0 = b64_val(*bytes.get(i)?)?;
-            let v1 = b64_val(*bytes.get(i + 1)?)?;
-            out.push((v0 << 2) | (v1 >> 4));
-        }
-        3 => {
-            let v0 = b64_val(*bytes.get(i)?)?;
-            let v1 = b64_val(*bytes.get(i + 1)?)?;
-            let v2 = b64_val(*bytes.get(i + 2)?)?;
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-        }
-        _ => {}
-    }
-    Some(out)
-}
-
-const fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Some(format!("OSC 7501: {summary}"))
 }
 
 #[cfg(test)]

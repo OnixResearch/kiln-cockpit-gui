@@ -25,9 +25,10 @@ use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, w
 
 use crate::client::PaneCaptureResult;
 use crate::core::{
-    CockpitSnapshot, CockpitTab, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
-    GaugeAnimator, PendingMutation, SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS,
-    check_freshness, format_plain_snapshot, matches_filter, verify_egglog_offline,
+    COCKPIT_TABS, CockpitSnapshot, CockpitTab, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE,
+    DEFAULT_REMOTE_URL, GaugeAnimator, PendingMutation, SAMPLE_EGGLOG_MERGE,
+    SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, check_freshness, format_plain_snapshot,
+    matches_filter, tab_label, verify_egglog_offline,
 };
 use crate::theme::{
     BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED, SignalTone,
@@ -206,7 +207,7 @@ impl CockpitApp {
     }
 
     fn title(&self) -> String {
-        format!("Kiln — {} ({})", self.tab.label(), self.url)
+        format!("Kiln — {} ({})", tab_label(self.tab), self.url)
     }
 
     fn theme(&self) -> Theme {
@@ -529,8 +530,8 @@ impl CockpitApp {
         ]
         .spacing(4);
 
-        for (idx, tab) in CockpitTab::ALL.iter().enumerate() {
-            let active = self.tab == *tab;
+        for (idx, &(tab, label)) in COCKPIT_TABS.iter().enumerate() {
+            let active = self.tab == tab;
             let count = match tab {
                 CockpitTab::Machines => format!("{}", self.snapshot.machines.len()),
                 CockpitTab::Claims => format!("{}", self.snapshot.claims.len()),
@@ -557,7 +558,7 @@ impl CockpitApp {
                     .font(FONT_MONO)
                     .size(11)
                     .color(if active { BRAND_RED } else { SIDEBAR_MUTED }),
-                text(tab.label().to_uppercase())
+                text(label.to_uppercase())
                     .font(if active { FONT_MONO_BOLD } else { FONT_MONO })
                     .size(11)
                     .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED }),
@@ -575,7 +576,7 @@ impl CockpitApp {
                 .style(theme::sidebar_nav_button_style(active))
                 .padding([8, 10])
                 .width(Length::Fill)
-                .on_press(Message::SelectTab(*tab));
+                .on_press(Message::SelectTab(tab));
 
             nav = nav.push(row![indicator, item_btn].align_y(Alignment::Center));
         }
