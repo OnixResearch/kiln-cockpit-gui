@@ -1,6 +1,7 @@
 //! Thin imperative HTTP + SSE client shell for `kiln-cockpit-gui`.
 
 use std::io::{BufRead, BufReader};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -13,12 +14,27 @@ use crate::core::{
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(HTTP_TIMEOUT)
-        .timeout_read(HTTP_TIMEOUT)
-        .timeout_write(HTTP_TIMEOUT)
-        .build()
+/// Persistent keep-alive HTTP/TLS connection pool (avoids per-poll TLS handshakes).
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(HTTP_TIMEOUT)
+            .timeout_read(HTTP_TIMEOUT)
+            .timeout_write(HTTP_TIMEOUT)
+            .build()
+    })
+}
+
+/// Persistent SSE agent with longer read timeout.
+fn sse_agent() -> &'static ureq::Agent {
+    static SSE_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    SSE_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(HTTP_TIMEOUT)
+            .timeout_read(Duration::from_secs(20))
+            .build()
+    })
 }
 
 #[must_use]
@@ -57,11 +73,11 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
     let client = agent();
     let prefix = api_prefix(base_url);
     let now_ms = unix_now_ms();
-    let machines_res = fetch_json(&client, &format!("{base_url}{prefix}/machines"));
-    let claims_res = fetch_json(&client, &format!("{base_url}{prefix}/claims"));
-    let work_res = fetch_json(&client, &format!("{base_url}{prefix}/work"));
-    let attempts_res = fetch_json(&client, &format!("{base_url}{prefix}/attempts"));
-    let dispatch_res = fetch_json(&client, &format!("{base_url}{prefix}/dispatch/status"));
+    let machines_res = fetch_json(client, &format!("{base_url}{prefix}/machines"));
+    let claims_res = fetch_json(client, &format!("{base_url}{prefix}/claims"));
+    let work_res = fetch_json(client, &format!("{base_url}{prefix}/work"));
+    let attempts_res = fetch_json(client, &format!("{base_url}{prefix}/attempts"));
+    let dispatch_res = fetch_json(client, &format!("{base_url}{prefix}/dispatch/status"));
 
     match machines_res {
         Ok(machines_val) => {
@@ -79,7 +95,7 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
             for m in &machines {
                 if m.health == "available"
                     && let Ok(win_val) = fetch_json(
-                        &client,
+                        client,
                         &format!("{base_url}{prefix}/machines/{}/windows", m.name),
                     )
                 {
@@ -121,12 +137,8 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
 /// Probe the live `/api/events` SSE stream on `base_url` and return `Ok(true)`
 /// once one live SSE event frame arrives (used by the SSE push listener).
 pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
-    let sse_client = ureq::AgentBuilder::new()
-        .timeout_connect(HTTP_TIMEOUT)
-        .timeout_read(Duration::from_secs(20))
-        .build();
     let url = format!("{base_url}/api/events");
-    let resp = sse_client
+    let resp = sse_agent()
         .get(&url)
         .set("Accept", "text/event-stream")
         .call()

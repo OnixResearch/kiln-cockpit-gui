@@ -219,6 +219,78 @@ impl PendingMutation {
     }
 }
 
+/// Target frame interval for 60 FPS demand-driven gauge interpolation (`16.67 ms`).
+pub const TARGET_FRAME_SECS: f32 = 1.0 / 60.0;
+/// Convergence threshold (in percentage points) below which 60 FPS animation
+/// snaps to target and yields back to 0% idle CPU.
+pub const GAUGE_SETTLE_EPSILON: f32 = 0.15;
+
+/// Pure 60 FPS exponential-ease gauge interpolator for smooth host telemetry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GaugeAnimator {
+    current: BTreeMap<String, f32>,
+    target: BTreeMap<String, f32>,
+}
+
+impl GaugeAnimator {
+    /// Update target percentages from the latest observed machine rows.
+    pub fn set_targets(&mut self, machines: &[MachineRow]) {
+        for m in machines {
+            if let Some(cpu) = m.cpu_pct {
+                self.set_metric(&format!("{}:cpu", m.name), cpu as f32);
+            }
+            if let Some(mem) = m.mem_pct {
+                self.set_metric(&format!("{}:mem", m.name), mem as f32);
+            }
+            if let Some(gpu) = m.gpu_pct {
+                self.set_metric(&format!("{}:gpu", m.name), gpu as f32);
+            }
+        }
+    }
+
+    fn set_metric(&mut self, key: &str, value: f32) {
+        let clamped = value.clamp(0.0, 100.0);
+        self.target.insert(key.to_owned(), clamped);
+        self.current.entry(key.to_owned()).or_insert(clamped);
+    }
+
+    /// Return the smoothed display percentage for `(machine, metric)`.
+    #[must_use]
+    pub fn display(&self, machine: &str, metric: &str, fallback: u64) -> f32 {
+        self.current
+            .get(&format!("{machine}:{metric}"))
+            .copied()
+            .unwrap_or(fallback as f32)
+    }
+
+    /// Returns `true` only while at least one gauge is actively easing toward
+    /// its target (so the 60 FPS frame subscription turns off completely at rest).
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.target.iter().any(|(k, tgt)| {
+            let cur = self.current.get(k).copied().unwrap_or(*tgt);
+            (tgt - cur).abs() > GAUGE_SETTLE_EPSILON
+        })
+    }
+
+    /// Advance all active gauges by `dt_secs` (clamped to `[1ms, 50ms]`).
+    pub fn step(&mut self, dt_secs: f32) {
+        let dt = dt_secs.clamp(0.001, 0.05);
+        // Smooth critically damped-feel exponential ease (~180ms settle at 60fps).
+        let alpha = 1.0 - (-14.0 * dt).exp();
+        for (k, tgt) in &self.target {
+            let cur = self.current.get(k).copied().unwrap_or(*tgt);
+            let diff = tgt - cur;
+            let next = if diff.abs() <= GAUGE_SETTLE_EPSILON {
+                *tgt
+            } else {
+                cur + diff * alpha
+            };
+            self.current.insert(k.clone(), next);
+        }
+    }
+}
+
 /// Fail-closed snapshot freshness check (`<= 30_000 ms`).
 pub fn check_freshness(observed_at_ms: u64, now_ms: u64) -> Result<u64, String> {
     if observed_at_ms == 0 {
@@ -957,5 +1029,36 @@ mod tests {
         )
         .unwrap_or_default();
         assert!(bad_merge.contains("\"counterexample\""));
+    }
+
+    #[test]
+    fn gauge_animator_eases_at_60fps_and_settles_to_zero_idle() {
+        let mut anim = GaugeAnimator::default();
+        let initial = vec![MachineRow {
+            name: "aspen3".into(),
+            cpu_pct: Some(10),
+            mem_pct: Some(50),
+            ..MachineRow::default()
+        }];
+        anim.set_targets(&initial);
+        assert!(!anim.is_animating());
+
+        let updated = vec![MachineRow {
+            name: "aspen3".into(),
+            cpu_pct: Some(80),
+            mem_pct: Some(50),
+            ..MachineRow::default()
+        }];
+        anim.set_targets(&updated);
+        assert!(anim.is_animating());
+        anim.step(TARGET_FRAME_SECS);
+        let mid = anim.display("aspen3", "cpu", 80);
+        assert!(mid > 10.0 && mid < 80.0);
+
+        for _ in 0..40 {
+            anim.step(TARGET_FRAME_SECS);
+        }
+        assert!(!anim.is_animating());
+        assert!((anim.display("aspen3", "cpu", 80) - 80.0).abs() < 0.01);
     }
 }
