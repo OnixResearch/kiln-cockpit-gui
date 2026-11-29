@@ -1,13 +1,14 @@
-//! Thin imperative HTTP client shell for `kiln-cockpit-gui`.
+//! Thin imperative HTTP + SSE client shell for `kiln-cockpit-gui`.
 
+use std::io::{BufRead, BufReader};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::core::{
     CLAIM_RENEW_MINUTES, CockpitSnapshot, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL, PendingMutation,
-    api_prefix, parse_claims_json, parse_machines_json, parse_windows_json, parse_work_json,
-    summarize_pane_osc7501,
+    api_prefix, parse_attempts_json, parse_claims_json, parse_machines_json, parse_windows_json,
+    parse_work_json, summarize_pane_osc7501,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -59,6 +60,7 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
     let machines_res = fetch_json(&client, &format!("{base_url}{prefix}/machines"));
     let claims_res = fetch_json(&client, &format!("{base_url}{prefix}/claims"));
     let work_res = fetch_json(&client, &format!("{base_url}{prefix}/work"));
+    let attempts_res = fetch_json(&client, &format!("{base_url}{prefix}/attempts"));
     let dispatch_res = fetch_json(&client, &format!("{base_url}{prefix}/dispatch/status"));
 
     match machines_res {
@@ -69,6 +71,10 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                 .map(parse_claims_json)
                 .unwrap_or_default();
             let work = work_res.as_ref().map(parse_work_json).unwrap_or_default();
+            let attempts = attempts_res
+                .as_ref()
+                .map(parse_attempts_json)
+                .unwrap_or_default();
             let mut panes = Vec::new();
             for m in &machines {
                 if m.health == "available"
@@ -92,6 +98,7 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                 machines,
                 claims,
                 work,
+                attempts,
                 panes,
                 dispatch_state,
                 error: None,
@@ -102,12 +109,47 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
             machines: Vec::new(),
             claims: Vec::new(),
             work: Vec::new(),
+            attempts: Vec::new(),
             panes: Vec::new(),
             dispatch_state: "unreachable".to_owned(),
             error: Some(err),
             observed_at_ms: 0,
         },
     }
+}
+
+/// Probe the live `/api/events` SSE stream on `base_url` and return `Ok(true)`
+/// once one live SSE event frame arrives (used by the SSE push listener).
+pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
+    let sse_client = ureq::AgentBuilder::new()
+        .timeout_connect(HTTP_TIMEOUT)
+        .timeout_read(Duration::from_secs(20))
+        .build();
+    let url = format!("{base_url}/api/events");
+    let resp = sse_client
+        .get(&url)
+        .set("Accept", "text/event-stream")
+        .call()
+        .map_err(|err| format!("SSE {url}: {err}"))?;
+    let mut reader = BufReader::new(resp.into_reader());
+    let mut line = String::new();
+    let mut event_name = "message".to_owned();
+    for _ in 0..128 {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|err| format!("SSE read: {err}"))?;
+        if n == 0 {
+            return Err("SSE stream closed".to_owned());
+        }
+        let trimmed = line.trim();
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            event_name = ev.trim().to_owned();
+        } else if trimmed.starts_with("data:") {
+            return Ok(event_name);
+        }
+    }
+    Err("SSE frame cap exceeded".to_owned())
 }
 
 pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<String, String> {
@@ -162,6 +204,27 @@ pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<St
                 "note": "released from kiln-cockpit-gui"
             }),
             format!("Released claim {scope}."),
+        ),
+        PendingMutation::PromptAttempt {
+            attempt_id,
+            agent_name,
+            message,
+        } => (
+            format!("/attempts/{attempt_id}/prompt"),
+            serde_json::json!({
+                "message": message
+            }),
+            format!("Sent prompt to {agent_name}."),
+        ),
+        PendingMutation::InterruptAttempt {
+            attempt_id,
+            agent_name,
+        } => (
+            format!("/attempts/{attempt_id}/interrupt"),
+            serde_json::json!({
+                "reason": "kiln-cockpit-gui operator interrupt"
+            }),
+            format!("Interrupted agent {agent_name}."),
         ),
     };
     let url = format!("{base_url}{prefix}{subpath}");
@@ -224,7 +287,7 @@ pub fn verify_egglog(payload_json: &str) -> Result<String, String> {
         .send_json(parsed)
         .map_err(|err| format!("POST {url}: {err}"))?;
     let out: Value = resp
-        .into_json()
+        .into_json::<Value>()
         .map_err(|err| format!("decode Egglog receipt: {err}"))?;
     serde_json::to_string_pretty(&out).map_err(|err| format!("format receipt: {err}"))
 }

@@ -1,13 +1,17 @@
 //! Native Rust `iced` desktop GUI Steering Cockpit for Kiln Factory.
 //!
 //! Thin Elm-style shell over `core` and `client`. Supports Wayland & X11 via
-//! `tiny-skia` software rendering, plus `--once` headless smoke mode.
+//! `tiny-skia` software rendering, keyboard shortcuts (`Ctrl+1..5`, `Ctrl+F`,
+//! `Ctrl+R`, `Ctrl+D`, `Esc`), SSE push updates on `https://kiln.blr.dev`,
+//! guarded Herdr attempt prompt/interrupt controls, offline + remote Egglog
+//! verification, and `--once` headless smoke mode.
 
 mod client;
 mod core;
 
 use std::time::Duration;
 
+use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
     Space, button, column, container, horizontal_space, progress_bar, row, scrollable, text,
     text_editor, text_input,
@@ -16,12 +20,16 @@ use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 
 use crate::client::PaneCaptureResult;
 use crate::core::{
-    CockpitSnapshot, CockpitTab, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL, PendingMutation,
-    SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, check_freshness, format_plain_snapshot,
-    matches_filter,
+    CockpitSnapshot, CockpitTab, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
+    PendingMutation, SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, check_freshness,
+    format_plain_snapshot, matches_filter, verify_egglog_offline,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+fn filter_input_id() -> text_input::Id {
+    text_input::Id::new("cockpit-filter-input")
+}
 
 fn main() -> iced::Result {
     let mut url_override: Option<String> = None;
@@ -38,7 +46,8 @@ fn main() -> iced::Result {
             "--help" | "-h" => {
                 println!(
                     "usage: kiln-cockpit-gui [--url URL] [--once]\n\n\
-                     Native iced desktop GUI Steering Cockpit for Kiln Factory."
+                     Native iced desktop GUI Steering Cockpit for Kiln Factory.\n\
+                     Shortcuts: Ctrl+1..5 tabs, Ctrl+F filter, Ctrl+R refresh, Ctrl+D theme, Esc cancel."
                 );
                 return Ok(());
             }
@@ -59,7 +68,7 @@ fn main() -> iced::Result {
     iced::application(CockpitApp::title, CockpitApp::update, CockpitApp::view)
         .subscription(CockpitApp::subscription)
         .theme(CockpitApp::theme)
-        .window_size((1180.0, 760.0))
+        .window_size((1220.0, 780.0))
         .run_with(move || CockpitApp::new(initial_url))
 }
 
@@ -68,6 +77,9 @@ struct CockpitApp {
     tab: CockpitTab,
     dark_mode: bool,
     filter: String,
+    nudge_text: String,
+    sse_live: bool,
+    sse_listening: bool,
     snapshot: CockpitSnapshot,
     pending: Option<PendingMutation>,
     notice: Option<String>,
@@ -82,10 +94,13 @@ enum Message {
     Tick,
     RefreshNow,
     SnapshotLoaded(CockpitSnapshot),
+    SseEventArrived(Result<String, String>),
+    KeyPressed(Key, Modifiers),
     SelectTab(CockpitTab),
     SwitchEndpoint(String),
     ToggleTheme,
     FilterChanged(String),
+    NudgeChanged(String),
     RequestMutation(PendingMutation),
     ConfirmMutation,
     CancelMutation,
@@ -94,18 +109,23 @@ enum Message {
     PaneCaptured(Result<PaneCaptureResult, String>),
     EgglogEdited(text_editor::Action),
     LoadEgglogSample(&'static str),
-    RunEgglogVerify,
+    RunEgglogRemote,
+    RunEgglogOffline,
     EgglogFinished(Result<String, String>),
 }
 
 impl CockpitApp {
     fn new(url: String) -> (Self, Task<Message>) {
         let initial_url = url.clone();
+        let start_sse = url.starts_with("https://");
         let app = Self {
-            url,
+            url: url.clone(),
             tab: CockpitTab::Machines,
             dark_mode: false,
             filter: String::new(),
+            nudge_text: DEFAULT_NUDGE_TEMPLATE.to_owned(),
+            sse_live: false,
+            sse_listening: start_sse,
             snapshot: CockpitSnapshot {
                 dispatch_state: "connecting".to_owned(),
                 ..CockpitSnapshot::default()
@@ -117,11 +137,23 @@ impl CockpitApp {
             egglog_editor: text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW),
             egglog_output: None,
         };
-        let task = Task::perform(
+        let fetch_task = Task::perform(
             async move { client::fetch_snapshot(&initial_url) },
             Message::SnapshotLoaded,
         );
-        (app, task)
+        let initial_task = if start_sse {
+            let sse_url = url;
+            Task::batch([
+                fetch_task,
+                Task::perform(
+                    async move { client::wait_next_sse_event(&sse_url) },
+                    Message::SseEventArrived,
+                ),
+            ])
+        } else {
+            fetch_task
+        };
+        (app, initial_task)
     }
 
     fn title(&self) -> String {
@@ -145,7 +177,6 @@ impl CockpitApp {
                 },
             )
         } else {
-            // NASA-1975 Kiln Instrument Paper Palette (matches identity.css)
             Theme::custom(
                 "Kiln NASA-1975".to_owned(),
                 iced::theme::Palette {
@@ -160,25 +191,116 @@ impl CockpitApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(POLL_INTERVAL).map(|_| Message::Tick)
+        Subscription::batch([
+            iced::time::every(POLL_INTERVAL).map(|_| Message::Tick),
+            keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers))),
+        ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick | Message::RefreshNow => {
-                if self.loading {
-                    return Task::none();
+                let mut tasks = Vec::new();
+                if !self.loading {
+                    self.loading = true;
+                    let url = self.url.clone();
+                    tasks.push(Task::perform(
+                        async move { client::fetch_snapshot(&url) },
+                        Message::SnapshotLoaded,
+                    ));
                 }
-                self.loading = true;
-                let url = self.url.clone();
-                Task::perform(
-                    async move { client::fetch_snapshot(&url) },
-                    Message::SnapshotLoaded,
-                )
+                if self.url.starts_with("https://") && !self.sse_listening {
+                    self.sse_listening = true;
+                    let sse_url = self.url.clone();
+                    tasks.push(Task::perform(
+                        async move { client::wait_next_sse_event(&sse_url) },
+                        Message::SseEventArrived,
+                    ));
+                }
+                Task::batch(tasks)
             }
             Message::SnapshotLoaded(snap) => {
                 self.loading = false;
                 self.snapshot = snap;
+                Task::none()
+            }
+            Message::SseEventArrived(res) => {
+                self.sse_listening = false;
+                match res {
+                    Ok(ev_name) => {
+                        self.sse_live = true;
+                        let mut tasks = Vec::new();
+                        if !self.loading {
+                            self.loading = true;
+                            let url = self.url.clone();
+                            tasks.push(Task::perform(
+                                async move { client::fetch_snapshot(&url) },
+                                Message::SnapshotLoaded,
+                            ));
+                        }
+                        if self.url.starts_with("https://") {
+                            self.sse_listening = true;
+                            let sse_url = self.url.clone();
+                            tasks.push(Task::perform(
+                                async move { client::wait_next_sse_event(&sse_url) },
+                                Message::SseEventArrived,
+                            ));
+                        }
+                        if self.notice.is_none() {
+                            self.notice = Some(format!("SSE push: {ev_name}"));
+                        }
+                        Task::batch(tasks)
+                    }
+                    Err(_) => {
+                        self.sse_live = false;
+                        Task::none()
+                    }
+                }
+            }
+            Message::KeyPressed(key, modifiers) => {
+                if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
+                    if self.pending.is_some() {
+                        self.pending = None;
+                        self.notice = Some("Operator action cancelled.".to_owned());
+                    } else if !self.filter.is_empty() {
+                        self.filter.clear();
+                        self.notice = Some("Filter cleared.".to_owned());
+                    }
+                    return Task::none();
+                }
+                if (modifiers.control() || modifiers.alt())
+                    && let Key::Character(ref ch) = key
+                {
+                    match ch.as_str() {
+                        "1" => {
+                            self.tab = CockpitTab::Machines;
+                            return Task::none();
+                        }
+                        "2" => {
+                            self.tab = CockpitTab::Claims;
+                            return Task::none();
+                        }
+                        "3" => {
+                            self.tab = CockpitTab::Work;
+                            return Task::none();
+                        }
+                        "4" => {
+                            self.tab = CockpitTab::Panes;
+                            return Task::none();
+                        }
+                        "5" => {
+                            self.tab = CockpitTab::Egglog;
+                            return Task::none();
+                        }
+                        "r" | "R" => return self.update(Message::RefreshNow),
+                        "f" | "F" => return text_input::focus(filter_input_id()),
+                        "d" | "D" => {
+                            self.dark_mode = !self.dark_mode;
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
+                }
                 Task::none()
             }
             Message::SelectTab(tab) => {
@@ -188,13 +310,24 @@ impl CockpitApp {
             Message::SwitchEndpoint(next_url) => {
                 self.url = next_url;
                 self.pending = None;
+                self.sse_live = false;
+                self.sse_listening = false;
                 self.notice = Some(format!("Switched endpoint to {}", self.url));
                 self.loading = true;
                 let url = self.url.clone();
-                Task::perform(
+                let mut tasks = vec![Task::perform(
                     async move { client::fetch_snapshot(&url) },
                     Message::SnapshotLoaded,
-                )
+                )];
+                if self.url.starts_with("https://") {
+                    self.sse_listening = true;
+                    let sse_url = self.url.clone();
+                    tasks.push(Task::perform(
+                        async move { client::wait_next_sse_event(&sse_url) },
+                        Message::SseEventArrived,
+                    ));
+                }
+                Task::batch(tasks)
             }
             Message::ToggleTheme => {
                 self.dark_mode = !self.dark_mode;
@@ -202,6 +335,10 @@ impl CockpitApp {
             }
             Message::FilterChanged(value) => {
                 self.filter = value;
+                Task::none()
+            }
+            Message::NudgeChanged(value) => {
+                self.nudge_text = value;
                 Task::none()
             }
             Message::RequestMutation(mutation) => {
@@ -273,18 +410,34 @@ impl CockpitApp {
                 self.egglog_output = None;
                 Task::none()
             }
-            Message::RunEgglogVerify => {
+            Message::RunEgglogRemote => {
                 let payload = self.egglog_editor.text();
-                self.notice = Some("Running Egglog formal verification...".to_owned());
+                self.notice =
+                    Some("Running remote Egglog proof (POST /api/verify/egglog)...".to_owned());
                 Task::perform(
                     async move { client::verify_egglog(&payload) },
                     Message::EgglogFinished,
                 )
             }
+            Message::RunEgglogOffline => {
+                let payload = self.egglog_editor.text();
+                match verify_egglog_offline(&payload) {
+                    Ok(out) => {
+                        self.notice =
+                            Some("Local offline Egglog verification complete.".to_owned());
+                        self.egglog_output = Some(out);
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Offline Egglog error: {err}"));
+                        self.egglog_output = Some(err);
+                    }
+                }
+                Task::none()
+            }
             Message::EgglogFinished(res) => {
                 match res {
                     Ok(receipt) => {
-                        self.notice = Some("Egglog proof receipt received.".to_owned());
+                        self.notice = Some("Remote Egglog proof receipt received.".to_owned());
                         self.egglog_output = Some(receipt);
                     }
                     Err(err) => {
@@ -311,7 +464,7 @@ impl CockpitApp {
                     button(text("Confirm").size(13))
                         .style(button::danger)
                         .on_press(Message::ConfirmMutation),
-                    button(text("Cancel").size(13))
+                    button(text("Cancel (Esc)").size(13))
                         .style(button::secondary)
                         .on_press(Message::CancelMutation),
                 ]
@@ -348,7 +501,13 @@ impl CockpitApp {
             CockpitTab::Egglog => self.view_egglog(),
         };
 
-        content.push(scrollable(body).height(Length::Fill)).into()
+        let footer = text("Shortcuts: Ctrl+1..5 tabs · Ctrl+F filter · Ctrl+R refresh · Ctrl+D theme · Esc cancel/clear")
+            .size(11);
+
+        content
+            .push(scrollable(body).height(Length::Fill))
+            .push(footer)
+            .into()
     }
 
     fn view_header(&self) -> Element<'_, Message> {
@@ -356,6 +515,13 @@ impl CockpitApp {
         let fresh_label = match check_freshness(self.snapshot.observed_at_ms, now_ms) {
             Ok(age_ms) => format!("FRESH {}s", age_ms / 1_000),
             Err(_) => "STALE".to_owned(),
+        };
+        let stream_label = if self.sse_live {
+            "SSE: LIVE"
+        } else if self.url.starts_with("https://") {
+            "SSE: CONNECTING"
+        } else {
+            "POLL: 2s"
         };
         let is_paused = self.snapshot.dispatch_state == "paused";
         let dispatch_btn_label = if is_paused {
@@ -369,7 +535,7 @@ impl CockpitApp {
             DEFAULT_LOCAL_URL
         };
         let switch_label = if self.url == DEFAULT_LOCAL_URL {
-            "Use kiln.blr.dev"
+            "Use kiln.blr.dev (SSE)"
         } else {
             "Use 127.0.0.1:8095"
         };
@@ -379,13 +545,15 @@ impl CockpitApp {
                 column![
                     text("KILN FACTORY STEERING COCKPIT").size(18),
                     text(format!(
-                        "{}  ·  DISPATCH: {}  ·  {}  ·  {} hosts · {} claims · {} work",
+                        "{}  ·  DISPATCH: {}  ·  {}  ·  {}  ·  {} hosts · {} claims · {} work · {} attempts",
                         self.url,
                         self.snapshot.dispatch_state.to_uppercase(),
                         fresh_label,
+                        stream_label,
                         self.snapshot.machines.len(),
                         self.snapshot.claims.len(),
                         self.snapshot.work.len(),
+                        self.snapshot.attempts.len(),
                     ))
                     .size(12),
                 ]
@@ -421,30 +589,35 @@ impl CockpitApp {
 
     fn view_nav_and_filter(&self) -> Element<'_, Message> {
         let mut tabs = row![].spacing(6);
-        for tab in CockpitTab::ALL {
+        for (idx, tab) in CockpitTab::ALL.iter().enumerate() {
             let count = match tab {
                 CockpitTab::Machines => format!(" ({})", self.snapshot.machines.len()),
                 CockpitTab::Claims => format!(" ({})", self.snapshot.claims.len()),
                 CockpitTab::Work => format!(" ({})", self.snapshot.work.len()),
-                CockpitTab::Panes => format!(" ({})", self.snapshot.panes.len()),
+                CockpitTab::Panes => format!(
+                    " ({}/{})",
+                    self.snapshot.attempts.len(),
+                    self.snapshot.panes.len()
+                ),
                 CockpitTab::Egglog => String::new(),
             };
-            let btn = button(text(format!("{}{count}", tab.label())).size(13))
-                .style(if self.tab == tab {
+            let btn = button(text(format!("[{}] {}{count}", idx + 1, tab.label())).size(13))
+                .style(if self.tab == *tab {
                     button::primary
                 } else {
                     button::secondary
                 })
-                .on_press(Message::SelectTab(tab));
+                .on_press(Message::SelectTab(*tab));
             tabs = tabs.push(btn);
         }
 
         row![
             tabs,
             horizontal_space(),
-            text_input("Filter hosts, claims, repos...", &self.filter)
+            text_input("Filter (Ctrl+F)...", &self.filter)
+                .id(filter_input_id())
                 .on_input(Message::FilterChanged)
-                .width(Length::Fixed(260.0))
+                .width(Length::Fixed(240.0))
                 .size(13),
         ]
         .spacing(12)
@@ -626,8 +799,83 @@ impl CockpitApp {
     }
 
     fn view_panes(&self) -> Element<'_, Message> {
-        let mut col = column![].spacing(10);
-        let mut count = 0usize;
+        let mut col = column![
+            text("ACTIVE DISPATCHED ATTEMPTS (PROMPT & INTERRUPT STEERING)").size(13),
+            row![
+                text("Nudge text:").size(12),
+                text_input(
+                    "Prompt message to send to selected attempt...",
+                    &self.nudge_text
+                )
+                .on_input(Message::NudgeChanged)
+                .width(Length::Fill)
+                .size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        let mut att_count = 0usize;
+        for a in &self.snapshot.attempts {
+            if !matches_filter(&self.filter, &a.repository)
+                && !matches_filter(&self.filter, &a.machine)
+                && !matches_filter(&self.filter, &a.agent_name)
+                && !matches_filter(&self.filter, &a.phase)
+            {
+                continue;
+            }
+            att_count += 1;
+            let nudge = self.nudge_text.clone();
+            col = col.push(
+                container(
+                    row![
+                        column![
+                            text(format!(
+                                "{}  ·  {}@{}  ·  {}  (fence {})",
+                                a.agent_name,
+                                a.kind,
+                                a.machine,
+                                a.phase.to_uppercase(),
+                                a.fence
+                            ))
+                            .size(13),
+                            text(&a.repository).size(12),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Send Prompt").size(12))
+                            .style(button::primary)
+                            .on_press(Message::RequestMutation(PendingMutation::PromptAttempt {
+                                attempt_id: a.attempt_id.clone(),
+                                agent_name: a.agent_name.clone(),
+                                message: nudge,
+                            })),
+                        button(text("Interrupt").size(12))
+                            .style(button::danger)
+                            .on_press(Message::RequestMutation(
+                                PendingMutation::InterruptAttempt {
+                                    attempt_id: a.attempt_id.clone(),
+                                    agent_name: a.agent_name.clone(),
+                                }
+                            )),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(container::bordered_box),
+            );
+        }
+        if att_count == 0 {
+            col = col.push(text("No matching dispatched attempts.").size(13));
+        }
+
+        col = col.push(Space::with_height(8));
+        col = col.push(text("LIVE HERDR PANES (CAPTURE + OSC 7501 STATUS PARSER)").size(13));
+
+        let mut pane_count = 0usize;
         for p in &self.snapshot.panes {
             if !matches_filter(&self.filter, &p.machine)
                 && !matches_filter(&self.filter, &p.pane_id)
@@ -636,7 +884,7 @@ impl CockpitApp {
             {
                 continue;
             }
-            count += 1;
+            pane_count += 1;
             col = col.push(
                 container(
                     row![
@@ -657,8 +905,8 @@ impl CockpitApp {
                 .style(container::bordered_box),
             );
         }
-        if count == 0 {
-            col = col.push(text("No active Herdr panes reported in kiln session.").size(14));
+        if pane_count == 0 {
+            col = col.push(text("No active Herdr panes reported in kiln session.").size(13));
         }
 
         if let Some(cap) = &self.pane_capture {
@@ -691,13 +939,16 @@ impl CockpitApp {
 
     fn view_egglog(&self) -> Element<'_, Message> {
         let controls = row![
-            button(text("Run Formal Proof (POST /api/verify/egglog)").size(13))
+            button(text("Run Remote Proof (/api/verify/egglog)").size(12))
                 .style(button::primary)
-                .on_press(Message::RunEgglogVerify),
-            button(text("Load Workflow Equivalence Sample").size(12))
+                .on_press(Message::RunEgglogRemote),
+            button(text("Run Offline Check (Local)").size(12))
+                .style(button::secondary)
+                .on_press(Message::RunEgglogOffline),
+            button(text("Workflow Sample").size(12))
                 .style(button::secondary)
                 .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_WORKFLOW)),
-            button(text("Load 4-Version Merge Sample").size(12))
+            button(text("4-Version Merge Sample").size(12))
                 .style(button::secondary)
                 .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_MERGE)),
         ]
@@ -709,7 +960,7 @@ impl CockpitApp {
             .height(Length::Fixed(220.0));
 
         let mut col = column![
-            text("EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE & 4-VERSION MERGE)").size(14),
+            text("EGGLOG FORMAL PROOF RUNNER (ONLINE E-GRAPH + OFFLINE FALLBACK)").size(14),
             controls,
             editor,
         ]

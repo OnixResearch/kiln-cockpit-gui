@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kiln Factory Steering Cockpit
+Comment=Native iced desktop GUI for Kiln Factory fleet telemetry, Herdr panes, and Egglog verification
+Exec=kiln-cockpit-gui
+Terminal=false
+Categories=Development;System;Monitor;
+Keywords=kiln;fleet;ci;egglog;herdr;

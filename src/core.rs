@@ -123,11 +123,27 @@ pub struct PaneRow {
     pub command: String,
 }
 
+/// Default nudge template pre-filled into the Attempt Steering input (never blind 1-key fire).
+pub const DEFAULT_NUDGE_TEMPLATE: &str =
+    "Status check: summarize blockers or hand off current progress.";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AttemptRow {
+    pub attempt_id: String,
+    pub repository: String,
+    pub phase: String,
+    pub machine: String,
+    pub agent_name: String,
+    pub kind: String,
+    pub fence: u64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
     pub claims: Vec<ClaimRow>,
     pub work: Vec<WorkRow>,
+    pub attempts: Vec<AttemptRow>,
     pub panes: Vec<PaneRow>,
     pub dispatch_state: String,
     pub error: Option<String>,
@@ -152,6 +168,15 @@ pub enum PendingMutation {
         identity: String,
         fence: u64,
         scope: String,
+    },
+    PromptAttempt {
+        attempt_id: String,
+        agent_name: String,
+        message: String,
+    },
+    InterruptAttempt {
+        attempt_id: String,
+        agent_name: String,
     },
 }
 
@@ -178,6 +203,17 @@ impl PendingMutation {
             }
             Self::ReleaseClaim { scope, fence, .. } => {
                 format!("RELEASE claim '{scope}' (fence {fence}) immediately?")
+            }
+            Self::PromptAttempt {
+                agent_name,
+                message,
+                ..
+            } => {
+                let preview: String = message.chars().take(60).collect();
+                format!("SEND PROMPT to '{agent_name}': \"{preview}\"?")
+            }
+            Self::InterruptAttempt { agent_name, .. } => {
+                format!("INTERRUPT active agent '{agent_name}' (sends Ctrl-C)?")
             }
         }
     }
@@ -391,6 +427,176 @@ pub fn parse_windows_json(machine: &str, value: &Value) -> Vec<PaneRow> {
             }
         })
         .collect()
+}
+
+#[must_use]
+pub fn parse_attempts_json(value: &Value) -> Vec<AttemptRow> {
+    let Some(rows) = value.get("attempts").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .map(|a| {
+            let attempt_id = a
+                .get("attempt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let repository = a
+                .get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or("repo")
+                .to_owned();
+            let phase = a
+                .get("phase")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let fence = a.get("fence").and_then(Value::as_u64).unwrap_or(0);
+            let machine = a
+                .pointer("/session/machine")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let agent_name = a
+                .pointer("/session/agent_name")
+                .and_then(Value::as_str)
+                .unwrap_or("agent")
+                .to_owned();
+            let kind = a
+                .pointer("/session/kind")
+                .and_then(Value::as_str)
+                .unwrap_or("agent")
+                .to_owned();
+            AttemptRow {
+                attempt_id,
+                repository,
+                phase,
+                machine,
+                agent_name,
+                kind,
+                fence,
+            }
+        })
+        .collect()
+}
+
+/// Pure offline workflow-equivalence & 4-version `(O, A, B, M)` semantic-merge
+/// checker so Egglog verification works even when disconnected from `kiln.blr.dev`.
+pub fn verify_egglog_offline(payload_json: &str) -> Result<String, String> {
+    let parsed: Value =
+        serde_json::from_str(payload_json).map_err(|err| format!("Invalid JSON: {err}"))?;
+    let mode = parsed.get("mode").and_then(Value::as_str).ok_or_else(|| {
+        "Missing `mode` (expected workflow_equivalence or semantic_merge)".to_owned()
+    })?;
+    match mode {
+        "workflow_equivalence" => {
+            let old = parsed
+                .get("old")
+                .ok_or_else(|| "Missing `old` workflow object".to_owned())?;
+            let new = parsed
+                .get("new")
+                .ok_or_else(|| "Missing `new` workflow object".to_owned())?;
+            let c_old = canonicalize_workflow(old);
+            let c_new = canonicalize_workflow(new);
+            let verdict = if c_old == c_new {
+                "verified"
+            } else {
+                "counterexample"
+            };
+            let receipt = serde_json::json!({
+                "engine": "local-offline-canonicalizer",
+                "mode": "workflow_equivalence",
+                "verdict": verdict,
+                "equivalent": c_old == c_new,
+                "non_claim": "Local offline structural/set-invariant equivalence check; use remote POST /api/verify/egglog for full e-graph proof receipts."
+            });
+            serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
+        }
+        "semantic_merge" => {
+            let o = parsed
+                .get("base")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "Missing object `base`".to_owned())?;
+            let a = parsed
+                .get("variant_a")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "Missing object `variant_a`".to_owned())?;
+            let b = parsed
+                .get("variant_b")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "Missing object `variant_b`".to_owned())?;
+            let m = parsed
+                .get("candidate")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "Missing object `candidate`".to_owned())?;
+            let mut keys = std::collections::BTreeSet::new();
+            for map in [o, a, b, m] {
+                for k in map.keys() {
+                    keys.insert(k.as_str());
+                }
+            }
+            let mut counterexamples = Vec::new();
+            for k in keys {
+                let (vo, va, vb, vm) = (o.get(k), a.get(k), b.get(k), m.get(k));
+                if va != vo && vb != vo && va != vb {
+                    counterexamples.push(format!(
+                        "key `{k}`: conflicting edits in variant_a and variant_b"
+                    ));
+                } else if va != vo && vm != va {
+                    counterexamples.push(format!("key `{k}`: variant_a edit dropped in candidate"));
+                } else if vb != vo && vm != vb {
+                    counterexamples.push(format!("key `{k}`: variant_b edit dropped in candidate"));
+                } else if va == vo && vb == vo && vm != vo {
+                    counterexamples.push(format!(
+                        "key `{k}`: unrequested drift introduced in candidate"
+                    ));
+                }
+            }
+            let verdict = if counterexamples.is_empty() {
+                "verified"
+            } else {
+                "counterexample"
+            };
+            let receipt = serde_json::json!({
+                "engine": "local-offline-4version-merge",
+                "mode": "semantic_merge",
+                "verdict": verdict,
+                "counterexamples": counterexamples,
+            });
+            serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unsupported mode `{other}`")),
+    }
+}
+
+fn canonicalize_workflow(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "depends_on"
+                    && let Some(arr) = v.as_array()
+                {
+                    let mut set: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    set.sort();
+                    set.dedup();
+                    out.insert(
+                        k.clone(),
+                        Value::Array(set.into_iter().map(Value::String).collect()),
+                    );
+                } else {
+                    out.insert(k.clone(), canonicalize_workflow(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_workflow).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Format a crisp headless summary for `--once` smoke mode.
@@ -736,5 +942,20 @@ mod tests {
             summarize_pane_osc7501("\x1b]7501;state=working:msg=YQpi\x1b\\"),
             None
         );
+    }
+
+    #[test]
+    fn offline_egglog_verifier_proves_equivalence_and_catches_merge_drift() {
+        let ok_wf = verify_egglog_offline(SAMPLE_EGGLOG_WORKFLOW).unwrap_or_default();
+        assert!(ok_wf.contains("\"verified\""));
+
+        let ok_merge = verify_egglog_offline(SAMPLE_EGGLOG_MERGE).unwrap_or_default();
+        assert!(ok_merge.contains("\"verified\""));
+
+        let bad_merge = verify_egglog_offline(
+            r#"{"mode":"semantic_merge","base":{"a":1},"variant_a":{"a":2},"variant_b":{"a":1},"candidate":{"a":1}}"#,
+        )
+        .unwrap_or_default();
+        assert!(bad_merge.contains("\"counterexample\""));
     }
 }
