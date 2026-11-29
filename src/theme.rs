@@ -1,0 +1,671 @@
+//! Authoritative Kiln NASA-1975 (`identity.css`) design system for `iced 0.13`.
+//!
+//! Mirrors `crates/kiln-dashboard/src/render/identity.css` and
+//! `crates/kiln-web-service/src/fleet.css` 1-to-1:
+//! - Paper & ink surfaces (`#ececec` canvas / `#ffffff` panels in light;
+//!   `#0a0a0a` / `#121212` in dark).
+//! - Always-dark pitch-black navigation rail (`#000000`) and terminal/log
+//!   panels (`#050505`).
+//! - NASA Identity Red (`#fc3d21`, PMS 179) strictly reserved for the Kiln
+//!   brand mark, `.kiln-rule` title index block, and active rail indicator.
+//! - Zero border radius (`0.0`) on every surface, card, control, meter, and
+//!   badge; hard offset shadow (`4px 4px 0`) reserved for overlays/confirmations.
+
+use iced::border::{self, Radius};
+use iced::widget::{button, container, progress_bar, rule, text_editor, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme, Vector};
+
+/// Convert a 24-bit RGB hex literal (`0xRRGGBB`) into an `iced::Color`.
+#[must_use]
+pub const fn hex(rgb: u32) -> Color {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    Color { r, g, b, a: 1.0 }
+}
+
+/// Convert a 24-bit RGB hex literal with explicit alpha (`0.0..=1.0`).
+#[must_use]
+pub const fn hex_alpha(rgb: u32, a: f32) -> Color {
+    let mut c = hex(rgb);
+    c.a = a;
+    c
+}
+
+/// NASA Red (PMS 179) — strictly reserved for brand mark, title rule, and active rail mark.
+pub const BRAND_RED: Color = hex(0xFC3D21);
+/// Brand mark kiln door (idle).
+pub const BRAND_DOOR_IDLE: Color = hex(0x0B0B0B);
+/// Brand mark kiln door (live firing work).
+pub const BRAND_DOOR_LIVE: Color = hex(0xFFC23D);
+
+/// Always-dark navigation rail tokens (`--sidebar`).
+pub const SIDEBAR_BG: Color = hex(0x000000);
+pub const SIDEBAR_SURFACE: Color = hex(0x141414);
+pub const SIDEBAR_HOVER: Color = hex(0x1D1D1D);
+pub const SIDEBAR_BORDER: Color = hex(0x262626);
+pub const SIDEBAR_FG: Color = hex(0xF0F0F0);
+pub const SIDEBAR_MUTED: Color = hex(0x9A9A9A);
+
+/// Always-dark log/terminal/code editor tokens (`--editor-*`).
+pub const EDITOR_BG: Color = hex(0x050505);
+pub const EDITOR_FG: Color = hex(0xE6E6E6);
+pub const EDITOR_MUTED: Color = hex(0x9B9B9B);
+pub const EDITOR_BORDER: Color = hex(0x333333);
+
+/// Signal-light semantic tones matching `identity.css`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalTone {
+    Success,
+    Danger,
+    Info,
+    Warning,
+    Queued,
+}
+
+/// Complete semantic palette matching `crates/kiln-dashboard/src/render/identity.css`.
+#[derive(Clone, Copy, Debug)]
+pub struct KilnPalette {
+    pub dark: bool,
+    pub background: Color,
+    pub foreground: Color,
+    pub muted: Color,
+    pub muted_foreground: Color,
+    pub secondary: Color,
+    pub accent: Color,
+    pub list_hover: Color,
+    pub border: Color,
+    pub border_emphasis: Color,
+    pub frame: Color,
+    pub primary: Color,
+    pub primary_hover: Color,
+    pub primary_foreground: Color,
+    pub success: Color,
+    pub success_bg: Color,
+    pub danger: Color,
+    pub danger_bg: Color,
+    pub info: Color,
+    pub info_bg: Color,
+    pub warning: Color,
+    pub warning_bg: Color,
+    pub queued: Color,
+    pub queued_bg: Color,
+    pub shadow_color: Color,
+}
+
+impl KilnPalette {
+    /// Light mode: crisp ink on white paper panels over `#ececec` canvas.
+    #[must_use]
+    pub const fn light() -> Self {
+        Self {
+            dark: false,
+            background: hex(0xECECEC),
+            foreground: hex(0x0B0B0B),
+            muted: hex(0xF4F4F4),
+            muted_foreground: hex(0x545454),
+            secondary: hex(0xFFFFFF),
+            accent: hex(0xE2E2E2),
+            list_hover: hex(0xF0F0F0),
+            border: hex(0xC8C8C8),
+            border_emphasis: hex(0x8A8A8A),
+            frame: hex(0x0B0B0B),
+            primary: hex(0x0B0B0B),
+            primary_hover: hex(0x333333),
+            primary_foreground: hex(0xFFFFFF),
+            success: hex(0x0B6A30),
+            success_bg: hex(0xE2F0E6),
+            danger: hex(0xB0001B),
+            danger_bg: hex(0xFBE5E8),
+            info: hex(0x0B3D91),
+            info_bg: hex(0xE4EBF7),
+            warning: hex(0x844800),
+            warning_bg: hex(0xFAEED7),
+            queued: hex(0x4F4F4F),
+            queued_bg: hex(0xEBEBEB),
+            shadow_color: hex_alpha(0x000000, 0.16),
+        }
+    }
+
+    /// Dark mode: exact `identity.css` dark inversion (`#0a0a0a` canvas / `#121212` panels).
+    #[must_use]
+    pub const fn dark() -> Self {
+        Self {
+            dark: true,
+            background: hex(0x0A0A0A),
+            foreground: hex(0xF0F0F0),
+            muted: hex(0x171717),
+            muted_foreground: hex(0xA4A4A4),
+            secondary: hex(0x121212),
+            accent: hex(0x242424),
+            list_hover: hex(0x1B1B1B),
+            border: hex(0x333333),
+            border_emphasis: hex(0x5E5E5E),
+            frame: hex(0x7A7A7A),
+            primary: hex(0xF0F0F0),
+            primary_hover: hex(0xCFCFCF),
+            primary_foreground: hex(0x000000),
+            success: hex(0x6FD98A),
+            success_bg: hex(0x0D2615),
+            danger: hex(0xFF7E8A),
+            danger_bg: hex(0x360C12),
+            info: hex(0x8FB6FF),
+            info_bg: hex(0x0E1B36),
+            warning: hex(0xF2BD5C),
+            warning_bg: hex(0x2F2108),
+            queued: hex(0xC2C2C2),
+            queued_bg: hex(0x202020),
+            shadow_color: hex_alpha(0x000000, 0.72),
+        }
+    }
+
+    #[must_use]
+    pub const fn for_mode(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+
+    #[must_use]
+    pub const fn signal(self, tone: SignalTone) -> (Color, Color) {
+        match tone {
+            SignalTone::Success => (self.success, self.success_bg),
+            SignalTone::Danger => (self.danger, self.danger_bg),
+            SignalTone::Info => (self.info, self.info_bg),
+            SignalTone::Warning => (self.warning, self.warning_bg),
+            SignalTone::Queued => (self.queued, self.queued_bg),
+        }
+    }
+
+    /// Build the root `iced::Theme` so default text/background inherit exact tokens.
+    #[must_use]
+    pub fn iced_theme(self) -> Theme {
+        Theme::custom(
+            if self.dark {
+                "Kiln Dark".to_owned()
+            } else {
+                "Kiln Paper".to_owned()
+            },
+            iced::theme::Palette {
+                background: self.background,
+                text: self.foreground,
+                primary: self.primary,
+                success: self.success,
+                danger: self.danger,
+            },
+        )
+    }
+}
+
+/// Square zero-radius border helper (`identity.css`: every radius tier is 0).
+#[must_use]
+pub fn square_border(color: Color, width: f32) -> Border {
+    Border {
+        color,
+        width,
+        radius: Radius::from(0.0),
+    }
+}
+
+/// Draw Kiln's iconic `.brand-mark` (`32×32` NASA Red square with centered arched door).
+/// Door is `#0b0b0b` ink when idle and `#ffc23d` amber when live work is running.
+pub fn brand_mark<'a, M: 'a>(firing: bool, size: f32) -> Element<'a, M> {
+    let door_w = (size * 0.375).round();
+    let door_h = (size * 0.625).round();
+    let arch_r = (door_w * 0.5).round();
+    let door_color = if firing {
+        BRAND_DOOR_LIVE
+    } else {
+        BRAND_DOOR_IDLE
+    };
+
+    let door = container(iced::widget::Space::new(
+        Length::Fixed(door_w),
+        Length::Fixed(door_h),
+    ))
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(door_color)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: border::Radius {
+                top_left: arch_r,
+                top_right: arch_r,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+        },
+        ..Default::default()
+    });
+
+    container(door)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Bottom)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(BRAND_RED)),
+            border: square_border(Color::TRANSPARENT, 0.0),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Draw Kiln's `.kiln-rule`: heavy 2px ink rule anchored left by a 40×6px NASA Red block.
+pub fn title_rule<'a, M: 'a>(p: KilnPalette) -> Element<'a, M> {
+    let red_block = container(iced::widget::Space::new(
+        Length::Fixed(40.0),
+        Length::Fixed(6.0),
+    ))
+    .style(|_theme: &Theme| container::Style {
+        background: Some(Background::Color(BRAND_RED)),
+        ..Default::default()
+    });
+
+    let ink_bar = container(iced::widget::Space::new(Length::Fill, Length::Fixed(2.0))).style(
+        move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(p.foreground)),
+            ..Default::default()
+        },
+    );
+
+    iced::widget::row![
+        red_block,
+        iced::widget::column![iced::widget::Space::with_height(4.0), ink_bar].width(Length::Fill),
+    ]
+    .align_y(Alignment::End)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Small circular signal indicator dot (used inside `.fleet-connection` live badge).
+pub fn status_dot<'a, M: 'a>(color: Color, size: f32) -> Element<'a, M> {
+    container(iced::widget::Space::new(
+        Length::Fixed(size),
+        Length::Fixed(size),
+    ))
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::from(size * 0.5),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+// ---------- Container styles ----------
+
+pub fn canvas_style(p: KilnPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.background)),
+        text_color: Some(p.foreground),
+        ..Default::default()
+    }
+}
+
+pub fn sidebar_style() -> impl Fn(&Theme) -> container::Style {
+    |_theme| container::Style {
+        background: Some(Background::Color(SIDEBAR_BG)),
+        text_color: Some(SIDEBAR_FG),
+        border: Border {
+            color: SIDEBAR_BORDER,
+            width: 0.0,
+            radius: Radius::from(0.0),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn framed_panel_style(p: KilnPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.secondary)),
+        text_color: Some(p.foreground),
+        border: square_border(p.frame, 1.0),
+        ..Default::default()
+    }
+}
+
+pub fn table_head_style(p: KilnPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.muted)),
+        text_color: Some(p.muted_foreground),
+        border: square_border(Color::TRANSPARENT, 0.0),
+        ..Default::default()
+    }
+}
+
+pub fn signal_badge_style(
+    p: KilnPalette,
+    tone: SignalTone,
+) -> impl Fn(&Theme) -> container::Style {
+    let (fg, bg) = p.signal(tone);
+    move |_theme| container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(fg),
+        border: square_border(fg, 1.0),
+        ..Default::default()
+    }
+}
+
+pub fn connection_pill_style(
+    p: KilnPalette,
+    live: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    let fg = if live { p.success } else { p.danger };
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.secondary)),
+        text_color: Some(fg),
+        border: square_border(p.border_emphasis, 1.0),
+        ..Default::default()
+    }
+}
+
+pub fn confirm_banner_style(p: KilnPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.warning_bg)),
+        text_color: Some(p.warning),
+        border: square_border(p.warning, 1.0),
+        shadow: Shadow {
+            color: p.shadow_color,
+            offset: Vector::new(4.0, 4.0),
+            blur_radius: 0.0,
+        },
+    }
+}
+
+pub fn error_banner_style(p: KilnPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.danger_bg)),
+        text_color: Some(p.danger),
+        border: square_border(p.danger, 1.0),
+        ..Default::default()
+    }
+}
+
+pub fn notice_banner_style(p: KilnPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(p.info_bg)),
+        text_color: Some(p.info),
+        border: square_border(p.info, 1.0),
+        ..Default::default()
+    }
+}
+
+pub fn terminal_panel_style() -> impl Fn(&Theme) -> container::Style {
+    |_theme| container::Style {
+        background: Some(Background::Color(EDITOR_BG)),
+        text_color: Some(EDITOR_FG),
+        border: square_border(EDITOR_BORDER, 1.0),
+        ..Default::default()
+    }
+}
+
+// ---------- Rule styles ----------
+
+pub fn hairline_rule_style(p: KilnPalette) -> impl Fn(&Theme) -> rule::Style {
+    move |_theme| rule::Style {
+        color: p.border,
+        width: 1,
+        radius: Radius::from(0.0),
+        fill_mode: rule::FillMode::Full,
+    }
+}
+
+pub fn sidebar_rule_style() -> impl Fn(&Theme) -> rule::Style {
+    |_theme| rule::Style {
+        color: SIDEBAR_BORDER,
+        width: 1,
+        radius: Radius::from(0.0),
+        fill_mode: rule::FillMode::Full,
+    }
+}
+
+// ---------- Button styles ----------
+
+/// Solid ink primary action (`--primary` / `--primary-foreground`, square 0 radius).
+pub fn primary_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => p.primary_hover,
+            _ => p.primary,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.primary_foreground,
+            border: square_border(p.primary, 1.0),
+            ..Default::default()
+        }
+    }
+}
+
+/// Unified primary/secondary button selector (avoids distinct opaque `impl Fn` types).
+pub fn action_button_style(
+    p: KilnPalette,
+    primary: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        if primary {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => p.primary_hover,
+                _ => p.primary,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: p.primary_foreground,
+                border: square_border(p.primary, 1.0),
+                ..Default::default()
+            }
+        } else {
+            let bg = match status {
+                button::Status::Hovered => p.muted,
+                button::Status::Pressed => p.accent,
+                _ => p.secondary,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: p.foreground,
+                border: square_border(p.frame, 1.0),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+/// Paper secondary action (`--secondary` with 1px `--frame` border).
+pub fn secondary_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered => p.muted,
+            button::Status::Pressed => p.accent,
+            _ => p.secondary,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.foreground,
+            border: square_border(p.frame, 1.0),
+            ..Default::default()
+        }
+    }
+}
+
+/// Signal-crimson destructive action (`--danger` on `--danger-background`).
+pub fn danger_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, fg) = match status {
+            button::Status::Hovered | button::Status::Pressed => (p.danger, p.primary_foreground),
+            _ => (p.danger_bg, p.danger),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: square_border(p.danger, 1.0),
+            ..Default::default()
+        }
+    }
+}
+
+/// Subtle ghost button (samples / secondary toggles).
+pub fn ghost_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered => Some(Background::Color(p.list_hover)),
+            button::Status::Pressed => Some(Background::Color(p.accent)),
+            _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: p.muted_foreground,
+            border: square_border(p.border, 1.0),
+            ..Default::default()
+        }
+    }
+}
+
+/// Pitch-black sidebar navigation item (`active` highlights `#141414` + `#f0f0f0`).
+pub fn sidebar_nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if active {
+            Some(Background::Color(SIDEBAR_SURFACE))
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(Background::Color(SIDEBAR_HOVER))
+                }
+                _ => None,
+            }
+        };
+        button::Style {
+            background: bg,
+            text_color: if active { SIDEBAR_FG } else { SIDEBAR_MUTED },
+            border: square_border(Color::TRANSPARENT, 0.0),
+            ..Default::default()
+        }
+    }
+}
+
+/// Pitch-black sidebar utility control (endpoint toggle, sync, paper/ink switch).
+pub fn sidebar_control_button_style() -> impl Fn(&Theme, button::Status) -> button::Style {
+    |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => SIDEBAR_HOVER,
+            _ => SIDEBAR_SURFACE,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: SIDEBAR_FG,
+            border: square_border(SIDEBAR_BORDER, 1.0),
+            ..Default::default()
+        }
+    }
+}
+
+// ---------- Progress bar / telemetry meter ----------
+
+/// Flat square `.fleet-mix-bar` style: `--foreground` ink normally, `--warning` >= 75%, `--danger` >= 90%.
+pub fn meter_bar_style(p: KilnPalette, pct: f32) -> impl Fn(&Theme) -> progress_bar::Style {
+    let fill = if pct >= 90.0 {
+        p.danger
+    } else if pct >= 75.0 {
+        p.warning
+    } else {
+        p.foreground
+    };
+    move |_theme| progress_bar::Style {
+        background: Background::Color(p.muted),
+        bar: Background::Color(fill),
+        border: square_border(p.border_emphasis, 1.0),
+    }
+}
+
+// ---------- Inputs & Editor ----------
+
+pub fn input_style(p: KilnPalette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_theme, status| {
+        let border_color = match status {
+            text_input::Status::Focused => p.foreground,
+            text_input::Status::Hovered => p.frame,
+            _ => p.border_emphasis,
+        };
+        text_input::Style {
+            background: Background::Color(p.secondary),
+            border: square_border(border_color, 1.0),
+            icon: p.muted_foreground,
+            placeholder: p.muted_foreground,
+            value: p.foreground,
+            selection: hex_alpha(0xFFF1B3, 0.55),
+        }
+    }
+}
+
+pub fn editor_style() -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    |_theme, status| {
+        let border_color = match status {
+            text_editor::Status::Focused => SIDEBAR_FG,
+            _ => EDITOR_BORDER,
+        };
+        text_editor::Style {
+            background: Background::Color(EDITOR_BG),
+            border: square_border(border_color, 1.0),
+            icon: EDITOR_MUTED,
+            placeholder: EDITOR_MUTED,
+            value: EDITOR_FG,
+            selection: hex(0x3A3313),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color) -> f32 {
+        fn channel(v: f32) -> f32 {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let l1 = relative_luminance(a);
+        let l2 = relative_luminance(b);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn identity_palettes_meet_wcag_aa_contrast_and_square_geometry() {
+        for p in [KilnPalette::light(), KilnPalette::dark()] {
+            assert!(contrast_ratio(p.foreground, p.secondary) >= 12.0);
+            assert!(contrast_ratio(p.muted_foreground, p.secondary) >= 4.5);
+            assert!(contrast_ratio(p.primary_foreground, p.primary) >= 12.0);
+            for tone in [
+                SignalTone::Success,
+                SignalTone::Danger,
+                SignalTone::Info,
+                SignalTone::Warning,
+                SignalTone::Queued,
+            ] {
+                let (fg, bg) = p.signal(tone);
+                assert!(
+                    contrast_ratio(fg, bg) >= 4.5,
+                    "tone {tone:?} failed 4.5:1 contrast in dark={}",
+                    p.dark
+                );
+                // NASA identity red is never used as a status tone.
+                assert_ne!(fg, BRAND_RED);
+                assert_ne!(bg, BRAND_RED);
+            }
+        }
+        // Square geometry: border radius is strictly 0.
+        let b = square_border(BRAND_RED, 1.0);
+        assert_eq!(b.radius, Radius::from(0.0));
+    }
+}

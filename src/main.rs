@@ -10,16 +10,18 @@
 
 mod client;
 mod core;
+mod theme;
 
 use std::time::{Duration, Instant};
 
+use iced::font::{Family, Weight};
 use iced::futures::channel::oneshot;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
     Space, button, column, container, horizontal_rule, horizontal_space, progress_bar, row,
-    scrollable, text, text_editor, text_input,
+    scrollable, text, text_editor, text_input, vertical_rule,
 };
-use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, window};
+use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, window};
 
 use crate::client::PaneCaptureResult;
 use crate::core::{
@@ -27,8 +29,26 @@ use crate::core::{
     GaugeAnimator, PendingMutation, SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS,
     check_freshness, format_plain_snapshot, matches_filter, verify_egglog_offline,
 };
+use crate::theme::{
+    BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED, SignalTone,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+const FONT_MONO: Font = Font::MONOSPACE;
+const FONT_MONO_BOLD: Font = Font {
+    family: Family::Monospace,
+    weight: Weight::Bold,
+    ..Font::MONOSPACE
+};
+const FONT_SANS_BOLD: Font = Font {
+    weight: Weight::Bold,
+    ..Font::DEFAULT
+};
+const FONT_SANS_SEMI: Font = Font {
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
 
 fn filter_input_id() -> text_input::Id {
     text_input::Id::new("cockpit-filter-input")
@@ -89,7 +109,7 @@ fn main() -> iced::Result {
     iced::application(CockpitApp::title, CockpitApp::update, CockpitApp::view)
         .subscription(CockpitApp::subscription)
         .theme(CockpitApp::theme)
-        .window_size((1080.0, 680.0))
+        .window_size((1220.0, 760.0))
         .run_with(move || CockpitApp::new(initial_url))
 }
 
@@ -147,7 +167,7 @@ impl CockpitApp {
         let app = Self {
             url: url.clone(),
             tab: CockpitTab::Machines,
-            dark_mode: true,
+            dark_mode: false,
             filter: String::new(),
             nudge_text: DEFAULT_NUDGE_TEMPLATE.to_owned(),
             sse_live: false,
@@ -190,29 +210,7 @@ impl CockpitApp {
     }
 
     fn theme(&self) -> Theme {
-        if self.dark_mode {
-            Theme::custom(
-                "Kiln Minimal Dark".to_owned(),
-                iced::theme::Palette {
-                    background: Color::from_rgb(0.067, 0.071, 0.078),
-                    text: Color::from_rgb(0.92, 0.92, 0.90),
-                    primary: Color::from_rgb(0.28, 0.58, 0.96),
-                    success: Color::from_rgb(0.20, 0.74, 0.46),
-                    danger: Color::from_rgb(0.88, 0.30, 0.26),
-                },
-            )
-        } else {
-            Theme::custom(
-                "Kiln Minimal Paper".to_owned(),
-                iced::theme::Palette {
-                    background: Color::from_rgb(0.961, 0.957, 0.941),
-                    text: Color::from_rgb(0.08, 0.08, 0.075),
-                    primary: Color::from_rgb(0.043, 0.341, 0.816),
-                    success: Color::from_rgb(0.106, 0.498, 0.294),
-                    danger: Color::from_rgb(0.769, 0.169, 0.110),
-                },
-            )
-        }
+        KilnPalette::for_mode(self.dark_mode).iced_theme()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -492,271 +490,544 @@ impl CockpitApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let mut root = column![
-            self.view_topbar(),
-            horizontal_rule(1),
-            self.view_tabs(),
-            horizontal_rule(1),
-        ]
-        .spacing(8)
-        .padding([10, 14]);
+        let p = KilnPalette::for_mode(self.dark_mode);
+        let sidebar = self.view_sidebar(p);
+        let workspace = self.view_workspace(p);
 
-        if let Some(pending) = &self.pending {
-            root = root.push(
-                container(
-                    row![
-                        text(pending.summary()).size(13),
-                        horizontal_space(),
-                        button(text("Confirm").size(12))
-                            .style(button::danger)
-                            .padding([4, 10])
-                            .on_press(Message::ConfirmMutation),
-                        button(text("Esc").size(12))
-                            .style(button::secondary)
-                            .padding([4, 8])
-                            .on_press(Message::CancelMutation),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 10])
-                .width(Length::Fill)
-                .style(container::bordered_box),
-            );
-        }
-
-        if let Some(err) = &self.snapshot.error {
-            root = root.push(text(format!("ERR  {err}")).size(12));
-        } else if let Some(notice) = &self.notice {
-            root = root.push(text(notice).size(12));
-        }
-
-        let body: Element<'_, Message> = match self.tab {
-            CockpitTab::Machines => self.view_machines(),
-            CockpitTab::Claims => self.view_claims(),
-            CockpitTab::Work => self.view_work(),
-            CockpitTab::Panes => self.view_panes(),
-            CockpitTab::Egglog => self.view_egglog(),
-        };
-
-        let cadence = if self.gauges.is_animating() {
-            format!("{:.0} fps", self.fps_estimate.round())
-        } else {
-            "idle 0%".to_owned()
-        };
-        let footer = row![
-            text("Ctrl+1..5 views · Ctrl+F filter · Ctrl+R refresh · Ctrl+D theme · Esc cancel")
-                .size(11),
-            horizontal_space(),
-            text(cadence).font(iced::Font::MONOSPACE).size(11),
-        ]
-        .align_y(Alignment::Center);
-
-        root.push(scrollable(body).height(Length::Fill))
-            .push(horizontal_rule(1))
-            .push(footer)
+        row![sidebar, workspace]
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
-    fn view_topbar(&self) -> Element<'_, Message> {
-        let now_ms = client::unix_now_ms();
-        let fresh = match check_freshness(self.snapshot.observed_at_ms, now_ms) {
-            Ok(age_ms) => format!("{}s", age_ms / 1_000),
-            Err(_) => "STALE".to_owned(),
-        };
-        let stream = if self.sse_live { "SSE" } else { "2s" };
-        let is_paused = self.snapshot.dispatch_state == "paused";
+    fn view_sidebar(&self, p: KilnPalette) -> Element<'_, Message> {
+        let firing = !self.snapshot.attempts.is_empty()
+            || self.snapshot.dispatch_state.eq_ignore_ascii_case("running");
+
+        let brand = row![
+            theme::brand_mark(firing, 32.0),
+            column![
+                text("KILN")
+                    .font(FONT_MONO_BOLD)
+                    .size(16)
+                    .color(SIDEBAR_FG),
+                text("STEERING COCKPIT")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(SIDEBAR_MUTED),
+            ]
+            .spacing(1),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let mut nav = column![
+            text("VIEWS")
+                .font(FONT_MONO)
+                .size(10)
+                .color(SIDEBAR_MUTED),
+        ]
+        .spacing(4);
+
+        for (idx, tab) in CockpitTab::ALL.iter().enumerate() {
+            let active = self.tab == *tab;
+            let count = match tab {
+                CockpitTab::Machines => format!("{}", self.snapshot.machines.len()),
+                CockpitTab::Claims => format!("{}", self.snapshot.claims.len()),
+                CockpitTab::Work => format!("{}", self.snapshot.work.len()),
+                CockpitTab::Panes => {
+                    format!("{}/{}", self.snapshot.attempts.len(), self.snapshot.panes.len())
+                }
+                CockpitTab::Egglog => "Z3".to_owned(),
+            };
+
+            let indicator = container(Space::new(Length::Fixed(3.0), Length::Fixed(24.0))).style(
+                move |_theme: &Theme| container::Style {
+                    background: Some(iced::Background::Color(if active {
+                        BRAND_RED
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    ..Default::default()
+                },
+            );
+
+            let label_row = row![
+                text(format!("0{}", idx + 1))
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(if active { BRAND_RED } else { SIDEBAR_MUTED }),
+                text(tab.label().to_uppercase())
+                    .font(if active { FONT_MONO_BOLD } else { FONT_MONO })
+                    .size(11)
+                    .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED }),
+                horizontal_space(),
+                text(count)
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+            let item_btn = button(label_row)
+                .style(theme::sidebar_nav_button_style(active))
+                .padding([8, 10])
+                .width(Length::Fill)
+                .on_press(Message::SelectTab(*tab));
+
+            nav = nav.push(row![indicator, item_btn].align_y(Alignment::Center));
+        }
+
         let other_url = if self.url == DEFAULT_LOCAL_URL {
             DEFAULT_REMOTE_URL
         } else {
             DEFAULT_LOCAL_URL
         };
-        let endpoint_short = if self.url == DEFAULT_LOCAL_URL {
-            "local"
+        let endpoint_label = if self.url == DEFAULT_LOCAL_URL {
+            "LOCAL :8095"
         } else {
-            "kiln.blr.dev"
+            "KILN.BLR.DEV"
+        };
+        let switch_label = if self.url == DEFAULT_LOCAL_URL {
+            "SWITCH -> REMOTE"
+        } else {
+            "SWITCH -> LOCAL"
+        };
+        let cadence = if self.gauges.is_animating() {
+            format!("{:.0} FPS", self.fps_estimate.round())
+        } else {
+            "IDLE 0%".to_owned()
         };
 
-        row![
-            text("KILN").font(iced::Font::MONOSPACE).size(15),
-            Space::with_width(8),
-            text(format!(
-                "{endpoint_short} · {} · {stream} · {fresh}",
-                self.snapshot.dispatch_state.to_uppercase()
-            ))
-            .font(iced::Font::MONOSPACE)
-            .size(12),
-            horizontal_space(),
-            button(text(if is_paused { "Resume" } else { "Pause" }).size(12))
-                .style(if is_paused {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .padding([4, 10])
-                .on_press(Message::RequestMutation(PendingMutation::DispatchPause {
-                    pause: !is_paused,
-                })),
-            button(
-                text(if self.url == DEFAULT_LOCAL_URL {
-                    "Remote"
-                } else {
-                    "Local"
-                })
-                .size(12)
-            )
-            .style(button::secondary)
-            .padding([4, 8])
-            .on_press(Message::SwitchEndpoint(other_url.to_owned())),
-            button(text(if self.loading { "…" } else { "Sync" }).size(12))
-                .style(button::secondary)
-                .padding([4, 8])
+        let controls = column![
+            text("CONTROL LINK")
+                .font(FONT_MONO)
+                .size(10)
+                .color(SIDEBAR_MUTED),
+            text(endpoint_label)
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(SIDEBAR_FG),
+            button(text(switch_label).font(FONT_MONO).size(10))
+                .style(theme::sidebar_control_button_style())
+                .padding([6, 8])
+                .width(Length::Fill)
+                .on_press(Message::SwitchEndpoint(other_url.to_owned())),
+            row![
+                button(
+                    text(if self.loading { "SYNC…" } else { "SYNC" })
+                        .font(FONT_MONO)
+                        .size(10)
+                )
+                .style(theme::sidebar_control_button_style())
+                .padding([6, 8])
+                .width(Length::FillPortion(1))
                 .on_press(Message::RefreshNow),
-            button(text(if self.dark_mode { "Light" } else { "Dark" }).size(12))
-                .style(button::secondary)
-                .padding([4, 8])
+                button(
+                    text(if self.dark_mode { "PAPER" } else { "DARK" })
+                        .font(FONT_MONO)
+                        .size(10)
+                )
+                .style(theme::sidebar_control_button_style())
+                .padding([6, 8])
+                .width(Length::FillPortion(1))
                 .on_press(Message::ToggleTheme),
+            ]
+            .spacing(6),
+            Space::with_height(4),
+            row![
+                text("RENDER").font(FONT_MONO).size(10).color(SIDEBAR_MUTED),
+                horizontal_space(),
+                text(cadence)
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(if self.gauges.is_animating() {
+                        p.success
+                    } else {
+                        SIDEBAR_MUTED
+                    }),
+            ],
+            text("CTRL+1..5 · F · R · D · ESC")
+                .font(FONT_MONO)
+                .size(9)
+                .color(SIDEBAR_MUTED),
         ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
+        .spacing(6);
+
+        let rail = column![
+            brand,
+            horizontal_rule(1).style(theme::sidebar_rule_style()),
+            nav,
+            Space::with_height(Length::Fill),
+            horizontal_rule(1).style(theme::sidebar_rule_style()),
+            controls,
+        ]
+        .spacing(14)
+        .padding([18, 14])
+        .width(Length::Fixed(224.0))
+        .height(Length::Fill);
+
+        container(rail)
+            .width(Length::Fixed(224.0))
+            .height(Length::Fill)
+            .style(theme::sidebar_style())
+            .into()
     }
 
-    fn view_tabs(&self) -> Element<'_, Message> {
-        let mut tabs = row![].spacing(4);
-        for (idx, tab) in CockpitTab::ALL.iter().enumerate() {
-            let count = match tab {
-                CockpitTab::Machines => format!(" {}", self.snapshot.machines.len()),
-                CockpitTab::Claims => format!(" {}", self.snapshot.claims.len()),
-                CockpitTab::Work => format!(" {}", self.snapshot.work.len()),
-                CockpitTab::Panes => format!(
-                    " {}/{}",
-                    self.snapshot.attempts.len(),
-                    self.snapshot.panes.len()
-                ),
-                CockpitTab::Egglog => String::new(),
-            };
-            tabs = tabs.push(
-                button(text(format!("{} {}{count}", idx + 1, tab.label())).size(12))
-                    .style(if self.tab == *tab {
-                        button::primary
-                    } else {
-                        button::text
-                    })
-                    .padding([4, 8])
-                    .on_press(Message::SelectTab(*tab)),
+    fn view_workspace(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut content = column![
+            self.view_page_header(p),
+            theme::title_rule(p),
+            self.view_metrics_strip(p),
+        ]
+        .spacing(14);
+
+        if let Some(pending) = &self.pending {
+            content = content.push(
+                container(
+                    row![
+                        text("CONFIRM ACTION")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.warning),
+                        text(pending.summary()).size(13).color(p.foreground),
+                        horizontal_space(),
+                        button(text("CONFIRM").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::danger_button_style(p))
+                            .padding([6, 12])
+                            .on_press(Message::ConfirmMutation),
+                        button(text("ESC").font(FONT_MONO).size(11))
+                            .style(theme::secondary_button_style(p))
+                            .padding([6, 10])
+                            .on_press(Message::CancelMutation),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(theme::confirm_banner_style(p)),
             );
         }
 
+        if let Some(err) = &self.snapshot.error {
+            content = content.push(
+                container(
+                    text(format!("ERR  {err}"))
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.danger),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(theme::error_banner_style(p)),
+            );
+        } else if let Some(notice) = &self.notice {
+            content = content.push(
+                container(
+                    text(notice)
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.info),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(theme::notice_banner_style(p)),
+            );
+        }
+
+        if self.tab != CockpitTab::Egglog {
+            let mut filter_row = row![
+                text("FILTER")
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+                text_input("Filter hosts, claims, repos, panes… (Ctrl+F)", &self.filter)
+                    .id(filter_input_id())
+                    .style(theme::input_style(p))
+                    .on_input(Message::FilterChanged)
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .size(12),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            if !self.filter.is_empty() {
+                filter_row = filter_row.push(
+                    button(text("CLEAR").font(FONT_MONO).size(10))
+                        .style(theme::secondary_button_style(p))
+                        .padding([7, 10])
+                        .on_press(Message::FilterChanged(String::new())),
+                );
+            }
+            content = content.push(filter_row);
+        }
+
+        let body: Element<'_, Message> = match self.tab {
+            CockpitTab::Machines => self.view_machines(p),
+            CockpitTab::Claims => self.view_claims(p),
+            CockpitTab::Work => self.view_work(p),
+            CockpitTab::Panes => self.view_panes(p),
+            CockpitTab::Egglog => self.view_egglog(p),
+        };
+
+        content = content.push(scrollable(body).height(Length::Fill));
+
+        container(content.padding([20, 24]))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::canvas_style(p))
+            .into()
+    }
+
+    fn view_page_header(&self, p: KilnPalette) -> Element<'_, Message> {
+        let now_ms = client::unix_now_ms();
+        let (is_live, fresh_text) = match check_freshness(self.snapshot.observed_at_ms, now_ms) {
+            Ok(age_ms) => (true, format!("{}S AGO", age_ms / 1_000)),
+            Err(_) => (false, "STALE".to_owned()),
+        };
+        let stream_mode = if self.sse_live { "LIVE SSE" } else { "POLL 2S" };
+        let is_paused = self.snapshot.dispatch_state == "paused";
+
+        let (eyebrow, title) = match self.tab {
+            CockpitTab::Machines => ("FLEET TELEMETRY · PRESSURE & SLOTS", "Enrolled Machines"),
+            CockpitTab::Claims => ("COORDINATOR AUTHORITY · FENCES", "Active Fleet Claims"),
+            CockpitTab::Work => ("ADMISSION & QUEUE · PRIORITIES", "Fleet Work Queue"),
+            CockpitTab::Panes => ("LIVE HERDR EXECUTION · OSC 7501", "Active Attempts & Panes"),
+            CockpitTab::Egglog => ("FORMAL VERIFICATION · E-GRAPHS", "Egglog Proof Runner"),
+        };
+
+        let dot_color = if is_live { p.success } else { p.danger };
+        let conn_pill = container(
+            row![
+                theme::status_dot(dot_color, 7.0),
+                text(format!("{stream_mode} · {fresh_text}"))
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .color(dot_color),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 10])
+        .style(theme::connection_pill_style(p, is_live));
+
+        let dispatch_tone = if is_paused {
+            SignalTone::Warning
+        } else if self.snapshot.dispatch_state == "running" {
+            SignalTone::Success
+        } else {
+            SignalTone::Queued
+        };
+        let dispatch_badge = signal_badge(
+            p,
+            dispatch_tone,
+            format!("DISPATCH: {}", self.snapshot.dispatch_state.to_uppercase()),
+        );
+
+        let dispatch_btn = button(
+            text(if is_paused { "RESUME" } else { "PAUSE" })
+                .font(FONT_MONO_BOLD)
+                .size(11),
+        )
+        .style(theme::action_button_style(p, is_paused))
+        .padding([6, 12])
+        .on_press(Message::RequestMutation(PendingMutation::DispatchPause {
+            pause: !is_paused,
+        }));
+
         row![
-            tabs,
+            column![
+                text(eyebrow)
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+                text(title)
+                    .font(FONT_SANS_BOLD)
+                    .size(22)
+                    .color(p.foreground),
+            ]
+            .spacing(2),
             horizontal_space(),
-            text_input("Filter…", &self.filter)
-                .id(filter_input_id())
-                .on_input(Message::FilterChanged)
-                .width(Length::Fixed(200.0))
-                .padding([4, 8])
-                .size(12),
+            row![conn_pill, dispatch_badge, dispatch_btn]
+                .spacing(8)
+                .align_y(Alignment::Center),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center)
+        .align_y(Alignment::End)
+        .width(Length::Fill)
         .into()
     }
 
-    fn view_machines(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(10);
+    fn view_metrics_strip(&self, p: KilnPalette) -> Element<'_, Message> {
+        let avail_hosts = self
+            .snapshot
+            .machines
+            .iter()
+            .filter(|m| m.health.eq_ignore_ascii_case("available") && !m.draining)
+            .count();
+        let total_hosts = self.snapshot.machines.len();
+        let blocked_work = self.snapshot.work.iter().filter(|w| w.blocked).count();
+
+        let strip = row![
+            metric_cell(
+                p,
+                "AVAILABLE HOSTS",
+                format!("{avail_hosts} / {total_hosts}"),
+                if avail_hosts > 0 { p.success } else { p.danger },
+            ),
+            vertical_rule(1).style(theme::hairline_rule_style(p)),
+            metric_cell(
+                p,
+                "OPEN CLAIMS",
+                format!("{}", self.snapshot.claims.len()),
+                p.foreground,
+            ),
+            vertical_rule(1).style(theme::hairline_rule_style(p)),
+            metric_cell(
+                p,
+                "QUEUED WORK",
+                if blocked_work > 0 {
+                    format!("{} ({blocked_work} BLK)", self.snapshot.work.len())
+                } else {
+                    format!("{}", self.snapshot.work.len())
+                },
+                p.foreground,
+            ),
+            vertical_rule(1).style(theme::hairline_rule_style(p)),
+            metric_cell(
+                p,
+                "ATTEMPTS / PANES",
+                format!("{} / {}", self.snapshot.attempts.len(), self.snapshot.panes.len()),
+                if !self.snapshot.attempts.is_empty() {
+                    p.info
+                } else {
+                    p.foreground
+                },
+            ),
+        ]
+        .height(Length::Fixed(64.0))
+        .width(Length::Fill);
+
+        container(strip)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn view_machines(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut rows = column![
+            panel_header(
+                p,
+                "ENROLLED MACHINES & LIVE RESOURCE PRESSURE",
+                "60 FPS DEMAND-DRIVEN TELEMETRY",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
         let mut count = 0usize;
         for m in &self.snapshot.machines {
             if !matches_filter(&self.filter, &m.name) && !matches_filter(&self.filter, &m.health) {
                 continue;
             }
+            if count > 0 {
+                rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
             count += 1;
-            let state = if m.draining {
-                "DRAINING"
+
+            let (state_label, tone) = if m.draining {
+                ("DRAINING", SignalTone::Warning)
             } else if m.overloaded {
-                "OVERLOADED"
+                ("OVERLOADED", SignalTone::Danger)
+            } else if m.health.eq_ignore_ascii_case("available") {
+                ("AVAILABLE", SignalTone::Success)
             } else {
-                m.health.as_str()
+                ("UNAVAILABLE", SignalTone::Danger)
             };
 
-            let mut item = column![
-                row![
-                    text(&m.name).font(iced::Font::MONOSPACE).size(14),
-                    Space::with_width(10),
-                    text(state.to_uppercase())
-                        .font(iced::Font::MONOSPACE)
-                        .size(11),
-                    Space::with_width(10),
-                    text(format!("slots {}/{}", m.free_slots, m.cap_slots))
-                        .font(iced::Font::MONOSPACE)
-                        .size(11),
-                    horizontal_space(),
-                    button(text(if m.draining { "Undrain" } else { "Drain" }).size(11))
-                        .style(if m.draining {
-                            button::primary
-                        } else {
-                            button::secondary
-                        })
-                        .padding([3, 8])
-                        .on_press(Message::RequestMutation(PendingMutation::DrainMachine {
-                            machine: m.name.clone(),
-                            draining: !m.draining,
-                        })),
-                ]
-                .align_y(Alignment::Center),
+            let header = row![
+                text(&m.name)
+                    .font(FONT_MONO_BOLD)
+                    .size(15)
+                    .color(p.foreground),
+                signal_badge(p, tone, state_label.to_owned()),
+                text(format!("SLOTS {}/{}", m.free_slots, m.cap_slots))
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+                horizontal_space(),
+                button(
+                    text(if m.draining { "UNDRAIN" } else { "DRAIN" })
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                )
+                .style(theme::action_button_style(p, m.draining))
+                .padding([5, 11])
+                .on_press(Message::RequestMutation(PendingMutation::DrainMachine {
+                    machine: m.name.clone(),
+                    draining: !m.draining,
+                })),
             ]
-            .spacing(6);
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            let mut item = column![header].spacing(10);
 
             if let (Some(cpu), Some(mem)) = (m.cpu_pct, m.mem_pct) {
                 let smooth_cpu = self.gauges.display(&m.name, "cpu", cpu);
                 let smooth_mem = self.gauges.display(&m.name, "mem", mem);
                 let mut meters = row![
-                    column![
-                        text(format!("CPU {:>3.0}%", smooth_cpu))
-                            .font(iced::Font::MONOSPACE)
-                            .size(11),
-                        progress_bar(0.0..=100.0, smooth_cpu).height(6),
-                    ]
-                    .spacing(3)
-                    .width(Length::FillPortion(1)),
-                    column![
-                        text(format!("RAM {:>3.0}%", smooth_mem))
-                            .font(iced::Font::MONOSPACE)
-                            .size(11),
-                        progress_bar(0.0..=100.0, smooth_mem).height(6),
-                    ]
-                    .spacing(3)
-                    .width(Length::FillPortion(1)),
+                    meter_block(p, "CPU", smooth_cpu),
+                    meter_block(p, "RAM", smooth_mem),
                 ]
-                .spacing(16);
+                .spacing(18);
                 if let Some(gpu) = m.gpu_pct {
                     let smooth_gpu = self.gauges.display(&m.name, "gpu", gpu);
-                    meters = meters.push(
-                        column![
-                            text(format!("GPU {:>3.0}%", smooth_gpu))
-                                .font(iced::Font::MONOSPACE)
-                                .size(11),
-                            progress_bar(0.0..=100.0, smooth_gpu).height(6),
-                        ]
-                        .spacing(3)
-                        .width(Length::FillPortion(1)),
-                    );
+                    meters = meters.push(meter_block(p, "GPU", smooth_gpu));
                 }
                 item = item.push(meters);
             } else {
-                item = item.push(text("no pressure sample").size(11));
+                item = item.push(
+                    text("NO PRESSURE SAMPLE RECEIVED")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                );
             }
 
-            list = list.push(item).push(horizontal_rule(1));
+            rows = rows.push(container(item).padding([14, 16]).width(Length::Fill));
         }
+
         if count == 0 {
-            list = list.push(text("No matching hosts.").size(13));
+            rows = rows.push(
+                container(
+                    text("No matching hosts.")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
         }
-        list.into()
+
+        container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
     }
 
-    fn view_claims(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(6);
+    fn view_claims(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut rows = column![
+            panel_header(
+                p,
+                "ACTIVE FLEET CLAIMS",
+                "HARDENED BOUNDS · 30M MACHINE / 60M DEFAULT / 4H REPO",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
         let mut count = 0usize;
         for c in &self.snapshot.claims {
             if !matches_filter(&self.filter, &c.scope)
@@ -765,48 +1036,75 @@ impl CockpitApp {
             {
                 continue;
             }
+            if count > 0 {
+                rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
             count += 1;
-            list = list
-                .push(
+
+            let claim_row = row![
+                column![
                     row![
-                        column![
-                            text(format!("{}  #{}", c.scope, c.fence))
-                                .font(iced::Font::MONOSPACE)
-                                .size(13),
-                            text(format!("{} — {}", c.holder, c.purpose)).size(11),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        button(text("+30m").size(11))
-                            .style(button::secondary)
-                            .padding([3, 8])
-                            .on_press(Message::RequestMutation(PendingMutation::RenewClaim {
-                                identity: c.identity.clone(),
-                                fence: c.fence,
-                                scope: c.scope.clone(),
-                            })),
-                        button(text("Release").size(11))
-                            .style(button::danger)
-                            .padding([3, 8])
-                            .on_press(Message::RequestMutation(PendingMutation::ReleaseClaim {
-                                identity: c.identity.clone(),
-                                fence: c.fence,
-                                scope: c.scope.clone(),
-                            })),
+                        text(&c.scope)
+                            .font(FONT_MONO_BOLD)
+                            .size(13)
+                            .color(p.foreground),
+                        signal_badge(p, SignalTone::Info, format!("#{}", c.fence)),
                     ]
-                    .spacing(6)
+                    .spacing(8)
                     .align_y(Alignment::Center),
-                )
-                .push(horizontal_rule(1));
+                    text(format!("{}  ·  {}", c.holder, c.purpose))
+                        .size(12)
+                        .color(p.muted_foreground),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text("+30M").font(FONT_MONO_BOLD).size(11))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(PendingMutation::RenewClaim {
+                        identity: c.identity.clone(),
+                        fence: c.fence,
+                        scope: c.scope.clone(),
+                    })),
+                button(text("RELEASE").font(FONT_MONO_BOLD).size(11))
+                    .style(theme::danger_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(PendingMutation::ReleaseClaim {
+                        identity: c.identity.clone(),
+                        fence: c.fence,
+                        scope: c.scope.clone(),
+                    })),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            rows = rows.push(container(claim_row).padding([10, 16]).width(Length::Fill));
         }
+
         if count == 0 {
-            list = list.push(text("No matching claims.").size(13));
+            rows = rows.push(
+                container(
+                    text("No matching active claims.")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
         }
-        list.into()
+
+        container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
     }
 
-    fn view_work(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(5);
+    fn view_work(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut rows = column![
+            panel_header(p, "QUEUED WORK ITEMS", "PRIORITY · STATE · REPOSITORY"),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
         let mut count = 0usize;
         for w in &self.snapshot.work {
             if !matches_filter(&self.filter, &w.repository)
@@ -814,50 +1112,88 @@ impl CockpitApp {
             {
                 continue;
             }
+            if count > 0 {
+                rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
             count += 1;
-            let status = if w.blocked {
-                "BLK"
+
+            let (status, tone) = if w.blocked {
+                ("BLK", SignalTone::Warning)
             } else if w.interactive {
-                "INT"
+                ("INT", SignalTone::Info)
             } else {
-                "RDY"
+                ("RDY", SignalTone::Success)
             };
-            list = list
-                .push(
-                    row![
-                        text(format!("p{:<2} {status}", w.priority))
-                            .font(iced::Font::MONOSPACE)
-                            .size(12),
-                        Space::with_width(10),
-                        text(&w.repository).font(iced::Font::MONOSPACE).size(12),
-                        Space::with_width(10),
-                        text(&w.title).size(12),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .push(horizontal_rule(1));
+
+            let item_row = row![
+                text(format!("P{:<2}", w.priority))
+                    .font(FONT_MONO_BOLD)
+                    .size(12)
+                    .color(p.foreground)
+                    .width(Length::Fixed(34.0)),
+                signal_badge(p, tone, status.to_owned()),
+                text(&w.repository)
+                    .font(FONT_MONO)
+                    .size(12)
+                    .color(p.foreground)
+                    .width(Length::Fixed(210.0)),
+                text(&w.title)
+                    .font(FONT_SANS_SEMI)
+                    .size(12)
+                    .color(p.muted_foreground)
+                    .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            rows = rows.push(container(item_row).padding([9, 16]).width(Length::Fill));
         }
+
         if count == 0 {
-            list = list.push(text("No matching queued work.").size(13));
+            rows = rows.push(
+                container(
+                    text("No matching queued work.")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
         }
-        list.into()
+
+        container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
     }
 
-    fn view_panes(&self) -> Element<'_, Message> {
-        let mut col = column![
+    fn view_panes(&self, p: KilnPalette) -> Element<'_, Message> {
+        let nudge_bar = container(
             row![
-                text("Nudge").size(12),
-                text_input("Prompt message…", &self.nudge_text)
+                text("NUDGE PROMPT")
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .color(p.muted_foreground),
+                text_input("Operator message delivered to selected attempt…", &self.nudge_text)
+                    .style(theme::input_style(p))
                     .on_input(Message::NudgeChanged)
                     .width(Length::Fill)
-                    .padding([4, 8])
+                    .padding([7, 10])
                     .size(12),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Alignment::Center),
-        ]
-        .spacing(8);
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::framed_panel_style(p));
 
+        let mut list_rows = column![
+            panel_header(p, "LIVE ATTEMPTS & HERDR PANES", "STEERING & CAPTURE"),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        let mut row_count = 0usize;
         for a in &self.snapshot.attempts {
             if !matches_filter(&self.filter, &a.repository)
                 && !matches_filter(&self.filter, &a.machine)
@@ -865,137 +1201,306 @@ impl CockpitApp {
             {
                 continue;
             }
+            if row_count > 0 {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
+            row_count += 1;
             let nudge = self.nudge_text.clone();
-            col = col
-                .push(
+            let attempt_row = row![
+                column![
                     row![
-                        column![
-                            text(format!(
-                                "{}  {}@{}  {}  #{}",
-                                a.agent_name, a.kind, a.machine, a.phase, a.fence
-                            ))
-                            .font(iced::Font::MONOSPACE)
-                            .size(12),
-                            text(&a.repository).size(11),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        button(text("Prompt").size(11))
-                            .style(button::primary)
-                            .padding([3, 8])
-                            .on_press(Message::RequestMutation(PendingMutation::PromptAttempt {
-                                attempt_id: a.attempt_id.clone(),
-                                agent_name: a.agent_name.clone(),
-                                message: nudge,
-                            })),
-                        button(text("Interrupt").size(11))
-                            .style(button::danger)
-                            .padding([3, 8])
-                            .on_press(Message::RequestMutation(
-                                PendingMutation::InterruptAttempt {
-                                    attempt_id: a.attempt_id.clone(),
-                                    agent_name: a.agent_name.clone(),
-                                }
-                            )),
+                        text(&a.agent_name)
+                            .font(FONT_MONO_BOLD)
+                            .size(13)
+                            .color(p.foreground),
+                        signal_badge(p, SignalTone::Info, a.phase.to_uppercase()),
+                        text(format!("{}@{}  #{}", a.kind, a.machine, a.fence))
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
                     ]
-                    .spacing(6)
+                    .spacing(8)
                     .align_y(Alignment::Center),
-                )
-                .push(horizontal_rule(1));
+                    text(&a.repository).font(FONT_MONO).size(11).color(p.muted_foreground),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(PendingMutation::PromptAttempt {
+                        attempt_id: a.attempt_id.clone(),
+                        agent_name: a.agent_name.clone(),
+                        message: nudge,
+                    })),
+                button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
+                    .style(theme::danger_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::InterruptAttempt {
+                            attempt_id: a.attempt_id.clone(),
+                            agent_name: a.agent_name.clone(),
+                        }
+                    )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            list_rows = list_rows.push(container(attempt_row).padding([10, 16]).width(Length::Fill));
         }
 
-        for p in &self.snapshot.panes {
-            if !matches_filter(&self.filter, &p.machine)
-                && !matches_filter(&self.filter, &p.pane_id)
-                && !matches_filter(&self.filter, &p.title)
+        for pane in &self.snapshot.panes {
+            if !matches_filter(&self.filter, &pane.machine)
+                && !matches_filter(&self.filter, &pane.pane_id)
+                && !matches_filter(&self.filter, &pane.title)
             {
                 continue;
             }
-            col = col
-                .push(
+            if row_count > 0 {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
+            row_count += 1;
+
+            let pane_row = row![
+                column![
                     row![
-                        column![
-                            text(format!("{}:{}", p.machine, p.pane_id))
-                                .font(iced::Font::MONOSPACE)
-                                .size(12),
-                            text(format!("{} — {}", p.command, p.title)).size(11),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        button(text("Capture").size(11))
-                            .style(button::secondary)
-                            .padding([3, 8])
-                            .on_press(Message::CapturePane(p.machine.clone(), p.pane_id.clone())),
+                        text(format!("{}:{}", pane.machine, pane.pane_id))
+                            .font(FONT_MONO_BOLD)
+                            .size(13)
+                            .color(p.foreground),
+                        signal_badge(p, SignalTone::Queued, "PANE".to_owned()),
                     ]
+                    .spacing(8)
                     .align_y(Alignment::Center),
-                )
-                .push(horizontal_rule(1));
+                    text(format!("{}  —  {}", pane.command, pane.title))
+                        .size(12)
+                        .color(p.muted_foreground),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text("CAPTURE").font(FONT_MONO_BOLD).size(11))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::CapturePane(
+                        pane.machine.clone(),
+                        pane.pane_id.clone(),
+                    )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            list_rows = list_rows.push(container(pane_row).padding([10, 16]).width(Length::Fill));
         }
 
+        if row_count == 0 {
+            list_rows = list_rows.push(
+                container(
+                    text("No active attempts or matching Herdr panes.")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
+        }
+
+        let mut col = column![
+            nudge_bar,
+            container(list_rows)
+                .width(Length::Fill)
+                .style(theme::framed_panel_style(p)),
+        ]
+        .spacing(12);
+
         if let Some(cap) = &self.pane_capture {
-            let mut preview =
-                column![text(&cap.label).font(iced::Font::MONOSPACE).size(12)].spacing(4);
+            let mut preview = column![
+                row![
+                    text(format!("TERMINAL CAPTURE · {}", cap.label))
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .color(EDITOR_FG),
+                    horizontal_space(),
+                    text("OSC 7501").font(FONT_MONO).size(10).color(EDITOR_MUTED),
+                ],
+                horizontal_rule(1).style(theme::sidebar_rule_style()),
+            ]
+            .spacing(6);
+
             if let Some(osc) = &cap.osc_summary {
-                preview = preview.push(text(osc).font(iced::Font::MONOSPACE).size(11));
+                preview = preview.push(text(osc).font(FONT_MONO_BOLD).size(11).color(BRAND_RED));
             }
             let tail: String = cap
                 .text
                 .lines()
                 .rev()
-                .take(16)
+                .take(18)
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
                 .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            preview = preview.push(text(tail).font(iced::Font::MONOSPACE).size(11));
+            preview = preview.push(text(tail).font(FONT_MONO).size(11).color(EDITOR_FG));
+
             col = col.push(
                 container(preview)
-                    .padding(10)
+                    .padding(14)
                     .width(Length::Fill)
-                    .style(container::bordered_box),
+                    .style(theme::terminal_panel_style()),
             );
         }
+
         col.into()
     }
 
-    fn view_egglog(&self) -> Element<'_, Message> {
+    fn view_egglog(&self, p: KilnPalette) -> Element<'_, Message> {
         let controls = row![
-            button(text("Remote Proof").size(12))
-                .style(button::primary)
-                .padding([4, 10])
+            button(text("RUN REMOTE PROOF").font(FONT_MONO_BOLD).size(11))
+                .style(theme::primary_button_style(p))
+                .padding([7, 14])
                 .on_press(Message::RunEgglogRemote),
-            button(text("Offline Check").size(12))
-                .style(button::secondary)
-                .padding([4, 10])
+            button(text("OFFLINE CHECK").font(FONT_MONO_BOLD).size(11))
+                .style(theme::secondary_button_style(p))
+                .padding([7, 12])
                 .on_press(Message::RunEgglogOffline),
-            button(text("Workflow").size(12))
-                .style(button::text)
-                .padding([4, 8])
+            horizontal_space(),
+            button(text("WORKFLOW SAMPLE").font(FONT_MONO).size(10))
+                .style(theme::ghost_button_style(p))
+                .padding([6, 10])
                 .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_WORKFLOW)),
-            button(text("Merge").size(12))
-                .style(button::text)
-                .padding([4, 8])
+            button(text("MERGE SAMPLE").font(FONT_MONO).size(10))
+                .style(theme::ghost_button_style(p))
+                .padding([6, 10])
                 .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_MERGE)),
         ]
-        .spacing(6);
+        .spacing(8)
+        .align_y(Alignment::Center);
 
         let editor = text_editor(&self.egglog_editor)
             .on_action(Message::EgglogEdited)
-            .font(iced::Font::MONOSPACE)
-            .height(Length::Fixed(210.0));
+            .style(theme::editor_style())
+            .font(FONT_MONO)
+            .height(Length::Fixed(230.0));
 
-        let mut col = column![controls, editor].spacing(8);
+        let runner_panel = container(
+            column![
+                panel_header(
+                    p,
+                    "EGGLOG FORMAL PROOF RUNNER",
+                    "WORKFLOW EQUIVALENCE & 4-VERSION MERGE",
+                ),
+                horizontal_rule(1).style(theme::hairline_rule_style(p)),
+                container(column![controls, editor].spacing(10)).padding(14),
+            ],
+        )
+        .width(Length::Fill)
+        .style(theme::framed_panel_style(p));
+
+        let mut col = column![runner_panel].spacing(12);
 
         if let Some(out) = &self.egglog_output {
             col = col.push(
-                container(text(out).font(iced::Font::MONOSPACE).size(11))
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(container::bordered_box),
+                container(
+                    column![
+                        text("PROOF RECEIPT")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(EDITOR_MUTED),
+                        horizontal_rule(1).style(theme::sidebar_rule_style()),
+                        text(out).font(FONT_MONO).size(11).color(EDITOR_FG),
+                    ]
+                    .spacing(8),
+                )
+                .padding(14)
+                .width(Length::Fill)
+                .style(theme::terminal_panel_style()),
             );
         }
+
         col.into()
     }
+}
+
+fn panel_header<'a, M: 'a>(p: KilnPalette, title: &'a str, subtitle: &'a str) -> Element<'a, M> {
+    container(
+        row![
+            text(title)
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.foreground),
+            horizontal_space(),
+            text(subtitle)
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 16])
+    .width(Length::Fill)
+    .style(theme::table_head_style(p))
+    .into()
+}
+
+fn metric_cell<'a, M: 'a>(
+    p: KilnPalette,
+    label: &'a str,
+    value: String,
+    value_color: Color,
+) -> Element<'a, M> {
+    container(
+        column![
+            text(label)
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground),
+            text(value)
+                .font(FONT_MONO_BOLD)
+                .size(21)
+                .color(value_color),
+        ]
+        .spacing(4),
+    )
+    .padding([9, 14])
+    .width(Length::FillPortion(1))
+    .into()
+}
+
+fn signal_badge<'a, M: 'a>(p: KilnPalette, tone: SignalTone, label: String) -> Element<'a, M> {
+    let (fg, _bg) = p.signal(tone);
+    container(text(label).font(FONT_MONO_BOLD).size(10).color(fg))
+        .padding([3, 7])
+        .style(theme::signal_badge_style(p, tone))
+        .into()
+}
+
+fn meter_block<'a, M: 'a>(p: KilnPalette, label: &'a str, pct: f32) -> Element<'a, M> {
+    let clamped = pct.clamp(0.0, 100.0);
+    let pct_color = if clamped >= 90.0 {
+        p.danger
+    } else if clamped >= 75.0 {
+        p.warning
+    } else {
+        p.foreground
+    };
+
+    column![
+        row![
+            text(label)
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground),
+            horizontal_space(),
+            text(format!("{clamped:>3.0}%"))
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(pct_color),
+        ],
+        progress_bar(0.0..=100.0, clamped)
+            .style(theme::meter_bar_style(p, clamped))
+            .height(Length::Fixed(10.0)),
+    ]
+    .spacing(4)
+    .width(Length::FillPortion(1))
+    .into()
 }
