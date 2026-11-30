@@ -23,15 +23,18 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, window};
 
-use crate::client::{MutationOutcome, PaneCaptureResult, WatchPollResult};
+use crate::client::{MutationOutcome, PaneCaptureResult, WatchStepOutcome};
 use crate::core::{
     AutoscaleDecisionView, COCKPIT_TABS, CockpitSnapshot, CockpitTab, ComputeScaleInput,
     DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID,
-    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_AUTOSCALE_PROVIDER, DEFAULT_LOCAL_URL,
-    DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, GaugeAnimator, LivePolicyView,
-    MAX_MACHINE_SLOT_CAP, PendingMutation, RemediationPreview, SAMPLE_EGGLOG_MERGE,
-    SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, build_compute_scale_payload, check_freshness,
-    format_plain_snapshot, matches_filter, tab_label, verify_egglog_offline,
+    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_AUTOSCALE_PROVIDER, DEFAULT_FORCE_CLEAR_REASON,
+    DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DeltaApplyOutcome,
+    GaugeAnimator, LivePolicyView, MAX_MACHINE_SLOT_CAP, PendingMutation, RemediationPreview,
+    SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, apply_watch_batch,
+    build_compute_scale_payload, check_freshness, condition_signal_tone, finalizer_clearable_keys,
+    format_condition_badge_label, format_machine_conditions_summary, format_plain_snapshot,
+    machine_matches_filter, matches_filter, normalize_force_clear_reason, tab_label,
+    verify_egglog_offline,
 };
 use crate::theme::{
     BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED, SignalTone,
@@ -123,6 +126,8 @@ struct CockpitApp {
     dark_mode: bool,
     filter: String,
     nudge_text: String,
+    finalizer_reason: String,
+    last_watch_rv: u64,
     sse_live: bool,
     sse_listening: bool,
     snapshot: CockpitSnapshot,
@@ -147,7 +152,7 @@ enum Message {
     Tick,
     RefreshNow,
     SnapshotLoaded(Box<CockpitSnapshot>),
-    WatchChecked(WatchPollResult),
+    WatchChecked(WatchStepOutcome),
     SseEventArrived(Result<String, String>),
     KeyPressed(Key, Modifiers),
     SelectTab(CockpitTab),
@@ -155,6 +160,7 @@ enum Message {
     ToggleTheme,
     FilterChanged(String),
     NudgeChanged(String),
+    FinalizerReasonChanged(String),
     RequestMutation(PendingMutation),
     ConfirmMutation,
     CancelMutation,
@@ -182,6 +188,8 @@ impl CockpitApp {
             dark_mode: false,
             filter: String::new(),
             nudge_text: DEFAULT_NUDGE_TEMPLATE.to_owned(),
+            finalizer_reason: DEFAULT_FORCE_CLEAR_REASON.to_owned(),
+            last_watch_rv: 0,
             sse_live: false,
             sse_listening: start_sse,
             snapshot: CockpitSnapshot {
@@ -264,10 +272,10 @@ impl CockpitApp {
                 if !self.loading {
                     self.loading = true;
                     let url = self.url.clone();
-                    let current_rv = self.snapshot.head_rv;
+                    let current_rv = self.last_watch_rv.max(self.snapshot.head_rv);
                     if current_rv > 0 && self.snapshot.observed_at_ms > 0 {
                         tasks.push(off_thread_task(
-                            move || client::poll_or_refresh(&url, current_rv),
+                            move || client::poll_watch_or_resync(&url, current_rv),
                             Message::WatchChecked,
                         ));
                     } else {
@@ -309,28 +317,57 @@ impl CockpitApp {
             }
             Message::SnapshotLoaded(snap) => {
                 self.loading = false;
+                self.last_watch_rv = snap.head_rv;
                 self.gauges.set_targets(&snap.machines);
                 self.snapshot = *snap;
                 Task::none()
             }
-            Message::WatchChecked(outcome) => {
-                self.loading = false;
-                match outcome {
-                    WatchPollResult::Unchanged {
-                        head_rv,
-                        observed_at_ms,
-                    } => {
-                        self.snapshot.head_rv = head_rv;
-                        self.snapshot.observed_at_ms = observed_at_ms;
-                        self.snapshot.error = None;
-                    }
-                    WatchPollResult::Changed(snap) => {
-                        self.gauges.set_targets(&snap.machines);
-                        self.snapshot = *snap;
+            Message::WatchChecked(outcome) => match outcome {
+                WatchStepOutcome::Batch(batch) => {
+                    let since_rv = self.last_watch_rv.max(self.snapshot.head_rv);
+                    match apply_watch_batch(
+                        &mut self.snapshot,
+                        since_rv,
+                        &batch,
+                        client::unix_now_ms(),
+                    ) {
+                        DeltaApplyOutcome::Applied {
+                            cursor_rv,
+                            deltas_applied,
+                            ..
+                        } => {
+                            self.loading = false;
+                            self.last_watch_rv = cursor_rv;
+                            if deltas_applied > 0 {
+                                self.gauges.set_targets(&self.snapshot.machines);
+                            }
+                            Task::none()
+                        }
+                        DeltaApplyOutcome::FullResyncRequired { .. } => {
+                            self.loading = true;
+                            let url = self.url.clone();
+                            off_thread_task(
+                                move || Box::new(client::fetch_snapshot(&url)),
+                                Message::SnapshotLoaded,
+                            )
+                        }
                     }
                 }
-                Task::none()
-            }
+                WatchStepOutcome::Resynced { reason, snapshot } => {
+                    self.loading = false;
+                    self.last_watch_rv = snapshot.head_rv;
+                    self.gauges.set_targets(&snapshot.machines);
+                    self.snapshot = *snapshot;
+                    if self.pending.is_none()
+                        && self.snapshot.error.is_none()
+                        && reason.contains("410")
+                    {
+                        self.notice =
+                            Some("Watch cursor expired (410); resynced full snapshot.".to_owned());
+                    }
+                    Task::none()
+                }
+            },
             Message::SseEventArrived(res) => {
                 self.sse_listening = false;
                 match res {
@@ -340,10 +377,18 @@ impl CockpitApp {
                         if !self.loading {
                             self.loading = true;
                             let url = self.url.clone();
-                            tasks.push(off_thread_task(
-                                move || Box::new(client::fetch_snapshot(&url)),
-                                Message::SnapshotLoaded,
-                            ));
+                            let current_rv = self.last_watch_rv.max(self.snapshot.head_rv);
+                            if current_rv > 0 && self.snapshot.observed_at_ms > 0 {
+                                tasks.push(off_thread_task(
+                                    move || client::poll_watch_or_resync(&url, current_rv),
+                                    Message::WatchChecked,
+                                ));
+                            } else {
+                                tasks.push(off_thread_task(
+                                    move || Box::new(client::fetch_snapshot(&url)),
+                                    Message::SnapshotLoaded,
+                                ));
+                            }
                         }
                         if self.url.starts_with("https://") {
                             self.sse_listening = true;
@@ -416,6 +461,7 @@ impl CockpitApp {
                 self.remediation_preview = None;
                 self.live_policy = None;
                 self.autoscale_decision = None;
+                self.last_watch_rv = 0;
                 self.sse_live = false;
                 self.sse_listening = false;
                 self.loading = true;
@@ -446,7 +492,17 @@ impl CockpitApp {
                 self.nudge_text = value;
                 Task::none()
             }
+            Message::FinalizerReasonChanged(value) => {
+                self.finalizer_reason = value;
+                Task::none()
+            }
             Message::RequestMutation(mutation) => {
+                if let PendingMutation::ForceClearFinalizer { reason, .. } = &mutation
+                    && let Err(err) = normalize_force_clear_reason(reason)
+                {
+                    self.notice = Some(err);
+                    return Task::none();
+                }
                 self.pending = Some(mutation);
                 Task::none()
             }
@@ -1185,19 +1241,7 @@ impl CockpitApp {
 
         let mut count = 0usize;
         for m in &self.snapshot.machines {
-            let drift_matches = m
-                .drift_state
-                .as_deref()
-                .is_some_and(|d| matches_filter(&self.filter, d));
-            let cordon_matches = m
-                .cordon_reason
-                .as_deref()
-                .is_some_and(|r| matches_filter(&self.filter, r));
-            if !matches_filter(&self.filter, &m.name)
-                && !matches_filter(&self.filter, &m.health)
-                && !drift_matches
-                && !cordon_matches
-            {
+            if !machine_matches_filter(m, &self.filter) {
                 continue;
             }
             if count > 0 {
@@ -1331,6 +1375,43 @@ impl CockpitApp {
                 );
 
             let mut item = column![header].spacing(10);
+
+            if !m.conditions.is_empty() || m.drift_detail.is_some() {
+                let mut cond_row = row![
+                    text("CONDITIONS")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .color(p.muted_foreground),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                for cond in &m.conditions {
+                    cond_row = cond_row.push(signal_badge(
+                        p,
+                        condition_signal_tone(cond),
+                        format_condition_badge_label(cond),
+                    ));
+                }
+                if let Some(detail) = &m.drift_detail {
+                    cond_row = cond_row.push(
+                        text(detail)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    );
+                }
+                item = item.push(cond_row);
+
+                let cond_summary = format_machine_conditions_summary(&m.conditions);
+                let has_attention = m.conditions.iter().any(|c| {
+                    !c.reason.is_empty()
+                        && (!c.status.eq_ignore_ascii_case("true")
+                            || c.kind.eq_ignore_ascii_case("degraded"))
+                });
+                if has_attention && !cond_summary.is_empty() {
+                    item = item.push(text(cond_summary).font(FONT_MONO).size(11).color(p.warning));
+                }
+            }
 
             if let Some(reason) = &m.cordon_reason {
                 item = item.push(
@@ -1826,7 +1907,7 @@ impl CockpitApp {
             panel_header(
                 p,
                 "LIFECYCLE FINALIZERS",
-                "TERMINATING & STUCK CLEANUP OBLIGATIONS",
+                "TERMINATING & STUCK CLEANUP OBLIGATIONS · POST /V1/FINALIZERS/{ID}/FORCE-CLEAR",
             ),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
         ];
@@ -1843,32 +1924,81 @@ impl CockpitApp {
                 .width(Length::Fill),
             );
         } else {
+            let reason_bar = container(
+                row![
+                    text("FORCE-CLEAR REASON")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .color(p.muted_foreground),
+                    text_input(
+                        "Single-line operator reason for force-clear…",
+                        &self.finalizer_reason
+                    )
+                    .style(theme::input_style(p))
+                    .on_input(Message::FinalizerReasonChanged)
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .size(11),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 16])
+            .width(Length::Fill);
+            panel = panel
+                .push(reason_bar)
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+
             for (idx, fin) in self.snapshot.finalizers.iter().enumerate() {
                 if idx > 0 {
                     panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
                 }
                 let is_stuck = fin.phase.eq_ignore_ascii_case("finalizer_stuck");
+                let is_terminal = fin.phase.eq_ignore_ascii_case("terminal");
                 let tone = if is_stuck {
                     SignalTone::Danger
+                } else if is_terminal {
+                    SignalTone::Success
                 } else {
                     SignalTone::Warning
                 };
-                let mut row_col = column![
-                    row![
-                        text(&fin.attempt)
-                            .font(FONT_MONO_BOLD)
-                            .size(12)
-                            .color(p.foreground),
-                        signal_badge(p, tone, fin.phase.to_uppercase()),
-                        text(format!("PENDING: {}", fin.pending_count))
-                            .font(FONT_MONO)
-                            .size(11)
-                            .color(p.muted_foreground),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+
+                let mut fin_header = row![
+                    text(&fin.attempt)
+                        .font(FONT_MONO_BOLD)
+                        .size(12)
+                        .color(p.foreground),
+                    signal_badge(p, tone, fin.phase.to_uppercase()),
+                    text(format!("PENDING: {}", fin.pending_count))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                    horizontal_space(),
                 ]
-                .spacing(4);
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                for key in finalizer_clearable_keys(fin, &self.snapshot.finalizer_pending_keys) {
+                    let reason = self.finalizer_reason.clone();
+                    fin_header = fin_header.push(
+                        button(
+                            text(format!("FORCE CLEAR {key}"))
+                                .font(FONT_MONO_BOLD)
+                                .size(10),
+                        )
+                        .style(theme::danger_button_style(p))
+                        .padding([4, 9])
+                        .on_press(Message::RequestMutation(
+                            PendingMutation::ForceClearFinalizer {
+                                attempt_id: fin.attempt.clone(),
+                                key,
+                                reason,
+                            },
+                        )),
+                    );
+                }
+
+                let mut row_col = column![fin_header].spacing(4);
                 if fin.stuck_key.is_some() || fin.last_error.is_some() {
                     let detail = format!(
                         "{}{}",

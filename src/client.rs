@@ -9,12 +9,12 @@ use serde_json::Value;
 use crate::core::{
     ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CockpitSnapshot, ComputeScaleInput,
     DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL, LivePolicyView,
-    PendingMutation, PrApprovalView, ReconcilePlanSummary, RemediationPreview, WatchBatch,
-    WorkloadIdentityView, api_prefix, build_compute_scale_payload, parse_approvals_json,
-    parse_attempts_json, parse_autoscale_decision_json, parse_claims_json, parse_live_policy_json,
-    parse_machines_json, parse_reconcile_plan_json, parse_remediation_plan_json,
-    parse_snapshot_json, parse_tokens_json, parse_watch_json, parse_windows_json, parse_work_json,
-    parse_workload_identity_json, sanitize_bearer_token, should_refetch_after_watch,
+    PendingMutation, PrApprovalView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch,
+    WorkloadIdentityView, api_prefix, build_compute_scale_payload, build_force_clear_request,
+    parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json, parse_claims_json,
+    parse_live_policy_json, parse_machines_json, parse_reconcile_plan_json,
+    parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
+    parse_windows_json, parse_work_json, parse_workload_identity_json, sanitize_bearer_token,
     summarize_pane_osc7501,
 };
 
@@ -255,8 +255,8 @@ fn fetch_workload_identity(client: &ureq::Agent, base_url: &str) -> Option<Workl
 }
 
 /// Poll `GET /v1/watch?since=<rv>` (or `/api/fleet/watch?since=<rv>`),
-/// surfacing `410 Gone` as `WatchBatch { resync_required: true, .. }`.
-pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchBatch, String> {
+/// surfacing `410 Gone` (and `400` stale/ahead cursor) as `WatchPollBatch { resync_required: true, .. }`.
+pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchPollBatch, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}/watch?since={since_rv}");
@@ -265,12 +265,14 @@ pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchBatch, String> {
             let body = resp
                 .into_string()
                 .map_err(|err| format!("decode {url}: {err}"))?;
-            parse_watch_json(&body).ok_or_else(|| format!("decode {url}: malformed watch payload"))
+            parse_watch_poll_batch(&body)
+                .ok_or_else(|| format!("decode {url}: malformed watch payload"))
         }
-        Err(ureq::Error::Status(410, resp)) => {
+        Err(ureq::Error::Status(410 | 400, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            Ok(parse_watch_json(&body).unwrap_or(WatchBatch {
+            Ok(parse_watch_poll_batch(&body).unwrap_or(WatchPollBatch {
                 head_rv: 0,
+                bookmark_rv: 0,
                 events: Vec::new(),
                 resync_required: true,
             }))
@@ -280,25 +282,36 @@ pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchBatch, String> {
 }
 
 #[derive(Clone, Debug)]
-pub enum WatchPollResult {
-    Unchanged { head_rv: u64, observed_at_ms: u64 },
-    Changed(Box<CockpitSnapshot>),
+pub enum WatchStepOutcome {
+    Batch(WatchPollBatch),
+    Resynced {
+        reason: String,
+        snapshot: Box<CockpitSnapshot>,
+    },
 }
 
-/// Check lightweight `/v1/watch?since=<rv>` before pulling a full `/v1/snapshot`.
-/// Falls back to full snapshot on delta events, `410` `resync_required`, or error.
+/// Poll `/v1/watch?since=<rv>` and return the incremental [`WatchPollBatch`] directly
+/// for in-place application, falling back to a full `/v1/snapshot` fetch only on
+/// `410 Gone` / `resync_required` / stale RV or transport error.
 #[must_use]
-pub fn poll_or_refresh(base_url: &str, current_rv: u64) -> WatchPollResult {
-    if current_rv > 0
-        && let Ok(batch) = poll_watch(base_url, current_rv)
-        && !should_refetch_after_watch(current_rv, &batch)
-    {
-        return WatchPollResult::Unchanged {
-            head_rv: batch.head_rv,
-            observed_at_ms: unix_now_ms(),
+pub fn poll_watch_or_resync(base_url: &str, current_rv: u64) -> WatchStepOutcome {
+    if current_rv == 0 {
+        return WatchStepOutcome::Resynced {
+            reason: "initial snapshot sync".to_owned(),
+            snapshot: Box::new(fetch_snapshot(base_url)),
         };
     }
-    WatchPollResult::Changed(Box::new(fetch_snapshot(base_url)))
+    match poll_watch(base_url, current_rv) {
+        Ok(batch) if !batch.resync_required => WatchStepOutcome::Batch(batch),
+        Ok(_) => WatchStepOutcome::Resynced {
+            reason: "410 resync_required".to_owned(),
+            snapshot: Box::new(fetch_snapshot(base_url)),
+        },
+        Err(err) => WatchStepOutcome::Resynced {
+            reason: format!("watch fallback: {err}"),
+            snapshot: Box::new(fetch_snapshot(base_url)),
+        },
+    }
 }
 
 fn fetch_legacy_snapshot(
@@ -342,6 +355,7 @@ fn fetch_legacy_snapshot(
                 observed_at_ms: now_ms,
                 head_rv: 0,
                 finalizers: Vec::new(),
+                finalizer_pending_keys: Default::default(),
                 reconcile_plan,
                 tokens,
                 approvals,
@@ -349,20 +363,9 @@ fn fetch_legacy_snapshot(
             }
         }
         Err(err) => CockpitSnapshot {
-            machines: Vec::new(),
-            claims: Vec::new(),
-            work: Vec::new(),
-            attempts: Vec::new(),
-            panes: Vec::new(),
             dispatch_state: "unreachable".to_owned(),
             error: Some(err),
-            observed_at_ms: 0,
-            head_rv: 0,
-            finalizers: Vec::new(),
-            reconcile_plan: None,
-            tokens: Vec::new(),
-            approvals: Vec::new(),
-            workload_identity: None,
+            ..CockpitSnapshot::default()
         },
     }
 }
@@ -396,20 +399,9 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
         }
         GetTextOutcome::NotFound => fetch_legacy_snapshot(client, base_url, prefix, now_ms),
         GetTextOutcome::Err(err) => CockpitSnapshot {
-            machines: Vec::new(),
-            claims: Vec::new(),
-            work: Vec::new(),
-            attempts: Vec::new(),
-            panes: Vec::new(),
             dispatch_state: "unreachable".to_owned(),
             error: Some(err),
-            observed_at_ms: 0,
-            head_rv: 0,
-            finalizers: Vec::new(),
-            reconcile_plan: None,
-            tokens: Vec::new(),
-            approvals: Vec::new(),
-            workload_identity: None,
+            ..CockpitSnapshot::default()
         },
     }
 }
@@ -459,6 +451,21 @@ pub fn uncordon_machine(base_url: &str, machine: &str) -> Result<String, String>
     let url = format!("{base_url}{prefix}/machines/{machine}/uncordon");
     post_json(agent(), base_url, &url, serde_json::json!({}))?;
     Ok(format!("Uncordoned host {machine}."))
+}
+
+pub fn force_clear_finalizer(
+    base_url: &str,
+    attempt_id: &str,
+    key: &str,
+    reason: &str,
+) -> Result<String, String> {
+    let (subpath, payload) = build_force_clear_request(attempt_id, key, reason)?;
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}{subpath}");
+    post_json(agent(), base_url, &url, payload)?;
+    Ok(format!(
+        "Force-cleared finalizer '{key}' on attempt {attempt_id}."
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -546,6 +553,14 @@ pub fn execute_mutation(
             }),
             format!("Released claim {scope}."),
         ),
+        PendingMutation::ForceClearFinalizer {
+            attempt_id,
+            key,
+            reason,
+        } => {
+            let msg = force_clear_finalizer(base_url, attempt_id, key, reason)?;
+            return Ok(MutationOutcome::text(msg));
+        }
         PendingMutation::PromptAttempt {
             attempt_id,
             agent_name,

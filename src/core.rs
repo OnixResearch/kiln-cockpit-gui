@@ -14,8 +14,9 @@ use serde_json::Value;
 pub use kiln_ui_core::DEFAULT_NUDGE_TEMPLATE;
 pub use kiln_ui_core::fleet_snapshot::{
     ClaimSnapshot as ClaimRow, CockpitSection as CockpitTab, FinalizerSnapshot as FinalizerRow,
-    PaneSnapshot as PaneRow, WatchBatch, WorkSnapshot as WorkRow, parse_watch_json,
+    PaneSnapshot as PaneRow, WorkSnapshot as WorkRow,
 };
+pub use kiln_ui_core::identity::SignalTone;
 /// Kiln's authoritative 30-second snapshot freshness window for state mutations.
 pub use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 
@@ -23,6 +24,24 @@ pub use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 pub const CLAIM_RENEW_MINUTES: u64 = 30;
 /// Hard upper bound on `max_slots` for any single machine live policy override.
 pub const MAX_MACHINE_SLOT_CAP: u32 = 128;
+/// Maximum UTF-8 byte length for an operator finalizer force-clear reason.
+pub const MAX_FORCE_CLEAR_REASON_BYTES: usize = 256;
+/// Default operator reason pre-filled for finalizer force-clear actions.
+pub const DEFAULT_FORCE_CLEAR_REASON: &str = "operator verified cleanup via kiln-cockpit-gui";
+/// Canonical wire keys accepted by `POST /v1/finalizers/{id}/force-clear`.
+pub const VALID_FINALIZER_KEYS: [&str; 5] = [
+    "worktree_pruned",
+    "claim_released",
+    "herdr_pane_closed",
+    "guest_stopped",
+    "artifact_flushed",
+];
+/// Maximum number of status conditions parsed per machine.
+pub const MAX_CONDITIONS_PER_MACHINE: usize = 16;
+/// Maximum number of watch events accepted in a single `/v1/watch` batch.
+pub const MAX_WATCH_EVENTS_PER_BATCH: usize = 4_096;
+/// Maximum characters displayed for abbreviated revisions in drift detail strings.
+const SHORT_REV_CHARS: usize = 8;
 /// Default compute pool identifier used by cockpit autoscaling actions.
 pub const DEFAULT_AUTOSCALE_POOL_ID: &str = "nix-builders";
 /// Default compute provisioner provider used by cockpit autoscaling actions.
@@ -92,6 +111,17 @@ pub fn tab_label(tab: CockpitTab) -> &'static str {
         .map_or(tab.as_str(), |(_, label)| *label)
 }
 
+/// One typed Kubernetes-style machine condition parsed from `/status/conditions`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MachineConditionSummary {
+    pub kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub observed_generation: Option<u64>,
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MachineRow {
     pub name: String,
@@ -104,6 +134,10 @@ pub struct MachineRow {
     pub free_slots: u64,
     pub cap_slots: u64,
     pub drift_state: Option<String>,
+    #[serde(default)]
+    pub drift_detail: Option<String>,
+    #[serde(default)]
+    pub conditions: Vec<MachineConditionSummary>,
     pub cordon_reason: Option<String>,
     pub taint_count: usize,
 }
@@ -259,6 +293,8 @@ pub struct CockpitSnapshot {
     pub observed_at_ms: u64,
     pub head_rv: u64,
     pub finalizers: Vec<FinalizerRow>,
+    #[serde(default)]
+    pub finalizer_pending_keys: BTreeMap<String, Vec<String>>,
     pub reconcile_plan: Option<ReconcilePlanSummary>,
     #[serde(default)]
     pub tokens: Vec<ApiTokenView>,
@@ -266,6 +302,42 @@ pub struct CockpitSnapshot {
     pub approvals: Vec<PrApprovalView>,
     #[serde(default)]
     pub workload_identity: Option<WorkloadIdentityView>,
+}
+
+/// One typed watch delta frame parsed from `GET /v1/watch?since=<rv>`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchEventFrame {
+    pub rv: u64,
+    pub kind: String,
+    pub resource: String,
+    pub key: String,
+    #[serde(default)]
+    pub payload_json: Option<String>,
+}
+
+/// Parsed response from `GET /v1/watch?since=<rv>`, preserving `Bookmark` `rv`
+/// cursors, incremental `payload_json` deltas, and `410 Gone` (`resync_required`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchPollBatch {
+    pub head_rv: u64,
+    pub bookmark_rv: u64,
+    pub events: Vec<WatchEventFrame>,
+    pub resync_required: bool,
+}
+
+/// Outcome of applying a [`WatchPollBatch`] incrementally to [`CockpitSnapshot`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeltaApplyOutcome {
+    /// Every event (and any `Bookmark` cursor update) was applied in-place;
+    /// callers advance `last_rv` to `cursor_rv` without re-fetching `/v1/snapshot`.
+    Applied {
+        cursor_rv: u64,
+        deltas_applied: usize,
+        bookmark_updated: bool,
+    },
+    /// Watch cursor expired (`410 Gone`), regressed, or an event requires a full
+    /// `/v1/snapshot` reload. Snapshot state is left untouched.
+    FullResyncRequired { reason: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -291,6 +363,11 @@ pub enum PendingMutation {
         identity: String,
         fence: u64,
         scope: String,
+    },
+    ForceClearFinalizer {
+        attempt_id: String,
+        key: String,
+        reason: String,
     },
     PromptAttempt {
         attempt_id: String,
@@ -367,6 +444,15 @@ impl PendingMutation {
             }
             Self::ReleaseClaim { scope, fence, .. } => {
                 format!("RELEASE claim '{scope}' (fence {fence}) immediately?")
+            }
+            Self::ForceClearFinalizer {
+                attempt_id,
+                key,
+                reason,
+            } => {
+                format!(
+                    "FORCE-CLEAR finalizer '{key}' on attempt '{attempt_id}' (reason: \"{reason}\")?"
+                )
             }
             Self::PromptAttempt {
                 agent_name,
@@ -595,6 +681,261 @@ fn extract_slot_totals(value: &Value) -> Vec<(u64, u64)> {
         .unwrap_or_default()
 }
 
+fn clean_inline_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn short_rev(rev: &str) -> String {
+    rev.chars()
+        .filter(|ch| !ch.is_control())
+        .take(SHORT_REV_CHARS)
+        .collect()
+}
+
+/// Returns `true` when `key` is a canonical wire [`FinalizerKey`](kiln-core) name.
+#[must_use]
+pub fn is_valid_finalizer_key(key: &str) -> bool {
+    VALID_FINALIZER_KEYS.contains(&key)
+}
+
+/// Validate and normalize an operator finalizer force-clear reason
+/// (non-empty, single-line, no control chars, `<= MAX_FORCE_CLEAR_REASON_BYTES`).
+pub fn normalize_force_clear_reason(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("force-clear reason must be single-line with no control characters".to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("force-clear reason must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_FORCE_CLEAR_REASON_BYTES {
+        return Err(format!(
+            "force-clear reason exceeds {MAX_FORCE_CLEAR_REASON_BYTES} bytes"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Build the validated subpath and JSON payload for `POST {prefix}/finalizers/{id}/force-clear`.
+pub fn build_force_clear_request(
+    attempt_id: &str,
+    key: &str,
+    reason: &str,
+) -> Result<(String, Value), String> {
+    let attempt = attempt_id.trim();
+    if attempt.is_empty()
+        || attempt.chars().any(char::is_control)
+        || attempt.contains('/')
+        || attempt.chars().any(char::is_whitespace)
+    {
+        return Err("invalid attempt id for finalizer force-clear".to_owned());
+    }
+    let normalized_key = key.trim();
+    if !is_valid_finalizer_key(normalized_key) {
+        return Err(format!("unsupported finalizer key '{normalized_key}'"));
+    }
+    let normalized_reason = normalize_force_clear_reason(reason)?;
+    Ok((
+        format!("/finalizers/{attempt}/force-clear"),
+        serde_json::json!({
+            "key": normalized_key,
+            "reason": normalized_reason,
+        }),
+    ))
+}
+
+/// Collect the ordered, deduplicated finalizer keys eligible for operator force-clear
+/// on a non-terminal finalizer row.
+#[must_use]
+pub fn finalizer_clearable_keys(
+    fin: &FinalizerRow,
+    pending_keys_map: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    if fin.phase.eq_ignore_ascii_case("terminal") {
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    if let Some(stuck) = fin.stuck_key.as_deref()
+        && is_valid_finalizer_key(stuck)
+    {
+        keys.push(stuck.to_owned());
+    }
+    if let Some(pending) = pending_keys_map.get(&fin.attempt) {
+        for key in pending {
+            if is_valid_finalizer_key(key) && !keys.iter().any(|existing| existing == key) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    keys
+}
+
+/// Extract normalized `/status/conditions` entries from a drift or machine JSON object.
+#[must_use]
+pub fn parse_machine_conditions_from_entry(entry: &Value) -> Vec<MachineConditionSummary> {
+    let raw_conditions = entry
+        .pointer("/status/conditions")
+        .or_else(|| entry.get("conditions"))
+        .and_then(Value::as_array);
+    let Some(rows) = raw_conditions else {
+        return Vec::new();
+    };
+    rows.iter()
+        .take(MAX_CONDITIONS_PER_MACHINE)
+        .filter_map(|cond| {
+            let obj = cond.as_object()?;
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())?;
+            let status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())?;
+            let observed_generation = obj.get("observed_generation").and_then(Value::as_u64);
+            let reason = obj
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .unwrap_or_default();
+            Some(MachineConditionSummary {
+                kind,
+                status,
+                observed_generation,
+                reason,
+            })
+        })
+        .collect()
+}
+
+fn parse_drift_detail(
+    drift_state: Option<&str>,
+    drift_obj: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    match (drift_state, drift_obj) {
+        (Some("in_sync"), Some(d)) => {
+            let rev = d.get("rev").and_then(Value::as_str).map(short_rev);
+            let generation = d.get("generation").and_then(Value::as_u64);
+            match (rev, generation) {
+                (Some(r), Some(g)) if !r.is_empty() => Some(format!("rev {r} gen {g}")),
+                (Some(r), None) if !r.is_empty() => Some(format!("rev {r}")),
+                _ => None,
+            }
+        }
+        (Some("drifted"), Some(d)) => {
+            let exp_rev = d
+                .get("expected_rev")
+                .and_then(Value::as_str)
+                .map(short_rev)
+                .filter(|s| !s.is_empty());
+            let obs_rev = d
+                .get("observed_rev")
+                .and_then(Value::as_str)
+                .map(short_rev)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none".to_owned());
+            let exp_gen = d.get("expected_generation").and_then(Value::as_u64);
+            let obs_gen = d.get("observed_generation").and_then(Value::as_u64);
+            match (exp_rev, obs_gen, exp_gen) {
+                (Some(exp), Some(og), Some(eg)) => {
+                    Some(format!("rev {obs_rev}->{exp} gen {og}/{eg}"))
+                }
+                (Some(exp), _, _) => Some(format!("rev {obs_rev}->{exp}")),
+                (None, Some(og), Some(eg)) => Some(format!("gen {og}/{eg}")),
+                _ => None,
+            }
+        }
+        (Some("degraded" | "unknown"), Some(d)) => d
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+/// Format a compact badge label for one machine condition (e.g. `READY=T`, `SYNCED=F`).
+#[must_use]
+pub fn format_condition_badge_label(cond: &MachineConditionSummary) -> String {
+    let short_status = match cond.status.to_ascii_lowercase().as_str() {
+        "true" => "T".to_owned(),
+        "false" => "F".to_owned(),
+        "unknown" => "?".to_owned(),
+        other => other.to_uppercase(),
+    };
+    format!("{}={short_status}", cond.kind.to_uppercase())
+}
+
+/// Map a machine condition to its semantic [`SignalTone`].
+/// Note that `degraded=true` is `Danger` and `degraded=false` is `Success`.
+#[must_use]
+pub fn condition_signal_tone(cond: &MachineConditionSummary) -> SignalTone {
+    let status = cond.status.to_ascii_lowercase();
+    if cond.kind.eq_ignore_ascii_case("degraded") {
+        match status.as_str() {
+            "true" => SignalTone::Danger,
+            "false" => SignalTone::Success,
+            _ => SignalTone::Queued,
+        }
+    } else {
+        match status.as_str() {
+            "true" => SignalTone::Success,
+            "false" if cond.kind.eq_ignore_ascii_case("synced") => SignalTone::Warning,
+            "false" => SignalTone::Danger,
+            _ => SignalTone::Queued,
+        }
+    }
+}
+
+/// Format a human-readable single-line condition summary for a machine.
+#[must_use]
+pub fn format_machine_conditions_summary(conditions: &[MachineConditionSummary]) -> String {
+    if conditions.is_empty() {
+        return String::new();
+    }
+    conditions
+        .iter()
+        .map(|cond| {
+            let show_reason = !cond.reason.is_empty()
+                && (!cond.status.eq_ignore_ascii_case("true")
+                    || cond.kind.eq_ignore_ascii_case("degraded"));
+            if show_reason {
+                format!("{}={} ({})", cond.kind, cond.status, cond.reason)
+            } else {
+                format!("{}={}", cond.kind, cond.status)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Returns `true` when `filter` matches any machine field, drift detail, cordon, or condition.
+#[must_use]
+pub fn machine_matches_filter(m: &MachineRow, filter: &str) -> bool {
+    matches_filter(filter, &m.name)
+        || matches_filter(filter, &m.health)
+        || m.drift_state
+            .as_deref()
+            .is_some_and(|d| matches_filter(filter, d))
+        || m.drift_detail
+            .as_deref()
+            .is_some_and(|d| matches_filter(filter, d))
+        || m.cordon_reason
+            .as_deref()
+            .is_some_and(|r| matches_filter(filter, r))
+        || m.conditions.iter().any(|c| {
+            matches_filter(filter, &c.kind)
+                || matches_filter(filter, &c.status)
+                || matches_filter(filter, &c.reason)
+        })
+}
+
 fn machine_rows_from_snapshots(
     snapshots: Vec<fleet_snapshot::MachineSnapshot>,
     slot_rows: &[(u64, u64)],
@@ -615,6 +956,8 @@ fn machine_rows_from_snapshots(
                 free_slots,
                 cap_slots,
                 drift_state: s.drift_state,
+                drift_detail: None,
+                conditions: Vec::new(),
                 cordon_reason: s.cordon_reason,
                 taint_count: s.taint_count,
             }
@@ -622,16 +965,52 @@ fn machine_rows_from_snapshots(
         .collect()
 }
 
+fn parse_finalizer_pending_keys_map(value: &Value) -> BTreeMap<String, Vec<String>> {
+    let Some(map) = value.get("finalizers").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (attempt, state) in map {
+        let keys: Vec<String> = state
+            .get("pending")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_valid_finalizer_key(s))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !keys.is_empty() {
+            out.insert(attempt.clone(), keys);
+        }
+    }
+    out
+}
+
 #[must_use]
 pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
     let snapshots = fleet_snapshot::parse_machines_json(&value.to_string());
     let slot_rows = extract_slot_totals(value);
-    machine_rows_from_snapshots(snapshots, &slot_rows)
+    let mut rows = machine_rows_from_snapshots(snapshots, &slot_rows);
+    if let Some(raw_machines) = value.get("machines").and_then(Value::as_array) {
+        for (row, raw) in rows
+            .iter_mut()
+            .zip(raw_machines.iter().filter(|v| v.is_object()))
+        {
+            row.conditions = parse_machine_conditions_from_entry(raw);
+            let drift_obj = raw.get("drift").and_then(Value::as_object);
+            row.drift_detail = parse_drift_detail(row.drift_state.as_deref(), drift_obj);
+        }
+    }
+    rows
 }
 
 /// Parse a unified `/v1/snapshot` (or `/api/fleet/snapshot`) JSON response via
 /// [`fleet_snapshot::parse_unified_snapshot_json`] and enrich slots, attempts,
-/// scheduling fallback fields, and dispatch state.
+/// scheduling fallback fields, drift conditions, finalizer keys, and dispatch state.
 #[must_use]
 pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnapshot> {
     let base = fleet_snapshot::parse_unified_snapshot_json(raw, observed_at_ms)?;
@@ -641,6 +1020,38 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         .map(extract_slot_totals)
         .unwrap_or_default();
     let mut machines = machine_rows_from_snapshots(base.machines, &slot_rows);
+
+    let drift_map = value.get("drift").and_then(Value::as_object);
+    let raw_machines_by_name: BTreeMap<&str, &Value> = value
+        .pointer("/machines/machines")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let name = entry.get("machine").and_then(Value::as_str)?;
+                    Some((name, entry))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for m in &mut machines {
+        let entry = drift_map
+            .and_then(|map| map.get(&m.name))
+            .or_else(|| raw_machines_by_name.get(m.name.as_str()).copied());
+        if let Some(entry) = entry {
+            let drift_obj = entry.get("drift").and_then(Value::as_object);
+            if m.drift_state.is_none() {
+                m.drift_state = drift_obj
+                    .and_then(|d| d.get("state"))
+                    .and_then(Value::as_str)
+                    .map(clean_inline_text)
+                    .filter(|s| !s.is_empty());
+            }
+            m.drift_detail = parse_drift_detail(m.drift_state.as_deref(), drift_obj);
+            m.conditions = parse_machine_conditions_from_entry(entry);
+        }
+    }
 
     if let Some(scheduling) = value.get("scheduling") {
         let cordons = scheduling.get("cordons").and_then(Value::as_object);
@@ -670,6 +1081,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         .get("attempts")
         .map(parse_attempts_json)
         .unwrap_or_default();
+    let finalizer_pending_keys = parse_finalizer_pending_keys_map(&value);
     let tokens = value
         .get("tokens")
         .map(|raw_tokens| {
@@ -707,6 +1119,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         observed_at_ms: base.observed_at_ms,
         head_rv: base.head_rv,
         finalizers: base.finalizers,
+        finalizer_pending_keys,
         reconcile_plan: None,
         tokens,
         approvals,
@@ -714,10 +1127,361 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
     })
 }
 
-/// Returns `true` when a `/v1/watch` batch indicates state changed or `410` resync is required.
+/// Parse a `GET /v1/watch?since=<rv>` JSON response, preserving `Bookmark` `rv`
+/// cursors, incremental `payload_json` delta frames, and `410` `resync_required`.
 #[must_use]
-pub fn should_refetch_after_watch(current_rv: u64, batch: &WatchBatch) -> bool {
-    batch.resync_required || batch.head_rv != current_rv || !batch.events.is_empty()
+pub fn parse_watch_poll_batch(raw: &str) -> Option<WatchPollBatch> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    if value.get("code").and_then(Value::as_str) == Some("resync_required") {
+        let head_rv = value
+            .get("current_head_rv")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Some(WatchPollBatch {
+            head_rv,
+            bookmark_rv: 0,
+            events: Vec::new(),
+            resync_required: true,
+        });
+    }
+    let head_rv = value.get("head_rv").and_then(Value::as_u64)?;
+    let mut bookmark_rv = value
+        .pointer("/bookmark/rv")
+        .and_then(Value::as_u64)
+        .unwrap_or(head_rv);
+    let mut events = Vec::new();
+    if let Some(raw_events) = value.get("events") {
+        let arr = raw_events.as_array()?;
+        if arr.len() > MAX_WATCH_EVENTS_PER_BATCH {
+            return None;
+        }
+        for item in arr {
+            let rv = item.get("rv").and_then(Value::as_u64)?;
+            let kind = item.get("kind").and_then(Value::as_str)?.to_owned();
+            let resource = item.get("resource").and_then(Value::as_str)?.to_owned();
+            let key = item.get("key").and_then(Value::as_str)?.to_owned();
+            let payload_json = match item.get("payload_json") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return None,
+            };
+            if kind == "bookmark" || resource == "bookmark" {
+                bookmark_rv = bookmark_rv.max(rv);
+            }
+            events.push(WatchEventFrame {
+                rv,
+                kind,
+                resource,
+                key,
+                payload_json,
+            });
+        }
+    }
+    Some(WatchPollBatch {
+        head_rv,
+        bookmark_rv,
+        events,
+        resync_required: false,
+    })
+}
+
+fn parse_claim_row_from_value(value: &Value, fallback_key: &str) -> Option<ClaimRow> {
+    if !value.is_object() {
+        return None;
+    }
+    let identity = value
+        .get("identity")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_key)
+        .to_owned();
+    if identity.is_empty() {
+        return None;
+    }
+    let scope = value
+        .pointer("/scope/target/repository")
+        .or_else(|| value.pointer("/scope/target/machine"))
+        .and_then(Value::as_str)
+        .unwrap_or("scope")
+        .to_owned();
+    let tool = value
+        .pointer("/holder/tool")
+        .and_then(Value::as_str)
+        .unwrap_or("agent");
+    let host = value
+        .pointer("/holder/host")
+        .and_then(Value::as_str)
+        .unwrap_or("host");
+    let fence = value.get("fence").and_then(Value::as_u64).unwrap_or(0);
+    let purpose = value
+        .get("purpose")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(ClaimRow {
+        identity,
+        scope,
+        holder: format!("{tool}@{host}"),
+        fence,
+        purpose,
+    })
+}
+
+fn parse_finalizer_row_from_value(
+    attempt: &str,
+    value: &Value,
+) -> Option<(FinalizerRow, Vec<String>)> {
+    let phase_obj = value.get("phase")?;
+    let phase = phase_obj
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let pending_keys: Vec<String> = value
+        .get("pending")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_valid_finalizer_key(s))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let pending_count = value
+        .get("pending")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let stuck_key = phase_obj
+        .get("stuck_key")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let last_error = phase_obj
+        .get("last_error")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some((
+        FinalizerRow {
+            attempt: attempt.to_owned(),
+            phase,
+            pending_count,
+            stuck_key,
+            last_error,
+        },
+        pending_keys,
+    ))
+}
+
+fn apply_claim_delta(snapshot: &mut CockpitSnapshot, ev: &WatchEventFrame) -> Result<(), String> {
+    match ev.kind.as_str() {
+        "deleted" => {
+            snapshot.claims.retain(|c| c.identity != ev.key);
+            Ok(())
+        }
+        "added" | "modified" => {
+            let raw = ev
+                .payload_json
+                .as_deref()
+                .ok_or_else(|| "claim delta missing payload_json".to_owned())?;
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|_| "claim delta invalid payload_json".to_owned())?;
+            let row = parse_claim_row_from_value(&val, &ev.key)
+                .ok_or_else(|| "claim delta malformed".to_owned())?;
+            if let Some(existing) = snapshot
+                .claims
+                .iter_mut()
+                .find(|c| c.identity == row.identity)
+            {
+                *existing = row;
+            } else {
+                snapshot.claims.push(row);
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported claim watch kind '{other}'")),
+    }
+}
+
+fn apply_machine_drift_delta(
+    snapshot: &mut CockpitSnapshot,
+    ev: &WatchEventFrame,
+) -> Result<(), String> {
+    let raw = ev
+        .payload_json
+        .as_deref()
+        .ok_or_else(|| "machine_drift delta missing payload_json".to_owned())?;
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|_| "machine_drift delta invalid payload_json".to_owned())?;
+    let Some(drift_obj) = val.get("drift").and_then(Value::as_object) else {
+        return Err(
+            "machine spec changed; full resync required for drift classification".to_owned(),
+        );
+    };
+    let drift_state = drift_obj
+        .get("state")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    let drift_detail = parse_drift_detail(drift_state.as_deref(), Some(drift_obj));
+    let conditions = parse_machine_conditions_from_entry(&val);
+    let machine = snapshot
+        .machines
+        .iter_mut()
+        .find(|m| m.name == ev.key)
+        .ok_or_else(|| format!("unknown machine '{}' in drift delta", ev.key))?;
+    machine.drift_state = drift_state;
+    machine.drift_detail = drift_detail;
+    machine.conditions = conditions;
+    Ok(())
+}
+
+fn apply_machine_scheduling_delta(
+    snapshot: &mut CockpitSnapshot,
+    ev: &WatchEventFrame,
+) -> Result<(), String> {
+    let raw = ev
+        .payload_json
+        .as_deref()
+        .ok_or_else(|| "machine_scheduling delta missing payload_json".to_owned())?;
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|_| "machine_scheduling delta invalid payload_json".to_owned())?;
+    let machine = snapshot
+        .machines
+        .iter_mut()
+        .find(|m| m.name == ev.key)
+        .ok_or_else(|| format!("unknown machine '{}' in scheduling delta", ev.key))?;
+    if val.as_str() == Some("Active") {
+        machine.cordon_reason = None;
+        return Ok(());
+    }
+    if let Some(reason) = val.pointer("/Cordoned/reason").and_then(Value::as_str) {
+        machine.cordon_reason = Some(clean_inline_text(reason));
+        return Ok(());
+    }
+    if let Some(taints) = val.as_array() {
+        machine.taint_count = taints.len();
+        return Ok(());
+    }
+    Err("unrecognized machine_scheduling payload".to_owned())
+}
+
+fn apply_finalizer_delta(
+    snapshot: &mut CockpitSnapshot,
+    ev: &WatchEventFrame,
+) -> Result<(), String> {
+    match ev.kind.as_str() {
+        "deleted" => {
+            snapshot.finalizers.retain(|f| f.attempt != ev.key);
+            snapshot.finalizer_pending_keys.remove(&ev.key);
+            Ok(())
+        }
+        "added" | "modified" => {
+            let raw = ev
+                .payload_json
+                .as_deref()
+                .ok_or_else(|| "finalizer delta missing payload_json".to_owned())?;
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|_| "finalizer delta invalid payload_json".to_owned())?;
+            let (row, pending_keys) = parse_finalizer_row_from_value(&ev.key, &val)
+                .ok_or_else(|| "finalizer delta malformed".to_owned())?;
+            if pending_keys.is_empty() {
+                snapshot.finalizer_pending_keys.remove(&row.attempt);
+            } else {
+                snapshot
+                    .finalizer_pending_keys
+                    .insert(row.attempt.clone(), pending_keys);
+            }
+            if let Some(existing) = snapshot
+                .finalizers
+                .iter_mut()
+                .find(|f| f.attempt == row.attempt)
+            {
+                *existing = row;
+            } else {
+                snapshot.finalizers.push(row);
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported finalizer watch kind '{other}'")),
+    }
+}
+
+/// Pure, atomic in-place incremental watch-delta applier for `kiln-cockpit-gui`.
+///
+/// Applies supported deltas (`claim`, `machine_drift`, `machine_scheduling`,
+/// `finalizer`, `disruption_budget`) and advances `last_rv` on `Bookmark` and
+/// every event without re-fetching `/v1/snapshot`. Leaves `snapshot` untouched
+/// and returns [`DeltaApplyOutcome::FullResyncRequired`] on `410`
+/// `resync_required`, RV regression/reordering, or events requiring full resync.
+#[must_use]
+pub fn apply_watch_batch(
+    snapshot: &mut CockpitSnapshot,
+    last_rv: u64,
+    batch: &WatchPollBatch,
+    observed_at_ms: u64,
+) -> DeltaApplyOutcome {
+    if batch.resync_required {
+        return DeltaApplyOutcome::FullResyncRequired {
+            reason: "410 resync_required".to_owned(),
+        };
+    }
+    if batch.head_rv < last_rv {
+        return DeltaApplyOutcome::FullResyncRequired {
+            reason: format!(
+                "watch head_rv {} regressed below last_rv {}",
+                batch.head_rv, last_rv
+            ),
+        };
+    }
+
+    let mut next_snapshot = snapshot.clone();
+    let mut cursor_rv = last_rv;
+    let mut deltas_applied = 0usize;
+    let mut bookmark_updated = false;
+
+    for ev in &batch.events {
+        if ev.rv < cursor_rv {
+            return DeltaApplyOutcome::FullResyncRequired {
+                reason: format!("non-monotonic watch event rv {} < {}", ev.rv, cursor_rv),
+            };
+        }
+        if ev.kind == "bookmark" || ev.resource == "bookmark" {
+            if ev.rv > cursor_rv {
+                cursor_rv = ev.rv;
+                bookmark_updated = true;
+            }
+            continue;
+        }
+        let step = match ev.resource.as_str() {
+            "claim" => apply_claim_delta(&mut next_snapshot, ev),
+            "machine_drift" => apply_machine_drift_delta(&mut next_snapshot, ev),
+            "machine_scheduling" => apply_machine_scheduling_delta(&mut next_snapshot, ev),
+            "finalizer" => apply_finalizer_delta(&mut next_snapshot, ev),
+            "disruption_budget" => Ok(()),
+            other => Err(format!("watch resource '{other}' requires full resync")),
+        };
+        if let Err(reason) = step {
+            return DeltaApplyOutcome::FullResyncRequired { reason };
+        }
+        cursor_rv = cursor_rv.max(ev.rv);
+        deltas_applied = deltas_applied.saturating_add(1);
+    }
+
+    let next_rv = cursor_rv.max(batch.bookmark_rv).max(batch.head_rv);
+    if next_rv > last_rv {
+        bookmark_updated = true;
+    }
+    next_snapshot.head_rv = next_rv;
+    next_snapshot.observed_at_ms = observed_at_ms;
+    next_snapshot.error = None;
+    *snapshot = next_snapshot;
+
+    DeltaApplyOutcome::Applied {
+        cursor_rv: next_rv,
+        deltas_applied,
+        bookmark_updated,
+    }
 }
 
 fn format_halt_reason(reason: &Value) -> String {
@@ -1340,8 +2104,14 @@ pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
             (Some(c), Some(mem), None) => format!("CPU {c}% · RAM {mem}%"),
             _ => "no pressure sample".to_owned(),
         };
+        let cond_summary = format_machine_conditions_summary(&m.conditions);
+        let cond_suffix = if cond_summary.is_empty() {
+            String::new()
+        } else {
+            format!(" · cond[{cond_summary}]")
+        };
         out.push_str(&format!(
-            "  - {:<18} {:<11} [{drift}]{cordon} taints={} {pressure} (slots {}/{})\n",
+            "  - {:<18} {:<11} [{drift}]{cordon} taints={} {pressure} (slots {}/{}){cond_suffix}\n",
             m.name, state, m.taint_count, m.free_slots, m.cap_slots
         ));
     }
@@ -1561,30 +2331,34 @@ mod tests {
     #[test]
     fn parses_watch_batches_and_410_resync_required() {
         let unchanged_raw = r#"{"head_rv":42,"events":[]}"#;
-        let unchanged = parse_watch_json(unchanged_raw);
+        let unchanged = parse_watch_poll_batch(unchanged_raw);
         assert!(unchanged.is_some());
         if let Some(batch) = unchanged {
-            assert!(!should_refetch_after_watch(42, &batch));
-            assert!(should_refetch_after_watch(41, &batch));
+            assert!(!batch.resync_required);
+            assert_eq!(batch.head_rv, 42);
+            assert_eq!(batch.bookmark_rv, 42);
+            assert!(batch.events.is_empty());
         }
 
-        let delta_raw = r#"{"head_rv":43,"events":[{"rv":43,"kind":"modified","resource":"machine_cordon","key":"aspen3"}]}"#;
-        let delta = parse_watch_json(delta_raw);
+        let delta_raw = r#"{"head_rv":43,"events":[{"rv":43,"kind":"modified","resource":"machine_scheduling","key":"aspen3","payload_json":"\"Active\""}]}"#;
+        let delta = parse_watch_poll_batch(delta_raw);
         assert!(delta.is_some());
         if let Some(batch) = delta {
             assert!(!batch.resync_required);
             assert_eq!(batch.head_rv, 43);
             assert_eq!(batch.events.len(), 1);
-            assert!(should_refetch_after_watch(42, &batch));
+            assert_eq!(
+                batch.events.first().and_then(|e| e.payload_json.as_deref()),
+                Some("\"Active\"")
+            );
         }
 
         let gone_raw = r#"{"code":"resync_required","current_head_rv":99}"#;
-        let gone = parse_watch_json(gone_raw);
+        let gone = parse_watch_poll_batch(gone_raw);
         assert!(gone.is_some());
         if let Some(batch) = gone {
             assert!(batch.resync_required);
             assert_eq!(batch.head_rv, 99);
-            assert!(should_refetch_after_watch(99, &batch));
         }
     }
 
@@ -2354,5 +3128,381 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(1_000)
         );
+    }
+
+    #[test]
+    fn force_clear_finalizer_validation_routing_and_clearable_keys() {
+        let (subpath, payload) =
+            build_force_clear_request("att-42", "worktree_pruned", "  verified clean  ")
+                .unwrap_or_default();
+        assert_eq!(subpath, "/finalizers/att-42/force-clear");
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "key": "worktree_pruned",
+                "reason": "verified clean"
+            })
+        );
+
+        let mutation = PendingMutation::ForceClearFinalizer {
+            attempt_id: "att-42".to_owned(),
+            key: "claim_released".to_owned(),
+            reason: "stale fence cleared".to_owned(),
+        };
+        let summary = mutation.summary();
+        assert!(summary.contains("FORCE-CLEAR"));
+        assert!(summary.contains("claim_released"));
+        assert!(summary.contains("att-42"));
+        assert!(summary.contains("stale fence cleared"));
+
+        // Negative cases fail closed.
+        assert!(build_force_clear_request("", "worktree_pruned", "ok").is_err());
+        assert!(build_force_clear_request("att/bad", "worktree_pruned", "ok").is_err());
+        assert!(build_force_clear_request("att-42", "bogus_key", "ok").is_err());
+        assert!(build_force_clear_request("att-42", "worktree_pruned", "   ").is_err());
+        assert!(build_force_clear_request("att-42", "worktree_pruned", "line1\nline2").is_err());
+        let too_long = "x".repeat(MAX_FORCE_CLEAR_REASON_BYTES + 1);
+        assert!(build_force_clear_request("att-42", "worktree_pruned", &too_long).is_err());
+
+        // Clearable key ordering prioritizes stuck_key, deduplicates pending keys,
+        // and returns empty for terminal attempts.
+        let mut pending_map = BTreeMap::new();
+        pending_map.insert(
+            "att-stuck".to_owned(),
+            vec!["claim_released".to_owned(), "worktree_pruned".to_owned()],
+        );
+        pending_map.insert("att-term".to_owned(), vec!["worktree_pruned".to_owned()]);
+        let stuck_row = FinalizerRow {
+            attempt: "att-stuck".to_owned(),
+            phase: "finalizer_stuck".to_owned(),
+            pending_count: 2,
+            stuck_key: Some("worktree_pruned".to_owned()),
+            last_error: Some("dirty".to_owned()),
+        };
+        assert_eq!(
+            finalizer_clearable_keys(&stuck_row, &pending_map),
+            vec!["worktree_pruned".to_owned(), "claim_released".to_owned()]
+        );
+        let term_row = FinalizerRow {
+            attempt: "att-term".to_owned(),
+            phase: "terminal".to_owned(),
+            pending_count: 0,
+            stuck_key: None,
+            last_error: None,
+        };
+        assert!(finalizer_clearable_keys(&term_row, &pending_map).is_empty());
+    }
+
+    #[test]
+    fn machine_conditions_parse_format_tone_and_filter() {
+        let raw = r#"{
+            "head_rv": 88,
+            "machines": {
+                "machines": [
+                    {
+                        "machine": "aspen3",
+                        "health": "available",
+                        "draining": false,
+                        "slots": { "omp": { "free": 2, "capacity": 4 } }
+                    }
+                ]
+            },
+            "drift": {
+                "aspen3": {
+                    "machine": "aspen3",
+                    "drift": {
+                        "state": "drifted",
+                        "expected_rev": "abcdef1234567890",
+                        "observed_rev": "1111222233334444",
+                        "expected_generation": 9,
+                        "observed_generation": 8
+                    },
+                    "status": {
+                        "machine": "aspen3",
+                        "observed_generation": 8,
+                        "conditions": [
+                            { "kind": "ready", "status": "true", "observed_generation": 8, "reason": "all units active", "updated_ms": 100 },
+                            { "kind": "synced", "status": "false", "observed_generation": 8, "reason": "generation mismatch", "updated_ms": 100 },
+                            { "kind": "smoke_passed", "status": "unknown", "observed_generation": 8, "reason": "", "updated_ms": 100 },
+                            { "kind": "degraded", "status": "false", "observed_generation": 8, "reason": "", "updated_ms": 100 }
+                        ]
+                    }
+                }
+            },
+            "claims": { "claims": [] },
+            "work": { "ranked": [], "blocked": [] },
+            "attempts": { "attempts": [] },
+            "finalizers": {}
+        }"#;
+
+        let Some(snap) = parse_snapshot_json(raw, 5_000) else {
+            assert!(parse_snapshot_json(raw, 5_000).is_some());
+            return;
+        };
+        let Some(m) = snap.machines.first() else {
+            assert!(!snap.machines.is_empty());
+            return;
+        };
+        assert_eq!(m.drift_state.as_deref(), Some("drifted"));
+        assert_eq!(
+            m.drift_detail.as_deref(),
+            Some("rev 11112222->abcdef12 gen 8/9")
+        );
+        assert_eq!(m.conditions.len(), 4);
+
+        let labels: Vec<String> = m
+            .conditions
+            .iter()
+            .map(format_condition_badge_label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["READY=T", "SYNCED=F", "SMOKE_PASSED=?", "DEGRADED=F"]
+        );
+
+        let tones: Vec<SignalTone> = m.conditions.iter().map(condition_signal_tone).collect();
+        assert_eq!(
+            tones,
+            vec![
+                SignalTone::Success,
+                SignalTone::Warning,
+                SignalTone::Queued,
+                SignalTone::Success
+            ]
+        );
+        let degraded_true = MachineConditionSummary {
+            kind: "degraded".to_owned(),
+            status: "true".to_owned(),
+            observed_generation: Some(9),
+            reason: "systemd failed".to_owned(),
+        };
+        assert_eq!(condition_signal_tone(&degraded_true), SignalTone::Danger);
+
+        let summary = format_machine_conditions_summary(&m.conditions);
+        assert_eq!(
+            summary,
+            "ready=true, synced=false (generation mismatch), smoke_passed=unknown, degraded=false"
+        );
+        assert!(machine_matches_filter(m, "generation mismatch"));
+        assert!(machine_matches_filter(m, "smoke_passed"));
+        assert!(!machine_matches_filter(m, "nonexistent-host"));
+
+        let plain = format_plain_snapshot("http://127.0.0.1:8095", &snap);
+        assert!(plain.contains("cond[ready=true, synced=false (generation mismatch)"));
+    }
+
+    #[test]
+    fn watch_deltas_and_bookmark_rv_apply_in_place_and_410_triggers_resync() {
+        let mut snap = CockpitSnapshot {
+            machines: vec![MachineRow {
+                name: "aspen3".into(),
+                health: "available".into(),
+                drift_state: Some("in_sync".into()),
+                ..MachineRow::default()
+            }],
+            head_rv: 10,
+            observed_at_ms: 1_000,
+            dispatch_state: "running".into(),
+            ..CockpitSnapshot::default()
+        };
+
+        // 1. Bookmark-only advancement updates head_rv & observed_at_ms in-place without resync.
+        let bm_raw = r#"{
+            "head_rv": 14,
+            "since_rv": 10,
+            "events": [
+                { "rv": 14, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+            ],
+            "bookmark": { "rv": 14, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+        }"#;
+        let Some(bm_batch) = parse_watch_poll_batch(bm_raw) else {
+            assert!(parse_watch_poll_batch(bm_raw).is_some());
+            return;
+        };
+        assert_eq!(
+            apply_watch_batch(&mut snap, 10, &bm_batch, 2_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 14,
+                deltas_applied: 0,
+                bookmark_updated: true,
+            }
+        );
+        assert_eq!(snap.head_rv, 14);
+        assert_eq!(snap.observed_at_ms, 2_000);
+
+        // 2. Multi-resource incremental delta batch: claim add + cordon + drift/conditions + finalizer.
+        let claim_payload = serde_json::json!({
+            "identity": "clm-1",
+            "scope": { "target": { "repository": "onixresearch/kiln" } },
+            "holder": { "tool": "antigravity", "host": "aspen3" },
+            "fence": 77,
+            "purpose": "verify watch"
+        })
+        .to_string();
+        let cordon_payload = serde_json::json!({
+            "Cordoned": { "reason": "kernel deploy", "since_ms": 1, "drain_deadline_ms": 2 }
+        })
+        .to_string();
+        let drift_payload = serde_json::json!({
+            "machine": "aspen3",
+            "status": {
+                "conditions": [
+                    { "kind": "ready", "status": "false", "reason": "rebooting" },
+                    { "kind": "degraded", "status": "true", "reason": "kernel switch" }
+                ]
+            },
+            "drift": {
+                "state": "degraded",
+                "reason": "rebooting"
+            }
+        })
+        .to_string();
+        let fin_payload = serde_json::json!({
+            "phase": {
+                "phase": "finalizer_stuck",
+                "stuck_key": "worktree_pruned",
+                "last_error": "permission denied"
+            },
+            "pending": ["worktree_pruned"]
+        })
+        .to_string();
+        let delta_raw = serde_json::json!({
+            "head_rv": 18,
+            "events": [
+                { "rv": 15, "kind": "added", "resource": "claim", "key": "clm-1", "payload_json": claim_payload },
+                { "rv": 16, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": cordon_payload },
+                { "rv": 17, "kind": "modified", "resource": "machine_drift", "key": "aspen3", "payload_json": drift_payload },
+                { "rv": 18, "kind": "added", "resource": "finalizer", "key": "att-9", "payload_json": fin_payload }
+            ],
+            "bookmark": { "rv": 19, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+        })
+        .to_string();
+        let Some(delta_batch) = parse_watch_poll_batch(&delta_raw) else {
+            assert!(parse_watch_poll_batch(&delta_raw).is_some());
+            return;
+        };
+        assert_eq!(
+            apply_watch_batch(&mut snap, 14, &delta_batch, 3_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 19,
+                deltas_applied: 4,
+                bookmark_updated: true,
+            }
+        );
+        assert_eq!(snap.head_rv, 19);
+        assert_eq!(snap.claims.len(), 1);
+        assert_eq!(
+            snap.claims.first().map(|c| c.scope.as_str()),
+            Some("onixresearch/kiln")
+        );
+        assert_eq!(
+            snap.machines
+                .first()
+                .and_then(|m| m.cordon_reason.as_deref()),
+            Some("kernel deploy")
+        );
+        assert_eq!(
+            snap.machines.first().and_then(|m| m.drift_state.as_deref()),
+            Some("degraded")
+        );
+        assert_eq!(
+            snap.machines
+                .first()
+                .and_then(|m| m.drift_detail.as_deref()),
+            Some("rebooting")
+        );
+        assert_eq!(snap.machines.first().map(|m| m.conditions.len()), Some(2));
+        assert_eq!(snap.finalizers.len(), 1);
+        assert_eq!(
+            snap.finalizer_pending_keys.get("att-9"),
+            Some(&vec!["worktree_pruned".to_owned()])
+        );
+
+        // 3. Delete claim + uncordon + force-clear finalizer terminal transition in-place.
+        let terminal_fin = serde_json::json!({
+            "phase": {
+                "phase": "terminal",
+                "outcome": "succeeded",
+                "completed_ms": 3500,
+                "force_cleared": true
+            },
+            "pending": []
+        })
+        .to_string();
+        let cleanup_raw = serde_json::json!({
+            "head_rv": 22,
+            "events": [
+                { "rv": 20, "kind": "deleted", "resource": "claim", "key": "clm-1" },
+                { "rv": 21, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": "\"Active\"" },
+                { "rv": 22, "kind": "modified", "resource": "finalizer", "key": "att-9", "payload_json": terminal_fin }
+            ],
+            "bookmark": { "rv": 22, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+        })
+        .to_string();
+        let Some(cleanup_batch) = parse_watch_poll_batch(&cleanup_raw) else {
+            assert!(parse_watch_poll_batch(&cleanup_raw).is_some());
+            return;
+        };
+        assert_eq!(
+            apply_watch_batch(&mut snap, 19, &cleanup_batch, 4_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 22,
+                deltas_applied: 3,
+                bookmark_updated: true,
+            }
+        );
+        assert!(snap.claims.is_empty());
+        assert_eq!(
+            snap.machines
+                .first()
+                .and_then(|m| m.cordon_reason.as_deref()),
+            None
+        );
+        assert!(!snap.finalizer_pending_keys.contains_key("att-9"));
+        assert_eq!(
+            snap.finalizers.first().map(|f| f.phase.as_str()),
+            Some("terminal")
+        );
+
+        // 4. 410 resync_required, RV regression, and unsupported resource fail closed atomically.
+        let gone_raw = r#"{"code":"resync_required","current_head_rv":200}"#;
+        let Some(gone_batch) = parse_watch_poll_batch(gone_raw) else {
+            assert!(parse_watch_poll_batch(gone_raw).is_some());
+            return;
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, 22, &gone_batch, 5_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+        assert_eq!(snap.head_rv, 22);
+
+        let regressed = WatchPollBatch {
+            head_rv: 5,
+            bookmark_rv: 5,
+            events: Vec::new(),
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, 22, &regressed, 5_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+
+        let unsupported = WatchPollBatch {
+            head_rv: 24,
+            bookmark_rv: 24,
+            events: vec![WatchEventFrame {
+                rv: 23,
+                kind: "added".to_owned(),
+                resource: "work".to_owned(),
+                key: "wk-1".to_owned(),
+                payload_json: None,
+            }],
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, 22, &unsupported, 5_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+        assert_eq!(snap.head_rv, 22);
     }
 }
