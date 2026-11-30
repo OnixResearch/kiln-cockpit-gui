@@ -38,7 +38,7 @@
         cargoDeps = importCargoLock {
           lockFile = ./Cargo.lock;
           outputHashes = {
-            "kiln-ui-core-0.1.0" = "sha256-Xf3qgqOU+dLpa4r6K48DVK2WoZi3oK+GJu0qwbTiGuw=";
+            "kiln-ui-core-0.1.0" = "sha256-ukiFCDDrQzpIrIF1FpBcDNUYvcDinCP6D1uMPygaR8I=";
           };
         };
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
