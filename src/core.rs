@@ -281,11 +281,71 @@ pub fn build_compute_scale_payload(input: &ComputeScaleInput<'_>) -> Value {
     })
 }
 
+/// Side-map metadata for a queued work item parsed from `/v1/work` or `/v1/snapshot`
+/// (with fallback inference from `/v1/attempts` and `/v1/dispatch/status`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkItemMeta {
+    #[serde(default)]
+    pub identity: String,
+    #[serde(default)]
+    pub exhausted: bool,
+    #[serde(default)]
+    pub attempt_count: u32,
+    #[serde(default)]
+    pub budget_attempts: Option<u32>,
+    #[serde(default)]
+    pub dispatch_target: String,
+    #[serde(default)]
+    pub deferral_reason: Option<String>,
+    #[serde(default)]
+    pub permitted_paths: Vec<String>,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub blocked_reasons: Vec<String>,
+    #[serde(default)]
+    pub has_server_budget: bool,
+}
+
+/// Queue-level summary counters returned by `/v1/work` and `/v1/snapshot`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkQueueSummary {
+    #[serde(default)]
+    pub ready_unclaimed: u32,
+    #[serde(default)]
+    pub total_ranked: u32,
+    #[serde(default)]
+    pub total_blocked: u32,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Aggregated badge counts rendered in the View 3 Work Queue summary strip.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WorkQueueCounts {
+    pub total: usize,
+    pub fleet_ready: usize,
+    pub lattice: usize,
+    pub exhausted: usize,
+    pub blocked: usize,
+    pub truncated: bool,
+}
+
+/// Canonical lookup key for [`WorkItemMeta`] in [`CockpitSnapshot::work_meta`].
+#[must_use]
+pub fn work_meta_key(repository: &str, title: &str) -> String {
+    format!("{repository}\0{title}")
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
     pub claims: Vec<ClaimRow>,
     pub work: Vec<WorkRow>,
+    #[serde(default)]
+    pub work_meta: BTreeMap<String, WorkItemMeta>,
+    #[serde(default)]
+    pub work_summary: WorkQueueSummary,
     pub attempts: Vec<AttemptRow>,
     pub panes: Vec<PaneRow>,
     pub dispatch_state: String,
@@ -774,21 +834,141 @@ pub fn format_pane_subtitle(command: &str, title: &str) -> String {
     }
 }
 
-/// Returns `true` when `filter` matches a work item's repository, title, status, or priority.
+/// Classify a work item into its View 3 status badge label and semantic tone.
 #[must_use]
-pub fn work_matches_filter(w: &WorkRow, filter: &str) -> bool {
+pub fn classify_work_badge(w: &WorkRow, meta: Option<&WorkItemMeta>) -> (&'static str, SignalTone) {
+    if w.blocked {
+        ("BLK", SignalTone::Warning)
+    } else if meta.is_some_and(|m| m.exhausted) {
+        ("EXH", SignalTone::Danger)
+    } else if w.interactive {
+        ("INT", SignalTone::Success)
+    } else {
+        ("LAT", SignalTone::Queued)
+    }
+}
+
+/// Summarize live View 3 Work Queue counts across all listed rows and server totals.
+#[must_use]
+pub fn summarize_work_queue(
+    work: &[WorkRow],
+    meta: &BTreeMap<String, WorkItemMeta>,
+    summary: &WorkQueueSummary,
+) -> WorkQueueCounts {
+    let mut fleet_ready = 0usize;
+    let mut lattice = 0usize;
+    let mut exhausted = 0usize;
+    let mut listed_blocked = 0usize;
+    for w in work {
+        let item_meta = meta.get(&work_meta_key(&w.repository, &w.title));
+        match classify_work_badge(w, item_meta).0 {
+            "BLK" => listed_blocked = listed_blocked.saturating_add(1),
+            "EXH" => exhausted = exhausted.saturating_add(1),
+            "INT" => fleet_ready = fleet_ready.saturating_add(1),
+            _ => lattice = lattice.saturating_add(1),
+        }
+    }
+    let blocked = listed_blocked.max(usize::try_from(summary.total_blocked).unwrap_or(0));
+    let reported_total =
+        usize::try_from(summary.total_ranked.saturating_add(summary.total_blocked))
+            .unwrap_or(work.len());
+    let total = work.len().max(reported_total);
+    WorkQueueCounts {
+        total,
+        fleet_ready,
+        lattice,
+        exhausted,
+        blocked,
+        truncated: summary.truncated,
+    }
+}
+
+/// Format concise, safely-bounded secondary metadata for a work item row.
+#[must_use]
+pub fn format_work_secondary_meta(w: &WorkRow, meta: Option<&WorkItemMeta>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(m) = meta {
+        if m.attempt_count > 0 || m.exhausted {
+            if let Some(budget) = m.budget_attempts {
+                parts.push(format!("{}/{budget} attempts", m.attempt_count));
+            } else if m.attempt_count == 1 {
+                parts.push("1 attempt".to_owned());
+            } else {
+                parts.push(format!("{} attempts", m.attempt_count));
+            }
+        }
+        if !m.source_kind.is_empty() {
+            parts.push(clean_inline_text(&m.source_kind));
+        }
+        if w.blocked && !m.blocked_reasons.is_empty() {
+            parts.push(abbreviate_id(&m.blocked_reasons.join(", "), 88));
+        } else if let Some(reason) = &m.deferral_reason {
+            let cleaned = clean_inline_text(reason);
+            if !cleaned.is_empty() {
+                parts.push(abbreviate_id(&cleaned, 96));
+            }
+        } else if !m.permitted_paths.is_empty() {
+            let preview: Vec<&str> = m
+                .permitted_paths
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let suffix = if m.permitted_paths.len() > 3 {
+                ", …"
+            } else {
+                ""
+            };
+            parts.push(abbreviate_id(
+                &format!("paths: {}{suffix}", preview.join(", ")),
+                88,
+            ));
+        }
+    } else if !w.blocked && !w.interactive {
+        parts.push("work does not permit interactive_agent; left for Lattice".to_owned());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  ·  "))
+    }
+}
+
+/// Returns `true` when `filter` matches a work item's repository, title, status,
+/// priority, dispatch target, deferral reason, source kind, or permitted paths.
+#[must_use]
+pub fn work_matches_filter(w: &WorkRow, meta: Option<&WorkItemMeta>, filter: &str) -> bool {
     let status = if w.blocked {
         "blocked blk"
+    } else if meta.is_some_and(|m| m.exhausted) {
+        "exhausted exh"
     } else if w.interactive {
-        "interactive int"
+        "interactive int fleet"
     } else {
-        "ready rdy"
+        "lattice lat"
     };
     let prio = format!("p{}", w.priority);
-    matches_filter(filter, &w.repository)
+    if matches_filter(filter, &w.repository)
         || matches_filter(filter, &w.title)
         || matches_filter(filter, status)
         || matches_filter(filter, &prio)
+    {
+        return true;
+    }
+    if let Some(m) = meta {
+        return matches_filter(filter, &m.dispatch_target)
+            || matches_filter(filter, &m.source_kind)
+            || m.deferral_reason
+                .as_deref()
+                .is_some_and(|reason| matches_filter(filter, reason))
+            || m.permitted_paths
+                .iter()
+                .any(|path| matches_filter(filter, path))
+            || m.blocked_reasons
+                .iter()
+                .any(|reason| matches_filter(filter, reason));
+    }
+    false
 }
 
 /// Classify an Egglog verification receipt or error text into a semantic [`SignalTone`] and badge label.
@@ -1271,10 +1451,23 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         .and_then(Value::as_str)
         .map_or(base.dispatch_state, ToOwned::to_owned);
 
+    let (mut work_meta, work_summary) = value
+        .get("work")
+        .map(parse_work_meta_and_summary)
+        .unwrap_or_default();
+    enrich_work_meta_with_fallbacks(
+        &base.work,
+        &mut work_meta,
+        value.get("attempts"),
+        value.get("dispatch"),
+    );
+
     Some(CockpitSnapshot {
         machines,
         claims: base.claims,
         work: base.work,
+        work_meta,
+        work_summary,
         attempts,
         panes: base.panes,
         dispatch_state,
@@ -2053,6 +2246,278 @@ pub fn parse_claims_json(value: &Value) -> Vec<ClaimRow> {
 #[must_use]
 pub fn parse_work_json(value: &Value) -> Vec<WorkRow> {
     fleet_snapshot::parse_work_json(&value.to_string())
+}
+
+/// Extract per-item [`WorkItemMeta`] and [`WorkQueueSummary`] from raw `/v1/work` JSON
+/// (or the `"work"` object inside `/v1/snapshot`).
+#[must_use]
+pub fn parse_work_meta_and_summary(
+    value: &Value,
+) -> (BTreeMap<String, WorkItemMeta>, WorkQueueSummary) {
+    let mut meta = BTreeMap::new();
+    let ranked_arr = value.get("ranked").and_then(Value::as_array);
+    let blocked_arr = value.get("blocked").and_then(Value::as_array);
+
+    let ready_unclaimed = value
+        .get("ready_unclaimed")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let total_ranked = value
+        .get("total_ranked")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| {
+            ranked_arr
+                .and_then(|arr| u32::try_from(arr.len()).ok())
+                .unwrap_or(0)
+        });
+    let total_blocked = value
+        .get("total_blocked")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| {
+            blocked_arr
+                .and_then(|arr| u32::try_from(arr.len()).ok())
+                .unwrap_or(0)
+        });
+    let truncated = value
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    for (key_name, rows) in [("ranked", ranked_arr), ("blocked", blocked_arr)] {
+        let Some(rows) = rows else {
+            continue;
+        };
+        for w in rows {
+            if !w.is_object() {
+                continue;
+            }
+            let repository = w
+                .get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or("repo");
+            let title = w
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(untitled)");
+            let identity = w
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let has_server_budget = w.get("exhausted").and_then(Value::as_bool).is_some();
+            let exhausted = w.get("exhausted").and_then(Value::as_bool).unwrap_or(false);
+            let attempt_count = w
+                .get("attempt_count")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let budget_attempts = w
+                .get("budget_attempts")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let dispatch_target = w
+                .get("dispatch_target")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| if key_name == "blocked" { "blocked" } else { "" })
+                .to_owned();
+            let deferral_reason = w
+                .get("deferral_reason")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty());
+            let permitted_paths = w
+                .get("permitted_paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let source_kind = w
+                .get("source_kind")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    w.get("sources")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|src| src.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_default();
+            let blocked_reasons = w
+                .get("reasons")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            meta.entry(work_meta_key(repository, title))
+                .or_insert(WorkItemMeta {
+                    identity,
+                    exhausted,
+                    attempt_count,
+                    budget_attempts,
+                    dispatch_target,
+                    deferral_reason,
+                    permitted_paths,
+                    source_kind,
+                    blocked_reasons,
+                    has_server_budget,
+                });
+        }
+    }
+
+    (
+        meta,
+        WorkQueueSummary {
+            ready_unclaimed,
+            total_ranked,
+            total_blocked,
+            truncated,
+        },
+    )
+}
+
+/// Fill missing [`WorkItemMeta`] fields from raw `/v1/attempts` and `/v1/dispatch/status`
+/// payloads when talking to an older `kiln-fleet` server that omits rich `/v1/work` fields.
+pub fn enrich_work_meta_with_fallbacks(
+    work: &[WorkRow],
+    meta: &mut BTreeMap<String, WorkItemMeta>,
+    attempts_val: Option<&Value>,
+    dispatch_val: Option<&Value>,
+) {
+    let mut deferred_by_work: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(items) = dispatch_val
+        .and_then(|d| d.pointer("/last_tick/deferred"))
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            if let (Some(work_id), Some(reason)) = (
+                item.get("work").and_then(Value::as_str),
+                item.get("reason").and_then(Value::as_str),
+            ) {
+                let cleaned = clean_inline_text(reason);
+                if !cleaned.is_empty() {
+                    deferred_by_work
+                        .entry(work_id.to_owned())
+                        .or_insert(cleaned);
+                }
+            }
+        }
+    }
+
+    // (total_attempts, terminal_non_verified_attempts, has_active_attempt)
+    let mut by_work_id: BTreeMap<String, (u32, u32, bool)> = BTreeMap::new();
+    let mut by_repo_title: BTreeMap<String, (u32, u32, bool)> = BTreeMap::new();
+    if let Some(rows) = attempts_val
+        .and_then(|a| a.get("attempts"))
+        .and_then(Value::as_array)
+    {
+        for a in rows {
+            let phase = a
+                .get("phase")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_active = matches!(
+                phase.as_str(),
+                "claimed" | "executing" | "verifying" | "publishing" | "terminating"
+            );
+            let is_terminal_failure = matches!(phase.as_str(), "blocked" | "failed" | "cancelled");
+
+            let record_counts = |acc: &mut (u32, u32, bool)| {
+                acc.0 = acc.0.saturating_add(1);
+                if is_terminal_failure {
+                    acc.1 = acc.1.saturating_add(1);
+                }
+                if is_active {
+                    acc.2 = true;
+                }
+            };
+
+            if let Some(work_id) = a.get("work").and_then(Value::as_str) {
+                record_counts(
+                    by_work_id
+                        .entry(work_id.to_owned())
+                        .or_insert((0, 0, false)),
+                );
+            }
+            if let (Some(repo), Some(title)) = (
+                a.get("repository").and_then(Value::as_str),
+                a.get("title").and_then(Value::as_str),
+            ) {
+                record_counts(
+                    by_repo_title
+                        .entry(work_meta_key(repo, title))
+                        .or_insert((0, 0, false)),
+                );
+            }
+        }
+    }
+
+    for w in work {
+        let key = work_meta_key(&w.repository, &w.title);
+        let entry = meta.entry(key.clone()).or_default();
+
+        if entry.deferral_reason.is_none()
+            && !entry.identity.is_empty()
+            && let Some(reason) = deferred_by_work.get(&entry.identity)
+        {
+            entry.deferral_reason = Some(reason.clone());
+        }
+
+        if !entry.has_server_budget && attempts_val.is_some() {
+            let counts = (!entry.identity.is_empty())
+                .then(|| by_work_id.get(&entry.identity).copied())
+                .flatten()
+                .or_else(|| by_repo_title.get(&key).copied());
+            if let Some((total, terminal_fail, has_active)) = counts {
+                entry.attempt_count = total;
+                if !w.blocked && !has_active && terminal_fail >= 2 {
+                    entry.exhausted = true;
+                }
+            }
+        }
+
+        if entry
+            .deferral_reason
+            .as_deref()
+            .is_some_and(|r| r.to_ascii_lowercase().contains("exhausted"))
+        {
+            entry.exhausted = true;
+        }
+
+        if entry.dispatch_target.is_empty() {
+            entry.dispatch_target = if w.blocked {
+                "blocked".to_owned()
+            } else if w.interactive {
+                "fleet".to_owned()
+            } else {
+                "lattice".to_owned()
+            };
+        }
+
+        if entry.deferral_reason.is_none() {
+            if entry.exhausted {
+                entry.deferral_reason = Some("attempt budget exhausted".to_owned());
+            } else if !w.blocked && !w.interactive {
+                entry.deferral_reason =
+                    Some("work does not permit interactive_agent; left for Lattice".to_owned());
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -3738,9 +4203,9 @@ mod tests {
             blocked: true,
             interactive: false,
         };
-        assert!(work_matches_filter(&blocked_work, "blocked"));
-        assert!(work_matches_filter(&blocked_work, "p50"));
-        assert!(!work_matches_filter(&blocked_work, "ready"));
+        assert!(work_matches_filter(&blocked_work, None, "blocked"));
+        assert!(work_matches_filter(&blocked_work, None, "p50"));
+        assert!(!work_matches_filter(&blocked_work, None, "ready"));
 
         // Egglog output classifier distinguishes verified, counterexample, and error.
         assert_eq!(
@@ -3781,6 +4246,226 @@ mod tests {
         assert_eq!(
             row_whole.as_ref().map(|r| r.scope.as_str()),
             Some("aspen3 .")
+        );
+    }
+
+    #[test]
+    fn work_queue_badges_meta_extraction_fallback_and_filters_work() {
+        // 1. Rich /v1/work JSON extraction populates WorkItemMeta and WorkQueueSummary.
+        let rich_work_json = serde_json::json!({
+            "ready_unclaimed": 1,
+            "total_ranked": 105,
+            "total_blocked": 1,
+            "truncated": true,
+            "ranked": [
+                {
+                    "identity": "id-fleet",
+                    "priority": 10,
+                    "repository": "onixresearch/kiln",
+                    "title": "implement-gate",
+                    "permitted_paths": ["crates/kiln-fleet", "src/"],
+                    "sources": [{ "kind": "cairn_task" }],
+                    "interactive": true,
+                    "exhausted": false,
+                    "attempt_count": 0,
+                    "budget_attempts": 2,
+                    "dispatch_target": "fleet",
+                    "deferral_reason": null
+                },
+                {
+                    "identity": "id-exh",
+                    "priority": 20,
+                    "repository": "onixresearch/kiln",
+                    "title": "greet-by-name",
+                    "permitted_paths": ["src/"],
+                    "sources": [{ "kind": "cairn_task" }],
+                    "interactive": true,
+                    "exhausted": true,
+                    "attempt_count": 2,
+                    "budget_attempts": 2,
+                    "dispatch_target": "fleet",
+                    "deferral_reason": "attempt budget exhausted"
+                },
+                {
+                    "identity": "id-lat",
+                    "priority": 30,
+                    "repository": "onixresearch/lattice",
+                    "title": "non-interactive-job",
+                    "permitted_paths": ["docs/"],
+                    "sources": [{ "kind": "github_issue" }],
+                    "interactive": false,
+                    "exhausted": false,
+                    "attempt_count": 0,
+                    "budget_attempts": 2,
+                    "dispatch_target": "lattice",
+                    "deferral_reason": "work does not permit interactive_agent; left for Lattice"
+                }
+            ],
+            "blocked": [
+                {
+                    "identity": "id-blk",
+                    "repository": "onixresearch/kiln",
+                    "title": "blocked-work",
+                    "sources": [{ "kind": "cairn_task" }],
+                    "reasons": ["waiting on dependency"]
+                }
+            ]
+        });
+
+        let work_rows = parse_work_json(&rich_work_json);
+        let (meta_map, summary) = parse_work_meta_and_summary(&rich_work_json);
+        assert_eq!(summary.ready_unclaimed, 1);
+        assert_eq!(summary.total_ranked, 105);
+        assert_eq!(summary.total_blocked, 1);
+        assert!(summary.truncated);
+
+        let fleet_row = work_rows.first().unwrap_or_else(|| unreachable!());
+        let exh_row = work_rows.get(1).unwrap_or_else(|| unreachable!());
+        let lat_row = work_rows.get(2).unwrap_or_else(|| unreachable!());
+        let blk_row = work_rows.get(3).unwrap_or_else(|| unreachable!());
+
+        let fleet_meta = meta_map.get(&work_meta_key(&fleet_row.repository, &fleet_row.title));
+        let exh_meta = meta_map.get(&work_meta_key(&exh_row.repository, &exh_row.title));
+        let lat_meta = meta_map.get(&work_meta_key(&lat_row.repository, &lat_row.title));
+        let blk_meta = meta_map.get(&work_meta_key(&blk_row.repository, &blk_row.title));
+
+        assert_eq!(
+            classify_work_badge(fleet_row, fleet_meta),
+            ("INT", SignalTone::Success)
+        );
+        assert_eq!(
+            classify_work_badge(exh_row, exh_meta),
+            ("EXH", SignalTone::Danger)
+        );
+        assert_eq!(
+            classify_work_badge(lat_row, lat_meta),
+            ("LAT", SignalTone::Queued)
+        );
+        assert_eq!(
+            classify_work_badge(blk_row, blk_meta),
+            ("BLK", SignalTone::Warning)
+        );
+
+        let counts = summarize_work_queue(&work_rows, &meta_map, &summary);
+        assert_eq!(
+            counts,
+            WorkQueueCounts {
+                total: 106,
+                fleet_ready: 1,
+                lattice: 1,
+                exhausted: 1,
+                blocked: 1,
+                truncated: true,
+            }
+        );
+
+        // Secondary metadata rendering.
+        assert_eq!(
+            format_work_secondary_meta(exh_row, exh_meta).as_deref(),
+            Some("2/2 attempts  ·  cairn_task  ·  attempt budget exhausted")
+        );
+        assert_eq!(
+            format_work_secondary_meta(fleet_row, fleet_meta).as_deref(),
+            Some("cairn_task  ·  paths: crates/kiln-fleet, src/")
+        );
+
+        // Filter matching covers INT/Fleet, EXH/Exhausted, LAT/Lattice, BLK/Blocked, and deferral reasons.
+        assert!(work_matches_filter(fleet_row, fleet_meta, "int"));
+        assert!(work_matches_filter(fleet_row, fleet_meta, "fleet"));
+        assert!(!work_matches_filter(fleet_row, fleet_meta, "lattice"));
+        assert!(work_matches_filter(exh_row, exh_meta, "exh"));
+        assert!(work_matches_filter(exh_row, exh_meta, "exhausted"));
+        assert!(work_matches_filter(exh_row, exh_meta, "budget"));
+        assert!(work_matches_filter(exh_row, exh_meta, "fleet"));
+        assert!(!work_matches_filter(exh_row, exh_meta, "lattice"));
+        assert!(work_matches_filter(lat_row, lat_meta, "lat"));
+        assert!(work_matches_filter(lat_row, lat_meta, "lattice"));
+        assert!(work_matches_filter(lat_row, lat_meta, "interactive_agent"));
+        assert!(!work_matches_filter(lat_row, lat_meta, "ready"));
+        assert!(work_matches_filter(blk_row, blk_meta, "blk"));
+        assert!(work_matches_filter(blk_row, blk_meta, "dependency"));
+
+        // 2. Fallback inference from legacy /v1/work + /v1/attempts + /v1/dispatch/status.
+        let legacy_work_json = serde_json::json!({
+            "ready_unclaimed": 1,
+            "ranked": [
+                {
+                    "identity": "id-legacy-exh",
+                    "priority": 10,
+                    "repository": "onixresearch/kiln",
+                    "title": "greet-by-name",
+                    "interactive": true
+                },
+                {
+                    "identity": "id-legacy-lat",
+                    "priority": 20,
+                    "repository": "onixresearch/lattice",
+                    "title": "sweeper",
+                    "interactive": false
+                },
+                {
+                    "identity": "id-legacy-deferred",
+                    "priority": 30,
+                    "repository": "onixresearch/kiln",
+                    "title": "waiting-slot",
+                    "interactive": true
+                }
+            ],
+            "blocked": []
+        });
+        let legacy_rows = parse_work_json(&legacy_work_json);
+        let (mut legacy_meta, legacy_summary) = parse_work_meta_and_summary(&legacy_work_json);
+        assert_eq!(legacy_summary.total_ranked, 3);
+        assert!(!legacy_summary.truncated);
+
+        let attempts_json = serde_json::json!({
+            "attempts": [
+                { "work": "id-legacy-exh", "repository": "onixresearch/kiln", "title": "greet-by-name", "phase": "blocked" },
+                { "work": "id-legacy-exh", "repository": "onixresearch/kiln", "title": "greet-by-name", "phase": "failed" }
+            ]
+        });
+        let dispatch_json = serde_json::json!({
+            "state": "running",
+            "last_tick": {
+                "deferred": [
+                    { "work": "id-legacy-deferred", "reason": "all available machines are draining" }
+                ]
+            }
+        });
+        enrich_work_meta_with_fallbacks(
+            &legacy_rows,
+            &mut legacy_meta,
+            Some(&attempts_json),
+            Some(&dispatch_json),
+        );
+
+        let legacy_exh = legacy_meta
+            .get(&work_meta_key("onixresearch/kiln", "greet-by-name"))
+            .unwrap_or_else(|| unreachable!());
+        assert!(legacy_exh.exhausted);
+        assert_eq!(legacy_exh.attempt_count, 2);
+        assert_eq!(
+            legacy_exh.deferral_reason.as_deref(),
+            Some("attempt budget exhausted")
+        );
+
+        let legacy_lat = legacy_meta
+            .get(&work_meta_key("onixresearch/lattice", "sweeper"))
+            .unwrap_or_else(|| unreachable!());
+        assert!(!legacy_lat.exhausted);
+        assert_eq!(legacy_lat.dispatch_target, "lattice");
+        assert_eq!(
+            legacy_lat.deferral_reason.as_deref(),
+            Some("work does not permit interactive_agent; left for Lattice")
+        );
+
+        let legacy_def = legacy_meta
+            .get(&work_meta_key("onixresearch/kiln", "waiting-slot"))
+            .unwrap_or_else(|| unreachable!());
+        assert!(!legacy_def.exhausted);
+        assert_eq!(
+            legacy_def.deferral_reason.as_deref(),
+            Some("all available machines are draining")
         );
     }
 }

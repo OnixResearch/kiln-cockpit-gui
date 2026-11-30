@@ -32,10 +32,11 @@ use crate::core::{
     GaugeAnimator, LivePolicyView, MAX_MACHINE_SLOT_CAP, PendingMutation, RemediationPreview,
     SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, abbreviate_id,
     apply_watch_batch, build_compute_scale_payload, check_freshness, classify_egglog_output,
-    condition_signal_tone, finalizer_clearable_keys, format_condition_badge_label,
-    format_endpoint_label, format_machine_conditions_summary, format_pane_subtitle,
-    format_plain_snapshot, machine_matches_filter, matches_filter, normalize_attempt_prompt,
-    normalize_force_clear_reason, tab_label, verify_egglog_offline, work_matches_filter,
+    classify_work_badge, condition_signal_tone, finalizer_clearable_keys,
+    format_condition_badge_label, format_endpoint_label, format_machine_conditions_summary,
+    format_pane_subtitle, format_plain_snapshot, format_work_secondary_meta,
+    machine_matches_filter, matches_filter, normalize_attempt_prompt, normalize_force_clear_reason,
+    summarize_work_queue, tab_label, verify_egglog_offline, work_matches_filter, work_meta_key,
 };
 use crate::theme::{
     BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED, SignalTone,
@@ -2328,8 +2329,36 @@ impl CockpitApp {
     }
 
     fn view_work(&self, p: KilnPalette) -> Element<'_, Message> {
+        let counts = summarize_work_queue(
+            &self.snapshot.work,
+            &self.snapshot.work_meta,
+            &self.snapshot.work_summary,
+        );
+        let summary_text = format!(
+            "{} QUEUED · {} FLEET · {} LATTICE · {} EXHAUSTED · {} BLOCKED",
+            counts.total, counts.fleet_ready, counts.lattice, counts.exhausted, counts.blocked,
+        );
+        let mut summary_strip = row![
+            text(summary_text)
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::Word)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if counts.truncated {
+            summary_strip =
+                summary_strip.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+        }
+
         let mut rows = column![
             panel_header(p, "QUEUED WORK ITEMS", "PRIORITY · STATE · REPOSITORY"),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(summary_strip)
+                .padding([7, 16])
+                .width(Length::Fill),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
             container(
                 row![
@@ -2348,7 +2377,7 @@ impl CockpitApp {
                         .size(10)
                         .color(p.muted_foreground)
                         .width(Length::FillPortion(2)),
-                    text("TITLE")
+                    text("TITLE & DISPATCH")
                         .font(FONT_MONO_BOLD)
                         .size(10)
                         .color(p.muted_foreground)
@@ -2365,7 +2394,11 @@ impl CockpitApp {
 
         let mut count = 0usize;
         for w in &self.snapshot.work {
-            if !work_matches_filter(w, &self.filter) {
+            let meta = self
+                .snapshot
+                .work_meta
+                .get(&work_meta_key(&w.repository, &w.title));
+            if !work_matches_filter(w, meta, &self.filter) {
                 continue;
             }
             if count > 0 {
@@ -2373,13 +2406,25 @@ impl CockpitApp {
             }
             count += 1;
 
-            let (status, tone) = if w.blocked {
-                ("BLK", SignalTone::Warning)
-            } else if w.interactive {
-                ("INT", SignalTone::Info)
-            } else {
-                ("RDY", SignalTone::Success)
-            };
+            let (status, tone) = classify_work_badge(w, meta);
+            let mut title_col = column![
+                text(abbreviate_id(&w.title, 120))
+                    .font(FONT_SANS_SEMI)
+                    .size(12)
+                    .color(p.foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(2)
+            .width(Length::FillPortion(5));
+            if let Some(secondary) = format_work_secondary_meta(w, meta) {
+                title_col = title_col.push(
+                    text(secondary)
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
 
             let item_row = row![
                 text(format!("P{:<3}", w.priority))
@@ -2388,16 +2433,13 @@ impl CockpitApp {
                     .color(p.foreground)
                     .width(Length::Fixed(44.0)),
                 container(signal_badge(p, tone, status.to_owned())).width(Length::Fixed(46.0)),
-                text(&w.repository)
+                text(abbreviate_id(&w.repository, 48))
                     .font(FONT_MONO)
                     .size(12)
                     .color(p.foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .width(Length::FillPortion(2)),
-                text(&w.title)
-                    .font(FONT_SANS_SEMI)
-                    .size(12)
-                    .color(p.muted_foreground)
-                    .width(Length::FillPortion(5)),
+                title_col,
             ]
             .spacing(10)
             .align_y(Alignment::Center);

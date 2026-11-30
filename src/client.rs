@@ -11,12 +11,12 @@ use crate::core::{
     DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL, LivePolicyView,
     PendingMutation, PrApprovalView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch,
     WorkloadIdentityView, api_prefix, build_attempt_prompt_payload, build_compute_scale_payload,
-    build_force_clear_request, build_pane_capture_subpath, parse_approvals_json,
-    parse_attempts_json, parse_autoscale_decision_json, parse_claims_json, parse_live_policy_json,
-    parse_machines_json, parse_reconcile_plan_json, parse_remediation_plan_json,
-    parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch, parse_windows_json,
-    parse_work_json, parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
-    summarize_pane_osc7501,
+    build_force_clear_request, build_pane_capture_subpath, enrich_work_meta_with_fallbacks,
+    parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json, parse_claims_json,
+    parse_live_policy_json, parse_machines_json, parse_reconcile_plan_json,
+    parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
+    parse_windows_json, parse_work_json, parse_work_meta_and_summary, parse_workload_identity_json,
+    resolve_egglog_url, sanitize_bearer_token, summarize_pane_osc7501,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -186,14 +186,14 @@ fn fetch_panes_for_machines(
     panes
 }
 
-fn fetch_dispatch_state(client: &ureq::Agent, base_url: &str, prefix: &str) -> Option<String> {
-    fetch_json(client, &format!("{base_url}{prefix}/dispatch/status"))
-        .ok()
-        .and_then(|v| {
-            v.get("state")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
+fn fetch_dispatch_status(client: &ureq::Agent, base_url: &str, prefix: &str) -> Option<Value> {
+    fetch_json(client, &format!("{base_url}{prefix}/dispatch/status")).ok()
+}
+
+fn dispatch_state_from_value(val: Option<&Value>) -> Option<String> {
+    val.and_then(|v| v.get("state"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
 }
 
 /// Fetch read-only `GET /v1/reconcile/plan` (or `/api/fleet/reconcile/plan`).
@@ -325,8 +325,9 @@ fn fetch_legacy_snapshot(
     let claims_res = fetch_json(client, &format!("{base_url}{prefix}/claims"));
     let work_res = fetch_json(client, &format!("{base_url}{prefix}/work"));
     let attempts_res = fetch_json(client, &format!("{base_url}{prefix}/attempts"));
+    let dispatch_val = fetch_dispatch_status(client, base_url, prefix);
     let dispatch_state =
-        fetch_dispatch_state(client, base_url, prefix).unwrap_or_else(|| "unknown".to_owned());
+        dispatch_state_from_value(dispatch_val.as_ref()).unwrap_or_else(|| "unknown".to_owned());
     let reconcile_plan = fetch_reconcile_plan(base_url).ok();
     let tokens = fetch_tokens(client, base_url, prefix).unwrap_or_default();
     let approvals = fetch_approvals(client, base_url, prefix).unwrap_or_default();
@@ -340,6 +341,16 @@ fn fetch_legacy_snapshot(
                 .map(parse_claims_json)
                 .unwrap_or_default();
             let work = work_res.as_ref().map(parse_work_json).unwrap_or_default();
+            let (mut work_meta, work_summary) = work_res
+                .as_ref()
+                .map(parse_work_meta_and_summary)
+                .unwrap_or_default();
+            enrich_work_meta_with_fallbacks(
+                &work,
+                &mut work_meta,
+                attempts_res.as_ref().ok(),
+                dispatch_val.as_ref(),
+            );
             let attempts = attempts_res
                 .as_ref()
                 .map(parse_attempts_json)
@@ -349,6 +360,8 @@ fn fetch_legacy_snapshot(
                 machines,
                 claims,
                 work,
+                work_meta,
+                work_summary,
                 attempts,
                 panes,
                 dispatch_state,
@@ -381,9 +394,16 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
     match fetch_text_with_404(client, &snap_url) {
         GetTextOutcome::Ok(raw) => {
             if let Some(mut snap) = parse_snapshot_json(&raw, now_ms) {
-                if let Some(dispatch) = fetch_dispatch_state(client, base_url, prefix) {
+                let dispatch_val = fetch_dispatch_status(client, base_url, prefix);
+                if let Some(dispatch) = dispatch_state_from_value(dispatch_val.as_ref()) {
                     snap.dispatch_state = dispatch;
                 }
+                enrich_work_meta_with_fallbacks(
+                    &snap.work,
+                    &mut snap.work_meta,
+                    None,
+                    dispatch_val.as_ref(),
+                );
                 snap.panes = fetch_panes_for_machines(client, base_url, prefix, &snap.machines);
                 snap.reconcile_plan = fetch_reconcile_plan(base_url).ok();
                 if let Some(tokens) = fetch_tokens(client, base_url, prefix) {
