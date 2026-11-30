@@ -1156,7 +1156,7 @@ dependencies = [
 [[package]]
 name = "kiln-ui-core"
 version = "0.1.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=cd3bde4d318e35af52a2e8df5f3326aab6ec4dfa#cd3bde4d318e35af52a2e8df5f3326aab6ec4dfa"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=2c60d7c707c0fd58787dcd54e0bb5888e780f64e#2c60d7c707c0fd58787dcd54e0bb5888e780f64e"
 dependencies = [
  "serde",
 ]

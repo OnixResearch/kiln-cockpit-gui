@@ -8,8 +8,9 @@ use serde_json::Value;
 
 use crate::core::{
     CLAIM_RENEW_MINUTES, CockpitSnapshot, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL, PendingMutation,
-    api_prefix, parse_attempts_json, parse_claims_json, parse_machines_json, parse_windows_json,
-    parse_work_json, summarize_pane_osc7501,
+    ReconcilePlanSummary, WatchBatch, api_prefix, parse_attempts_json, parse_claims_json,
+    parse_machines_json, parse_reconcile_plan_json, parse_snapshot_json, parse_watch_json,
+    parse_windows_json, parse_work_json, should_refetch_after_watch, summarize_pane_osc7501,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -68,16 +69,147 @@ fn fetch_json(client: &ureq::Agent, url: &str) -> Result<Value, String> {
         .map_err(|err| format!("decode {url}: {err}"))
 }
 
-#[must_use]
-pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
+enum GetTextOutcome {
+    Ok(String),
+    NotFound,
+    Err(String),
+}
+
+fn fetch_text_with_404(client: &ureq::Agent, url: &str) -> GetTextOutcome {
+    match client.get(url).call() {
+        Ok(resp) => match resp.into_string() {
+            Ok(body) => GetTextOutcome::Ok(body),
+            Err(err) => GetTextOutcome::Err(format!("decode {url}: {err}")),
+        },
+        Err(ureq::Error::Status(404, _)) => GetTextOutcome::NotFound,
+        Err(err) => GetTextOutcome::Err(format!("GET {url}: {err}")),
+    }
+}
+
+fn post_json(
+    client: &ureq::Agent,
+    base_url: &str,
+    url: &str,
+    payload: Value,
+) -> Result<(), String> {
+    match client
+        .post(url)
+        .set("Content-Type", "application/json")
+        .set("Origin", base_url)
+        .send_json(payload)
+    {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            if detail.is_empty() {
+                Err(format!("POST {url}: HTTP {code}"))
+            } else {
+                Err(format!("POST {url} (HTTP {code}): {detail}"))
+            }
+        }
+        Err(err) => Err(format!("POST {url}: {err}")),
+    }
+}
+
+fn fetch_panes_for_machines(
+    client: &ureq::Agent,
+    base_url: &str,
+    prefix: &str,
+    machines: &[crate::core::MachineRow],
+) -> Vec<crate::core::PaneRow> {
+    let mut panes = Vec::new();
+    for m in machines {
+        if m.health == "available"
+            && let Ok(win_val) = fetch_json(
+                client,
+                &format!("{base_url}{prefix}/machines/{}/windows", m.name),
+            )
+        {
+            panes.extend(parse_windows_json(&m.name, &win_val));
+        }
+    }
+    panes
+}
+
+fn fetch_dispatch_state(client: &ureq::Agent, base_url: &str, prefix: &str) -> Option<String> {
+    fetch_json(client, &format!("{base_url}{prefix}/dispatch/status"))
+        .ok()
+        .and_then(|v| {
+            v.get("state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+}
+
+/// Fetch read-only `GET /v1/reconcile/plan` (or `/api/fleet/reconcile/plan`).
+pub fn fetch_reconcile_plan(base_url: &str) -> Result<ReconcilePlanSummary, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/reconcile/plan");
+    let val = fetch_json(agent(), &url)?;
+    parse_reconcile_plan_json(&val)
+        .ok_or_else(|| format!("decode {url}: unexpected reconcile plan payload"))
+}
+
+/// Poll `GET /v1/watch?since=<rv>` (or `/api/fleet/watch?since=<rv>`),
+/// surfacing `410 Gone` as `WatchBatch { resync_required: true, .. }`.
+pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchBatch, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
-    let now_ms = unix_now_ms();
+    let url = format!("{base_url}{prefix}/watch?since={since_rv}");
+    match client.get(&url).call() {
+        Ok(resp) => {
+            let body = resp
+                .into_string()
+                .map_err(|err| format!("decode {url}: {err}"))?;
+            parse_watch_json(&body).ok_or_else(|| format!("decode {url}: malformed watch payload"))
+        }
+        Err(ureq::Error::Status(410, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Ok(parse_watch_json(&body).unwrap_or(WatchBatch {
+                head_rv: 0,
+                events: Vec::new(),
+                resync_required: true,
+            }))
+        }
+        Err(err) => Err(format!("GET {url}: {err}")),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum WatchPollResult {
+    Unchanged { head_rv: u64, observed_at_ms: u64 },
+    Changed(Box<CockpitSnapshot>),
+}
+
+/// Check lightweight `/v1/watch?since=<rv>` before pulling a full `/v1/snapshot`.
+/// Falls back to full snapshot on delta events, `410` `resync_required`, or error.
+#[must_use]
+pub fn poll_or_refresh(base_url: &str, current_rv: u64) -> WatchPollResult {
+    if current_rv > 0
+        && let Ok(batch) = poll_watch(base_url, current_rv)
+        && !should_refetch_after_watch(current_rv, &batch)
+    {
+        return WatchPollResult::Unchanged {
+            head_rv: batch.head_rv,
+            observed_at_ms: unix_now_ms(),
+        };
+    }
+    WatchPollResult::Changed(Box::new(fetch_snapshot(base_url)))
+}
+
+fn fetch_legacy_snapshot(
+    client: &ureq::Agent,
+    base_url: &str,
+    prefix: &str,
+    now_ms: u64,
+) -> CockpitSnapshot {
     let machines_res = fetch_json(client, &format!("{base_url}{prefix}/machines"));
     let claims_res = fetch_json(client, &format!("{base_url}{prefix}/claims"));
     let work_res = fetch_json(client, &format!("{base_url}{prefix}/work"));
     let attempts_res = fetch_json(client, &format!("{base_url}{prefix}/attempts"));
-    let dispatch_res = fetch_json(client, &format!("{base_url}{prefix}/dispatch/status"));
+    let dispatch_state =
+        fetch_dispatch_state(client, base_url, prefix).unwrap_or_else(|| "unknown".to_owned());
+    let reconcile_plan = fetch_reconcile_plan(base_url).ok();
 
     match machines_res {
         Ok(machines_val) => {
@@ -91,25 +223,7 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                 .as_ref()
                 .map(parse_attempts_json)
                 .unwrap_or_default();
-            let mut panes = Vec::new();
-            for m in &machines {
-                if m.health == "available"
-                    && let Ok(win_val) = fetch_json(
-                        client,
-                        &format!("{base_url}{prefix}/machines/{}/windows", m.name),
-                    )
-                {
-                    panes.extend(parse_windows_json(&m.name, &win_val));
-                }
-            }
-            let dispatch_state = dispatch_res
-                .ok()
-                .and_then(|v| {
-                    v.get("state")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| "unknown".to_owned());
+            let panes = fetch_panes_for_machines(client, base_url, prefix, &machines);
             CockpitSnapshot {
                 machines,
                 claims,
@@ -119,6 +233,9 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                 dispatch_state,
                 error: None,
                 observed_at_ms: now_ms,
+                head_rv: 0,
+                finalizers: Vec::new(),
+                reconcile_plan,
             }
         }
         Err(err) => CockpitSnapshot {
@@ -130,6 +247,46 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
             dispatch_state: "unreachable".to_owned(),
             error: Some(err),
             observed_at_ms: 0,
+            head_rv: 0,
+            finalizers: Vec::new(),
+            reconcile_plan: None,
+        },
+    }
+}
+
+#[must_use]
+pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
+    let client = agent();
+    let prefix = api_prefix(base_url);
+    let now_ms = unix_now_ms();
+    let snap_url = format!("{base_url}{prefix}/snapshot");
+
+    match fetch_text_with_404(client, &snap_url) {
+        GetTextOutcome::Ok(raw) => {
+            if let Some(mut snap) = parse_snapshot_json(&raw, now_ms) {
+                if let Some(dispatch) = fetch_dispatch_state(client, base_url, prefix) {
+                    snap.dispatch_state = dispatch;
+                }
+                snap.panes = fetch_panes_for_machines(client, base_url, prefix, &snap.machines);
+                snap.reconcile_plan = fetch_reconcile_plan(base_url).ok();
+                snap
+            } else {
+                fetch_legacy_snapshot(client, base_url, prefix, now_ms)
+            }
+        }
+        GetTextOutcome::NotFound => fetch_legacy_snapshot(client, base_url, prefix, now_ms),
+        GetTextOutcome::Err(err) => CockpitSnapshot {
+            machines: Vec::new(),
+            claims: Vec::new(),
+            work: Vec::new(),
+            attempts: Vec::new(),
+            panes: Vec::new(),
+            dispatch_state: "unreachable".to_owned(),
+            error: Some(err),
+            observed_at_ms: 0,
+            head_rv: 0,
+            finalizers: Vec::new(),
+            reconcile_plan: None,
         },
     }
 }
@@ -164,6 +321,25 @@ pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
     Err("SSE frame cap exceeded".to_owned())
 }
 
+pub fn cordon_machine(base_url: &str, machine: &str, reason: &str) -> Result<String, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/machines/{machine}/cordon");
+    post_json(
+        agent(),
+        base_url,
+        &url,
+        serde_json::json!({ "reason": reason }),
+    )?;
+    Ok(format!("Cordoned host {machine}."))
+}
+
+pub fn uncordon_machine(base_url: &str, machine: &str) -> Result<String, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/machines/{machine}/uncordon");
+    post_json(agent(), base_url, &url, serde_json::json!({}))?;
+    Ok(format!("Uncordoned host {machine}."))
+}
+
 pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<String, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
@@ -180,6 +356,17 @@ pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<St
                 format!("Undrained host {machine}.")
             },
         ),
+        PendingMutation::CordonMachine {
+            machine,
+            cordon,
+            reason,
+        } => {
+            return if *cordon {
+                cordon_machine(base_url, machine, reason)
+            } else {
+                uncordon_machine(base_url, machine)
+            };
+        }
         PendingMutation::DispatchPause { pause } => (
             if *pause {
                 "/dispatch/pause".to_owned()
@@ -240,12 +427,7 @@ pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<St
         ),
     };
     let url = format!("{base_url}{prefix}{subpath}");
-    client
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .set("Origin", base_url)
-        .send_json(payload)
-        .map_err(|err| format!("POST {url}: {err}"))?;
+    post_json(client, base_url, &url, payload)?;
     Ok(label)
 }
 

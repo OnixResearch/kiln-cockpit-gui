@@ -12,8 +12,8 @@ use serde_json::Value;
 
 pub use kiln_ui_core::DEFAULT_NUDGE_TEMPLATE;
 pub use kiln_ui_core::fleet_snapshot::{
-    ClaimSnapshot as ClaimRow, CockpitSection as CockpitTab, PaneSnapshot as PaneRow,
-    WorkSnapshot as WorkRow,
+    ClaimSnapshot as ClaimRow, CockpitSection as CockpitTab, FinalizerSnapshot as FinalizerRow,
+    PaneSnapshot as PaneRow, WatchBatch, WorkSnapshot as WorkRow, parse_watch_json,
 };
 /// Kiln's authoritative 30-second snapshot freshness window for state mutations.
 pub use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
@@ -78,6 +78,9 @@ pub struct MachineRow {
     pub overloaded: bool,
     pub free_slots: u64,
     pub cap_slots: u64,
+    pub drift_state: Option<String>,
+    pub cordon_reason: Option<String>,
+    pub taint_count: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -92,6 +95,20 @@ pub struct AttemptRow {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReconcilePlanSummary {
+    pub dry_run: bool,
+    pub drift_action_count: usize,
+    pub halted: bool,
+    pub halt_reason: Option<String>,
+    pub finalizer_action_count: usize,
+    pub terminating_attempts: usize,
+    pub stuck_attempts: usize,
+    pub in_sync_count: usize,
+    pub drifted_count: usize,
+    pub degraded_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
     pub claims: Vec<ClaimRow>,
@@ -101,6 +118,9 @@ pub struct CockpitSnapshot {
     pub dispatch_state: String,
     pub error: Option<String>,
     pub observed_at_ms: u64,
+    pub head_rv: u64,
+    pub finalizers: Vec<FinalizerRow>,
+    pub reconcile_plan: Option<ReconcilePlanSummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +128,11 @@ pub enum PendingMutation {
     DrainMachine {
         machine: String,
         draining: bool,
+    },
+    CordonMachine {
+        machine: String,
+        cordon: bool,
+        reason: String,
     },
     DispatchPause {
         pause: bool,
@@ -142,6 +167,15 @@ impl PendingMutation {
                     format!("DRAIN host '{machine}' (stops new dispatches to it)?")
                 } else {
                     format!("UNDRAIN host '{machine}' (re-admits dispatches)?")
+                }
+            }
+            Self::CordonMachine {
+                machine, cordon, ..
+            } => {
+                if *cordon {
+                    format!("CORDON host '{machine}' (blocks new scheduling; checks FDB quorum)?")
+                } else {
+                    format!("UNCORDON host '{machine}' (re-admits scheduling if not degraded)?")
                 }
             }
             Self::DispatchPause { pause } => {
@@ -275,10 +309,8 @@ pub fn matches_filter(filter: &str, haystack: &str) -> bool {
     fleet_snapshot::matches_filter(haystack, filter.trim())
 }
 
-#[must_use]
-pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
-    let snapshots = fleet_snapshot::parse_machines_json(&value.to_string());
-    let slot_rows: Vec<(u64, u64)> = value
+fn extract_slot_totals(value: &Value) -> Vec<(u64, u64)> {
+    value
         .get("machines")
         .and_then(Value::as_array)
         .map(|rows| {
@@ -298,8 +330,13 @@ pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
+fn machine_rows_from_snapshots(
+    snapshots: Vec<fleet_snapshot::MachineSnapshot>,
+    slot_rows: &[(u64, u64)],
+) -> Vec<MachineRow> {
     snapshots
         .into_iter()
         .enumerate()
@@ -315,9 +352,186 @@ pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
                 overloaded: s.overloaded,
                 free_slots,
                 cap_slots,
+                drift_state: s.drift_state,
+                cordon_reason: s.cordon_reason,
+                taint_count: s.taint_count,
             }
         })
         .collect()
+}
+
+#[must_use]
+pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
+    let snapshots = fleet_snapshot::parse_machines_json(&value.to_string());
+    let slot_rows = extract_slot_totals(value);
+    machine_rows_from_snapshots(snapshots, &slot_rows)
+}
+
+/// Parse a unified `/v1/snapshot` (or `/api/fleet/snapshot`) JSON response via
+/// [`fleet_snapshot::parse_unified_snapshot_json`] and enrich slots, attempts,
+/// scheduling fallback fields, and dispatch state.
+#[must_use]
+pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnapshot> {
+    let base = fleet_snapshot::parse_unified_snapshot_json(raw, observed_at_ms)?;
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let slot_rows = value
+        .get("machines")
+        .map(extract_slot_totals)
+        .unwrap_or_default();
+    let mut machines = machine_rows_from_snapshots(base.machines, &slot_rows);
+
+    if let Some(scheduling) = value.get("scheduling") {
+        let cordons = scheduling.get("cordons").and_then(Value::as_object);
+        let taints = scheduling.get("taints").and_then(Value::as_object);
+        for m in &mut machines {
+            if m.cordon_reason.is_none()
+                && let Some(reason) = cordons
+                    .and_then(|map| map.get(&m.name))
+                    .and_then(|c| c.get("Cordoned"))
+                    .and_then(|c| c.get("reason"))
+                    .and_then(Value::as_str)
+            {
+                m.cordon_reason = Some(reason.to_owned());
+            }
+            if m.taint_count == 0
+                && let Some(count) = taints
+                    .and_then(|map| map.get(&m.name))
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+            {
+                m.taint_count = count;
+            }
+        }
+    }
+
+    let attempts = value
+        .get("attempts")
+        .map(parse_attempts_json)
+        .unwrap_or_default();
+    let dispatch_state = value
+        .get("dispatch_state")
+        .or_else(|| value.pointer("/dispatch/state"))
+        .and_then(Value::as_str)
+        .map_or(base.dispatch_state, ToOwned::to_owned);
+
+    Some(CockpitSnapshot {
+        machines,
+        claims: base.claims,
+        work: base.work,
+        attempts,
+        panes: base.panes,
+        dispatch_state,
+        error: base.error,
+        observed_at_ms: base.observed_at_ms,
+        head_rv: base.head_rv,
+        finalizers: base.finalizers,
+        reconcile_plan: None,
+    })
+}
+
+/// Returns `true` when a `/v1/watch` batch indicates state changed or `410` resync is required.
+#[must_use]
+pub fn should_refetch_after_watch(current_rv: u64, batch: &WatchBatch) -> bool {
+    batch.resync_required || batch.head_rv != current_rv || !batch.events.is_empty()
+}
+
+fn format_halt_reason(reason: &Value) -> String {
+    if let Some(hosts) = reason
+        .pointer("/degraded_hosts/hosts")
+        .and_then(Value::as_array)
+    {
+        let joined = hosts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("degraded hosts: {joined}");
+    }
+    if let Some(fdb) = reason.get("fdb_blocked") {
+        let host = fdb.get("host").and_then(Value::as_str).unwrap_or("host");
+        let budget = fdb
+            .get("budget")
+            .and_then(Value::as_str)
+            .unwrap_or("budget");
+        return format!("FDB blocked: {host} ({budget})");
+    }
+    if let Some(hosts) = reason
+        .pointer("/concurrency_cap_reached/active_hosts")
+        .and_then(Value::as_array)
+    {
+        let joined = hosts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("concurrency cap: {joined}");
+    }
+    "rollout halted".to_owned()
+}
+
+/// Parse a read-only `GET /v1/reconcile/plan` (or `/api/fleet/reconcile/plan`) response.
+#[must_use]
+pub fn parse_reconcile_plan_json(value: &Value) -> Option<ReconcilePlanSummary> {
+    if value.get("drift_plan").is_none()
+        && value.get("finalizer_plan").is_none()
+        && value.get("dry_run").is_none()
+    {
+        return None;
+    }
+    let dry_run = value
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let drift_plan = value.get("drift_plan");
+    let drift_actions = drift_plan
+        .and_then(|d| d.get("actions"))
+        .and_then(Value::as_array);
+    let drift_action_count = drift_actions.map_or(0, Vec::len);
+    let halt_reason = drift_actions.and_then(|actions| {
+        actions.iter().find_map(|action| {
+            action.get("halt_rollout").map(|halt| {
+                halt.get("reason")
+                    .map_or_else(|| "rollout halted".to_owned(), format_halt_reason)
+            })
+        })
+    });
+    let halted = halt_reason.is_some();
+
+    let count_hosts = |key: &str| -> usize {
+        drift_plan
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+
+    let fin_plan = value.get("finalizer_plan");
+    let finalizer_action_count = fin_plan
+        .and_then(|f| f.get("actions"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let terminating_attempts = fin_plan
+        .and_then(|f| f.get("terminating_attempts"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let stuck_attempts = fin_plan
+        .and_then(|f| f.get("stuck_attempts"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+
+    Some(ReconcilePlanSummary {
+        dry_run,
+        drift_action_count,
+        halted,
+        halt_reason,
+        finalizer_action_count,
+        terminating_attempts,
+        stuck_attempts,
+        in_sync_count: count_hosts("in_sync_hosts"),
+        drifted_count: count_hosts("drifted_hosts"),
+        degraded_count: count_hosts("degraded_hosts"),
+    })
 }
 
 #[must_use]
@@ -510,12 +724,14 @@ fn canonicalize_workflow(val: &Value) -> Value {
 pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "KILN COCKPIT GUI --once ({url}) · dispatch: {} · machines: {} · claims: {} · work: {} · panes: {}\n",
+        "KILN COCKPIT GUI --once ({url}) · RV:{} · dispatch: {} · machines: {} · claims: {} · work: {} · panes: {} · finalizers: {}\n",
+        snap.head_rv,
         snap.dispatch_state,
         snap.machines.len(),
         snap.claims.len(),
         snap.work.len(),
-        snap.panes.len()
+        snap.panes.len(),
+        snap.finalizers.len(),
     ));
     if let Some(err) = &snap.error {
         out.push_str(&format!("ERROR: {err}\n"));
@@ -527,14 +743,20 @@ pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
         } else {
             m.health.as_str()
         };
+        let drift = m.drift_state.as_deref().unwrap_or("unknown");
+        let cordon = if m.cordon_reason.is_some() {
+            " [CORDONED]"
+        } else {
+            ""
+        };
         let pressure = match (m.cpu_pct, m.mem_pct, m.gpu_pct) {
             (Some(c), Some(mem), Some(g)) => format!("CPU {c}% · RAM {mem}% · GPU {g}%"),
             (Some(c), Some(mem), None) => format!("CPU {c}% · RAM {mem}%"),
             _ => "no pressure sample".to_owned(),
         };
         out.push_str(&format!(
-            "  - {:<18} {:<11} {pressure} (slots {}/{})\n",
-            m.name, state, m.free_slots, m.cap_slots
+            "  - {:<18} {:<11} [{drift}]{cordon} taints={} {pressure} (slots {}/{})\n",
+            m.name, state, m.taint_count, m.free_slots, m.cap_slots
         ));
     }
     out
@@ -653,5 +875,177 @@ mod tests {
         }
         assert!(!anim.is_animating());
         assert!((anim.display("aspen3", "cpu", 80) - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_unified_snapshot_drift_cordon_taints_slots_and_finalizers() {
+        let raw = r#"{
+            "head_rv": 42,
+            "machines": {
+                "machines": [
+                    {
+                        "machine": "aspen3",
+                        "health": "available",
+                        "draining": true,
+                        "pressure": { "cpu_permille": 350, "memory_permille": 610, "overloaded": false },
+                        "slots": { "omp": { "free": 1, "capacity": 4 } },
+                        "cordon": { "Cordoned": { "reason": "deploying kernel", "since_ms": 1, "drain_deadline_ms": 2 } },
+                        "taints": [{ "key": "gpu", "value": "rocm", "effect": "NoSchedule" }]
+                    },
+                    {
+                        "machine": "aspen1",
+                        "health": "available",
+                        "draining": false,
+                        "slots": { "omp": { "free": 2, "capacity": 2 } }
+                    }
+                ]
+            },
+            "drift": {
+                "aspen3": { "drift": { "state": "drifted" } },
+                "aspen1": { "drift": { "state": "in_sync" } }
+            },
+            "claims": { "claims": [] },
+            "work": { "ranked": [], "blocked": [] },
+            "attempts": {
+                "attempts": [{
+                    "attempt": "att-1",
+                    "repository": "onixresearch/kiln",
+                    "phase": "running",
+                    "fence": 9,
+                    "session": { "machine": "aspen1", "agent_name": "eco", "kind": "omp" }
+                }]
+            },
+            "finalizers": {
+                "att-2": {
+                    "phase": {
+                        "phase": "finalizer_stuck",
+                        "stuck_key": "worktree_pruned",
+                        "last_error": "dirty tree"
+                    },
+                    "pending": ["worktree_pruned"]
+                }
+            }
+        }"#;
+
+        let snap = parse_snapshot_json(raw, 12_345);
+        assert!(snap.is_some());
+        let Some(snap) = snap else {
+            return;
+        };
+        assert_eq!(snap.head_rv, 42);
+        assert_eq!(snap.observed_at_ms, 12_345);
+        assert_eq!(snap.machines.len(), 2);
+        assert_eq!(snap.attempts.len(), 1);
+        assert_eq!(snap.finalizers.len(), 1);
+
+        let Some(aspen3) = snap.machines.first() else {
+            return;
+        };
+        assert_eq!(aspen3.name, "aspen3");
+        assert_eq!(aspen3.drift_state.as_deref(), Some("drifted"));
+        assert_eq!(aspen3.cordon_reason.as_deref(), Some("deploying kernel"));
+        assert_eq!(aspen3.taint_count, 1);
+        assert_eq!(aspen3.free_slots, 1);
+        assert_eq!(aspen3.cap_slots, 4);
+
+        let Some(aspen1) = snap.machines.get(1) else {
+            return;
+        };
+        assert_eq!(aspen1.drift_state.as_deref(), Some("in_sync"));
+        assert_eq!(aspen1.cordon_reason, None);
+        assert_eq!(aspen1.taint_count, 0);
+
+        let Some(fin) = snap.finalizers.first() else {
+            return;
+        };
+        assert_eq!(fin.attempt, "att-2");
+        assert_eq!(fin.phase, "finalizer_stuck");
+        assert_eq!(fin.pending_count, 1);
+        assert_eq!(fin.stuck_key.as_deref(), Some("worktree_pruned"));
+        assert_eq!(fin.last_error.as_deref(), Some("dirty tree"));
+
+        let cordon_msg = PendingMutation::CordonMachine {
+            machine: "aspen3".to_owned(),
+            cordon: true,
+            reason: "maintenance".to_owned(),
+        };
+        assert!(cordon_msg.summary().contains("CORDON host 'aspen3'"));
+    }
+
+    #[test]
+    fn parses_watch_batches_and_410_resync_required() {
+        let unchanged_raw = r#"{"head_rv":42,"events":[]}"#;
+        let unchanged = parse_watch_json(unchanged_raw);
+        assert!(unchanged.is_some());
+        if let Some(batch) = unchanged {
+            assert!(!should_refetch_after_watch(42, &batch));
+            assert!(should_refetch_after_watch(41, &batch));
+        }
+
+        let delta_raw = r#"{"head_rv":43,"events":[{"rv":43,"kind":"modified","resource":"machine_cordon","key":"aspen3"}]}"#;
+        let delta = parse_watch_json(delta_raw);
+        assert!(delta.is_some());
+        if let Some(batch) = delta {
+            assert!(!batch.resync_required);
+            assert_eq!(batch.head_rv, 43);
+            assert_eq!(batch.events.len(), 1);
+            assert!(should_refetch_after_watch(42, &batch));
+        }
+
+        let gone_raw = r#"{"code":"resync_required","current_head_rv":99}"#;
+        let gone = parse_watch_json(gone_raw);
+        assert!(gone.is_some());
+        if let Some(batch) = gone {
+            assert!(batch.resync_required);
+            assert_eq!(batch.head_rv, 99);
+            assert!(should_refetch_after_watch(99, &batch));
+        }
+    }
+
+    #[test]
+    fn parses_reconcile_plan_summary_including_halt_and_finalizer_counts() {
+        let plan_json = serde_json::json!({
+            "observed_ms": 999,
+            "dry_run": true,
+            "drift_plan": {
+                "actions": [
+                    { "acquire_deploy_claim": { "machine": "aspen3", "target_rev": "abc", "spec_generation": 2 } },
+                    { "halt_rollout": { "reason": { "degraded_hosts": { "hosts": ["aspen2"] } } } }
+                ],
+                "in_sync_hosts": ["aspen1"],
+                "drifted_hosts": ["aspen3"],
+                "degraded_hosts": ["aspen2"],
+                "unknown_hosts": []
+            },
+            "finalizer_plan": {
+                "actions": [
+                    { "execute_cleanup": { "attempt_id": "att-1", "key": "worktree_pruned", "attempt_number": 1 } }
+                ],
+                "terminating_attempts": 1,
+                "stuck_attempts": 2
+            }
+        });
+
+        let summary = parse_reconcile_plan_json(&plan_json);
+        assert_eq!(
+            summary,
+            Some(ReconcilePlanSummary {
+                dry_run: true,
+                drift_action_count: 2,
+                halted: true,
+                halt_reason: Some("degraded hosts: aspen2".to_owned()),
+                finalizer_action_count: 1,
+                terminating_attempts: 1,
+                stuck_attempts: 2,
+                in_sync_count: 1,
+                drifted_count: 1,
+                degraded_count: 1,
+            })
+        );
+
+        assert_eq!(
+            parse_reconcile_plan_json(&serde_json::json!({"ok": true})),
+            None
+        );
     }
 }

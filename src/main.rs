@@ -23,7 +23,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, window};
 
-use crate::client::PaneCaptureResult;
+use crate::client::{PaneCaptureResult, WatchPollResult};
 use crate::core::{
     COCKPIT_TABS, CockpitSnapshot, CockpitTab, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE,
     DEFAULT_REMOTE_URL, GaugeAnimator, PendingMutation, SAMPLE_EGGLOG_MERGE,
@@ -140,7 +140,8 @@ enum Message {
     Frame(Instant),
     Tick,
     RefreshNow,
-    SnapshotLoaded(CockpitSnapshot),
+    SnapshotLoaded(Box<CockpitSnapshot>),
+    WatchChecked(WatchPollResult),
     SseEventArrived(Result<String, String>),
     KeyPressed(Key, Modifiers),
     SelectTab(CockpitTab),
@@ -188,7 +189,7 @@ impl CockpitApp {
             egglog_output: None,
         };
         let fetch_task = off_thread_task(
-            move || client::fetch_snapshot(&initial_url),
+            move || Box::new(client::fetch_snapshot(&initial_url)),
             Message::SnapshotLoaded,
         );
         let initial_task = if start_sse {
@@ -245,13 +246,41 @@ impl CockpitApp {
                 }
                 Task::none()
             }
-            Message::Tick | Message::RefreshNow => {
+            Message::Tick => {
+                let mut tasks = Vec::new();
+                if !self.loading {
+                    self.loading = true;
+                    let url = self.url.clone();
+                    let current_rv = self.snapshot.head_rv;
+                    if current_rv > 0 && self.snapshot.observed_at_ms > 0 {
+                        tasks.push(off_thread_task(
+                            move || client::poll_or_refresh(&url, current_rv),
+                            Message::WatchChecked,
+                        ));
+                    } else {
+                        tasks.push(off_thread_task(
+                            move || Box::new(client::fetch_snapshot(&url)),
+                            Message::SnapshotLoaded,
+                        ));
+                    }
+                }
+                if self.url.starts_with("https://") && !self.sse_listening {
+                    self.sse_listening = true;
+                    let sse_url = self.url.clone();
+                    tasks.push(off_thread_task(
+                        move || client::wait_next_sse_event(&sse_url),
+                        Message::SseEventArrived,
+                    ));
+                }
+                Task::batch(tasks)
+            }
+            Message::RefreshNow => {
                 let mut tasks = Vec::new();
                 if !self.loading {
                     self.loading = true;
                     let url = self.url.clone();
                     tasks.push(off_thread_task(
-                        move || client::fetch_snapshot(&url),
+                        move || Box::new(client::fetch_snapshot(&url)),
                         Message::SnapshotLoaded,
                     ));
                 }
@@ -268,7 +297,25 @@ impl CockpitApp {
             Message::SnapshotLoaded(snap) => {
                 self.loading = false;
                 self.gauges.set_targets(&snap.machines);
-                self.snapshot = snap;
+                self.snapshot = *snap;
+                Task::none()
+            }
+            Message::WatchChecked(outcome) => {
+                self.loading = false;
+                match outcome {
+                    WatchPollResult::Unchanged {
+                        head_rv,
+                        observed_at_ms,
+                    } => {
+                        self.snapshot.head_rv = head_rv;
+                        self.snapshot.observed_at_ms = observed_at_ms;
+                        self.snapshot.error = None;
+                    }
+                    WatchPollResult::Changed(snap) => {
+                        self.gauges.set_targets(&snap.machines);
+                        self.snapshot = *snap;
+                    }
+                }
                 Task::none()
             }
             Message::SseEventArrived(res) => {
@@ -281,7 +328,7 @@ impl CockpitApp {
                             self.loading = true;
                             let url = self.url.clone();
                             tasks.push(off_thread_task(
-                                move || client::fetch_snapshot(&url),
+                                move || Box::new(client::fetch_snapshot(&url)),
                                 Message::SnapshotLoaded,
                             ));
                         }
@@ -358,7 +405,7 @@ impl CockpitApp {
                 self.loading = true;
                 let url = self.url.clone();
                 let mut tasks = vec![off_thread_task(
-                    move || client::fetch_snapshot(&url),
+                    move || Box::new(client::fetch_snapshot(&url)),
                     Message::SnapshotLoaded,
                 )];
                 if self.url.starts_with("https://") {
@@ -414,7 +461,7 @@ impl CockpitApp {
                     self.loading = true;
                     let url = self.url.clone();
                     off_thread_task(
-                        move || client::fetch_snapshot(&url),
+                        move || Box::new(client::fetch_snapshot(&url)),
                         Message::SnapshotLoaded,
                     )
                 }
@@ -508,10 +555,7 @@ impl CockpitApp {
         let brand = row![
             theme::brand_mark(firing, 32.0),
             column![
-                text("KILN")
-                    .font(FONT_MONO_BOLD)
-                    .size(16)
-                    .color(SIDEBAR_FG),
+                text("KILN").font(FONT_MONO_BOLD).size(16).color(SIDEBAR_FG),
                 text("STEERING COCKPIT")
                     .font(FONT_MONO)
                     .size(10)
@@ -522,13 +566,8 @@ impl CockpitApp {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let mut nav = column![
-            text("VIEWS")
-                .font(FONT_MONO)
-                .size(10)
-                .color(SIDEBAR_MUTED),
-        ]
-        .spacing(4);
+        let mut nav =
+            column![text("VIEWS").font(FONT_MONO).size(10).color(SIDEBAR_MUTED),].spacing(4);
 
         for (idx, &(tab, label)) in COCKPIT_TABS.iter().enumerate() {
             let active = self.tab == tab;
@@ -537,7 +576,11 @@ impl CockpitApp {
                 CockpitTab::Claims => format!("{}", self.snapshot.claims.len()),
                 CockpitTab::Work => format!("{}", self.snapshot.work.len()),
                 CockpitTab::Panes => {
-                    format!("{}/{}", self.snapshot.attempts.len(), self.snapshot.panes.len())
+                    format!(
+                        "{}/{}",
+                        self.snapshot.attempts.len(),
+                        self.snapshot.panes.len()
+                    )
                 }
                 CockpitTab::Egglog => "Z3".to_owned(),
             };
@@ -563,10 +606,11 @@ impl CockpitApp {
                     .size(11)
                     .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED }),
                 horizontal_space(),
-                text(count)
-                    .font(FONT_MONO)
-                    .size(11)
-                    .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED }),
+                text(count).font(FONT_MONO).size(11).color(if active {
+                    SIDEBAR_FG
+                } else {
+                    SIDEBAR_MUTED
+                }),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -727,15 +771,10 @@ impl CockpitApp {
             );
         } else if let Some(notice) = &self.notice {
             content = content.push(
-                container(
-                    text(notice)
-                        .font(FONT_MONO)
-                        .size(12)
-                        .color(p.info),
-                )
-                .padding([8, 12])
-                .width(Length::Fill)
-                .style(theme::notice_banner_style(p)),
+                container(text(notice).font(FONT_MONO).size(12).color(p.info))
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(theme::notice_banner_style(p)),
             );
         }
 
@@ -816,6 +855,33 @@ impl CockpitApp {
         .padding([5, 10])
         .style(theme::connection_pill_style(p, is_live));
 
+        let active_finalizers = self.snapshot.finalizers.len();
+        let stuck_finalizers = self
+            .snapshot
+            .finalizers
+            .iter()
+            .filter(|f| f.phase.eq_ignore_ascii_case("finalizer_stuck"))
+            .count();
+        let rv_badge = signal_badge(
+            p,
+            SignalTone::Queued,
+            format!("RV:{}", self.snapshot.head_rv),
+        );
+        let (fin_tone, fin_label) = if stuck_finalizers > 0 {
+            (
+                SignalTone::Danger,
+                format!("FINALIZERS:{active_finalizers} ({stuck_finalizers} STUCK)"),
+            )
+        } else if active_finalizers > 0 {
+            (
+                SignalTone::Warning,
+                format!("FINALIZERS:{active_finalizers}"),
+            )
+        } else {
+            (SignalTone::Queued, "FINALIZERS:0".to_owned())
+        };
+        let fin_badge = signal_badge(p, fin_tone, fin_label);
+
         let dispatch_tone = if is_paused {
             SignalTone::Warning
         } else if self.snapshot.dispatch_state == "running" {
@@ -853,7 +919,7 @@ impl CockpitApp {
             ]
             .spacing(2),
             horizontal_space(),
-            row![conn_pill, dispatch_badge, dispatch_btn]
+            row![conn_pill, rv_badge, fin_badge, dispatch_badge, dispatch_btn]
                 .spacing(8)
                 .align_y(Alignment::Center),
         ]
@@ -871,6 +937,13 @@ impl CockpitApp {
             .count();
         let total_hosts = self.snapshot.machines.len();
         let blocked_work = self.snapshot.work.iter().filter(|w| w.blocked).count();
+        let active_finalizers = self.snapshot.finalizers.len();
+        let stuck_finalizers = self
+            .snapshot
+            .finalizers
+            .iter()
+            .filter(|f| f.phase.eq_ignore_ascii_case("finalizer_stuck"))
+            .count();
 
         let strip = row![
             metric_cell(
@@ -901,9 +974,33 @@ impl CockpitApp {
             metric_cell(
                 p,
                 "ATTEMPTS / PANES",
-                format!("{} / {}", self.snapshot.attempts.len(), self.snapshot.panes.len()),
+                format!(
+                    "{} / {}",
+                    self.snapshot.attempts.len(),
+                    self.snapshot.panes.len()
+                ),
                 if !self.snapshot.attempts.is_empty() {
                     p.info
+                } else {
+                    p.foreground
+                },
+            ),
+            vertical_rule(1).style(theme::hairline_rule_style(p)),
+            metric_cell(
+                p,
+                "RV / FINALIZERS",
+                if stuck_finalizers > 0 {
+                    format!(
+                        "RV:{} · {active_finalizers} ({stuck_finalizers}!)",
+                        self.snapshot.head_rv
+                    )
+                } else {
+                    format!("RV:{} · FIN {active_finalizers}", self.snapshot.head_rv)
+                },
+                if stuck_finalizers > 0 {
+                    p.danger
+                } else if active_finalizers > 0 {
+                    p.warning
                 } else {
                     p.foreground
                 },
@@ -930,7 +1027,19 @@ impl CockpitApp {
 
         let mut count = 0usize;
         for m in &self.snapshot.machines {
-            if !matches_filter(&self.filter, &m.name) && !matches_filter(&self.filter, &m.health) {
+            let drift_matches = m
+                .drift_state
+                .as_deref()
+                .is_some_and(|d| matches_filter(&self.filter, d));
+            let cordon_matches = m
+                .cordon_reason
+                .as_deref()
+                .is_some_and(|r| matches_filter(&self.filter, r));
+            if !matches_filter(&self.filter, &m.name)
+                && !matches_filter(&self.filter, &m.health)
+                && !drift_matches
+                && !cordon_matches
+            {
                 continue;
             }
             if count > 0 {
@@ -948,33 +1057,94 @@ impl CockpitApp {
                 ("UNAVAILABLE", SignalTone::Danger)
             };
 
-            let header = row![
+            let is_cordoned = m.cordon_reason.is_some();
+            let mut header = row![
                 text(&m.name)
                     .font(FONT_MONO_BOLD)
                     .size(15)
                     .color(p.foreground),
                 signal_badge(p, tone, state_label.to_owned()),
-                text(format!("SLOTS {}/{}", m.free_slots, m.cap_slots))
-                    .font(FONT_MONO)
-                    .size(11)
-                    .color(p.muted_foreground),
-                horizontal_space(),
-                button(
-                    text(if m.draining { "UNDRAIN" } else { "DRAIN" })
-                        .font(FONT_MONO_BOLD)
-                        .size(11)
-                )
-                .style(theme::action_button_style(p, m.draining))
-                .padding([5, 11])
-                .on_press(Message::RequestMutation(PendingMutation::DrainMachine {
-                    machine: m.name.clone(),
-                    draining: !m.draining,
-                })),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center);
 
+            if let Some(drift) = &m.drift_state {
+                let (drift_label, drift_tone) = match drift.as_str() {
+                    "in_sync" => ("IN_SYNC".to_owned(), SignalTone::Success),
+                    "drifted" => ("DRIFTED".to_owned(), SignalTone::Warning),
+                    "degraded" => ("DEGRADED".to_owned(), SignalTone::Danger),
+                    other => (other.to_uppercase(), SignalTone::Queued),
+                };
+                header = header.push(signal_badge(p, drift_tone, drift_label));
+            }
+            if is_cordoned {
+                header = header.push(signal_badge(
+                    p,
+                    SignalTone::Warning,
+                    "[CORDONED]".to_owned(),
+                ));
+            }
+
+            header = header
+                .push(
+                    text(format!("SLOTS {}/{}", m.free_slots, m.cap_slots))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                )
+                .push(
+                    text(format!("taints={}", m.taint_count))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(if m.taint_count > 0 {
+                            p.warning
+                        } else {
+                            p.muted_foreground
+                        }),
+                )
+                .push(horizontal_space())
+                .push(
+                    button(
+                        text(if is_cordoned { "UNCORDON" } else { "CORDON" })
+                            .font(FONT_MONO_BOLD)
+                            .size(11),
+                    )
+                    .style(theme::action_button_style(p, is_cordoned))
+                    .padding([5, 11])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::CordonMachine {
+                            machine: m.name.clone(),
+                            cordon: !is_cordoned,
+                            reason: "kiln-cockpit-gui operator cordon".to_owned(),
+                        },
+                    )),
+                )
+                .push(
+                    button(
+                        text(if m.draining { "UNDRAIN" } else { "DRAIN" })
+                            .font(FONT_MONO_BOLD)
+                            .size(11),
+                    )
+                    .style(theme::action_button_style(p, m.draining))
+                    .padding([5, 11])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::DrainMachine {
+                            machine: m.name.clone(),
+                            draining: !m.draining,
+                        },
+                    )),
+                );
+
             let mut item = column![header].spacing(10);
+
+            if let Some(reason) = &m.cordon_reason {
+                item = item.push(
+                    text(format!("CORDON REASON: {reason}"))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.warning),
+                );
+            }
 
             if let (Some(cpu), Some(mem)) = (m.cpu_pct, m.mem_pct) {
                 let smooth_cpu = self.gauges.display(&m.name, "cpu", cpu);
@@ -1013,7 +1183,168 @@ impl CockpitApp {
             );
         }
 
-        container(rows)
+        let machines_panel = container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p));
+
+        column![
+            machines_panel,
+            self.view_reconcile_plan_panel(p),
+            self.view_finalizers_panel(p),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    fn view_reconcile_plan_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut panel = column![
+            panel_header(
+                p,
+                "DRY-RUN RECONCILE PLAN (READ-ONLY)",
+                "GET /V1/RECONCILE/PLAN · ZERO SIDE EFFECTS",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        if let Some(plan) = &self.snapshot.reconcile_plan {
+            let mode_badge = signal_badge(
+                p,
+                SignalTone::Info,
+                if plan.dry_run {
+                    "DRY_RUN".to_owned()
+                } else {
+                    "LIVE_PLAN".to_owned()
+                },
+            );
+            let status_badge = if plan.halted {
+                signal_badge(p, SignalTone::Danger, "HALTED".to_owned())
+            } else {
+                signal_badge(p, SignalTone::Success, "READY".to_owned())
+            };
+
+            let summary_row = row![
+                mode_badge,
+                status_badge,
+                text(format!(
+                    "DRIFT ACTIONS: {}  ·  FINALIZER ACTIONS: {}",
+                    plan.drift_action_count, plan.finalizer_action_count
+                ))
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.foreground),
+                horizontal_space(),
+                text(format!(
+                    "IN_SYNC {} · DRIFTED {} · DEGRADED {} · TERM {} · STUCK {}",
+                    plan.in_sync_count,
+                    plan.drifted_count,
+                    plan.degraded_count,
+                    plan.terminating_attempts,
+                    plan.stuck_attempts,
+                ))
+                .font(FONT_MONO)
+                .size(11)
+                .color(p.muted_foreground),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            let mut body = column![summary_row].spacing(6);
+            if let Some(reason) = &plan.halt_reason {
+                body = body.push(
+                    text(format!("HALT REASON: {reason}"))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.danger),
+                );
+            }
+            panel = panel.push(container(body).padding([12, 16]).width(Length::Fill));
+        } else {
+            panel = panel.push(
+                container(
+                    text("Reconcile plan unavailable (endpoint 404 or disconnected).")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                )
+                .padding([12, 16])
+                .width(Length::Fill),
+            );
+        }
+
+        container(panel)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn view_finalizers_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut panel = column![
+            panel_header(
+                p,
+                "LIFECYCLE FINALIZERS",
+                "TERMINATING & STUCK CLEANUP OBLIGATIONS",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        if self.snapshot.finalizers.is_empty() {
+            panel = panel.push(
+                container(
+                    text("No active or stuck lifecycle finalizers.")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                )
+                .padding([12, 16])
+                .width(Length::Fill),
+            );
+        } else {
+            for (idx, fin) in self.snapshot.finalizers.iter().enumerate() {
+                if idx > 0 {
+                    panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+                }
+                let is_stuck = fin.phase.eq_ignore_ascii_case("finalizer_stuck");
+                let tone = if is_stuck {
+                    SignalTone::Danger
+                } else {
+                    SignalTone::Warning
+                };
+                let mut row_col = column![
+                    row![
+                        text(&fin.attempt)
+                            .font(FONT_MONO_BOLD)
+                            .size(12)
+                            .color(p.foreground),
+                        signal_badge(p, tone, fin.phase.to_uppercase()),
+                        text(format!("PENDING: {}", fin.pending_count))
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(4);
+                if fin.stuck_key.is_some() || fin.last_error.is_some() {
+                    let detail = format!(
+                        "{}{}",
+                        fin.stuck_key
+                            .as_deref()
+                            .map_or_else(String::new, |k| format!("stuck_key={k}  ")),
+                        fin.last_error.as_deref().unwrap_or(""),
+                    );
+                    row_col =
+                        row_col.push(text(detail).font(FONT_MONO).size(11).color(if is_stuck {
+                            p.danger
+                        } else {
+                            p.muted_foreground
+                        }));
+                }
+                panel = panel.push(container(row_col).padding([10, 16]).width(Length::Fill));
+            }
+        }
+
+        container(panel)
             .width(Length::Fill)
             .style(theme::framed_panel_style(p))
             .into()
@@ -1175,12 +1506,15 @@ impl CockpitApp {
                     .font(FONT_MONO_BOLD)
                     .size(11)
                     .color(p.muted_foreground),
-                text_input("Operator message delivered to selected attempt…", &self.nudge_text)
-                    .style(theme::input_style(p))
-                    .on_input(Message::NudgeChanged)
-                    .width(Length::Fill)
-                    .padding([7, 10])
-                    .size(12),
+                text_input(
+                    "Operator message delivered to selected attempt…",
+                    &self.nudge_text
+                )
+                .style(theme::input_style(p))
+                .on_input(Message::NudgeChanged)
+                .width(Length::Fill)
+                .padding([7, 10])
+                .size(12),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -1222,7 +1556,10 @@ impl CockpitApp {
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    text(&a.repository).font(FONT_MONO).size(11).color(p.muted_foreground),
+                    text(&a.repository)
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -1247,7 +1584,8 @@ impl CockpitApp {
             .spacing(8)
             .align_y(Alignment::Center);
 
-            list_rows = list_rows.push(container(attempt_row).padding([10, 16]).width(Length::Fill));
+            list_rows =
+                list_rows.push(container(attempt_row).padding([10, 16]).width(Length::Fill));
         }
 
         for pane in &self.snapshot.panes {
@@ -1321,7 +1659,10 @@ impl CockpitApp {
                         .size(11)
                         .color(EDITOR_FG),
                     horizontal_space(),
-                    text("OSC 7501").font(FONT_MONO).size(10).color(EDITOR_MUTED),
+                    text("OSC 7501")
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(EDITOR_MUTED),
                 ],
                 horizontal_rule(1).style(theme::sidebar_rule_style()),
             ]
@@ -1383,17 +1724,15 @@ impl CockpitApp {
             .font(FONT_MONO)
             .height(Length::Fixed(230.0));
 
-        let runner_panel = container(
-            column![
-                panel_header(
-                    p,
-                    "EGGLOG FORMAL PROOF RUNNER",
-                    "WORKFLOW EQUIVALENCE & 4-VERSION MERGE",
-                ),
-                horizontal_rule(1).style(theme::hairline_rule_style(p)),
-                container(column![controls, editor].spacing(10)).padding(14),
-            ],
-        )
+        let runner_panel = container(column![
+            panel_header(
+                p,
+                "EGGLOG FORMAL PROOF RUNNER",
+                "WORKFLOW EQUIVALENCE & 4-VERSION MERGE",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(column![controls, editor].spacing(10)).padding(14),
+        ])
         .width(Length::Fill)
         .style(theme::framed_panel_style(p));
 
@@ -1455,10 +1794,7 @@ fn metric_cell<'a, M: 'a>(
                 .font(FONT_MONO)
                 .size(10)
                 .color(p.muted_foreground),
-            text(value)
-                .font(FONT_MONO_BOLD)
-                .size(21)
-                .color(value_color),
+            text(value).font(FONT_MONO_BOLD).size(21).color(value_color),
         ]
         .spacing(4),
     )
