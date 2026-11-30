@@ -409,6 +409,7 @@ pub enum PendingMutation {
         queue_depth: u32,
         active_workers: u32,
         idle_workers: u32,
+        pressure_permille: u16,
     },
 }
 
@@ -529,8 +530,10 @@ impl PendingMutation {
                 queue_depth,
                 active_workers,
                 idle_workers,
+                pressure_permille,
             } => format!(
-                "APPLY COMPUTE SCALE on pool '{pool_id}' ({provider}, bounds {min_workers}..={max_workers}, queue={queue_depth}, active={active_workers}, idle={idle_workers})?"
+                "APPLY COMPUTE SCALE on pool '{pool_id}' ({provider}, bounds {min_workers}..={max_workers}, queue={queue_depth}, active={active_workers}, idle={idle_workers}, pressure={}%)?",
+                (*pressure_permille).min(1_000) / 10,
             ),
         }
     }
@@ -642,6 +645,13 @@ pub fn sanitize_bearer_token(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Maximum UTF-8 byte length for an operator prompt message sent to an attempt.
+pub const MAX_ATTEMPT_PROMPT_BYTES: usize = 4_096;
+/// Default number of terminal lines requested when capturing a Herdr pane.
+pub const DEFAULT_PANE_CAPTURE_LINES: u16 = 40;
+/// Maximum number of terminal lines requested when capturing a Herdr pane.
+pub const MAX_PANE_CAPTURE_LINES: u16 = 500;
+
 /// Determine whether a base URL speaks direct `kiln-fleet` `/v1` or `kiln-web-service` `/api/fleet`.
 #[must_use]
 pub fn api_prefix(base_url: &str) -> &'static str {
@@ -650,6 +660,159 @@ pub fn api_prefix(base_url: &str) -> &'static str {
     } else {
         "/api/fleet"
     }
+}
+
+/// Resolve the remote `/api/verify/egglog` URL for the currently selected endpoint.
+/// Direct loopback `kiln-fleet` (`/v1`) does not serve `/api/verify/egglog`, so it
+/// routes to [`DEFAULT_REMOTE_URL`]; any web-service URL uses its own host.
+#[must_use]
+pub fn resolve_egglog_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if api_prefix(trimmed) == "/api/fleet" && !trimmed.is_empty() {
+        format!("{trimmed}/api/verify/egglog")
+    } else {
+        format!("{DEFAULT_REMOTE_URL}/api/verify/egglog")
+    }
+}
+
+/// Format a compact, truthful sidebar endpoint label for local, default remote, or custom `--url`.
+#[must_use]
+pub fn format_endpoint_label(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed == DEFAULT_LOCAL_URL {
+        return "LOCAL :8095".to_owned();
+    }
+    if trimmed == DEFAULT_REMOTE_URL {
+        return "KILN.BLR.DEV".to_owned();
+    }
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = stripped.split('/').next().unwrap_or(stripped);
+    abbreviate_id(&authority.to_uppercase(), 20)
+}
+
+/// Abbreviate a long hex/slug identifier cleanly for single-line badges and headers.
+#[must_use]
+pub fn abbreviate_id(raw: &str, max_chars: usize) -> String {
+    let clean = clean_inline_text(raw);
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Validate and normalize an operator attempt prompt (`POST /v1/attempts/{id}/prompt`).
+pub fn normalize_attempt_prompt(raw: &str) -> Result<String, String> {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err("prompt message contains disallowed control characters".to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("prompt message must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_ATTEMPT_PROMPT_BYTES {
+        return Err(format!(
+            "prompt message exceeds {MAX_ATTEMPT_PROMPT_BYTES} bytes"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Build the exact wire JSON payload for `POST /v1/attempts/{id}/prompt` (`{"text": ...}`).
+pub fn build_attempt_prompt_payload(raw: &str) -> Result<Value, String> {
+    let text = normalize_attempt_prompt(raw)?;
+    Ok(serde_json::json!({ "text": text }))
+}
+
+/// Build the validated subpath + query for `POST {prefix}/machines/{machine}/windows/{pane}/capture?lines=<n>`.
+/// `kiln-fleet` requires an empty `{}` JSON body and reads `lines` strictly from the query string.
+pub fn build_pane_capture_subpath(
+    machine: &str,
+    pane_id: &str,
+    lines: u16,
+) -> Result<String, String> {
+    let m = machine.trim();
+    let p = pane_id.trim();
+    if m.is_empty() || m.contains('/') || m.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("invalid machine name for pane capture".to_owned());
+    }
+    if p.is_empty() || p.contains('/') || p.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("invalid pane id for pane capture".to_owned());
+    }
+    let clamped_lines = lines.clamp(1, MAX_PANE_CAPTURE_LINES);
+    Ok(format!(
+        "/machines/{m}/windows/{p}/capture?lines={clamped_lines}"
+    ))
+}
+
+/// Format a clean subtitle for a Herdr pane row without emitting empty `" — "` separators.
+#[must_use]
+pub fn format_pane_subtitle(command: &str, title: &str) -> String {
+    let cmd = clean_inline_text(command);
+    let ttl = clean_inline_text(title);
+    let cmd_opt = (!cmd.is_empty() && cmd != "?").then_some(cmd);
+    let ttl_opt = (!ttl.is_empty() && ttl != "?").then_some(ttl);
+    match (cmd_opt, ttl_opt) {
+        (Some(c), Some(t)) if c == t => c,
+        (Some(c), Some(t)) => format!("{c}  —  {t}"),
+        (Some(c), None) => c,
+        (None, Some(t)) => t,
+        (None, None) => "Observed Herdr pane (click CAPTURE for live output)".to_owned(),
+    }
+}
+
+/// Returns `true` when `filter` matches a work item's repository, title, status, or priority.
+#[must_use]
+pub fn work_matches_filter(w: &WorkRow, filter: &str) -> bool {
+    let status = if w.blocked {
+        "blocked blk"
+    } else if w.interactive {
+        "interactive int"
+    } else {
+        "ready rdy"
+    };
+    let prio = format!("p{}", w.priority);
+    matches_filter(filter, &w.repository)
+        || matches_filter(filter, &w.title)
+        || matches_filter(filter, status)
+        || matches_filter(filter, &prio)
+}
+
+/// Classify an Egglog verification receipt or error text into a semantic [`SignalTone`] and badge label.
+#[must_use]
+pub fn classify_egglog_output(output: &str) -> (SignalTone, &'static str) {
+    if let Ok(val) = serde_json::from_str::<Value>(output) {
+        let verdict = val
+            .pointer("/receipt/verdict")
+            .or_else(|| val.get("verdict"))
+            .and_then(Value::as_str);
+        if let Some(v) = verdict {
+            if v.eq_ignore_ascii_case("verified") {
+                return (SignalTone::Success, "VERIFIED");
+            }
+            if v.eq_ignore_ascii_case("counterexample") {
+                return (SignalTone::Warning, "COUNTEREXAMPLE");
+            }
+        }
+        if val.get("error").is_some() {
+            return (SignalTone::Danger, "ERROR");
+        }
+        return (SignalTone::Info, "RECEIPT");
+    }
+    (SignalTone::Danger, "ERROR")
 }
 
 #[must_use]
@@ -1198,12 +1361,20 @@ fn parse_claim_row_from_value(value: &Value, fallback_key: &str) -> Option<Claim
     if identity.is_empty() {
         return None;
     }
-    let scope = value
+    let target = value
         .pointer("/scope/target/repository")
         .or_else(|| value.pointer("/scope/target/machine"))
         .and_then(Value::as_str)
-        .unwrap_or("scope")
-        .to_owned();
+        .unwrap_or("scope");
+    let scope = match value.pointer("/scope/path") {
+        Some(Value::String(s)) if s == "whole" => format!("{target} ."),
+        Some(Value::String(s)) if !s.is_empty() => format!("{target} {s}"),
+        Some(Value::Object(map)) => match map.get("path").and_then(Value::as_str) {
+            Some(p) if !p.is_empty() => format!("{target} {p}"),
+            _ => target.to_owned(),
+        },
+        _ => target.to_owned(),
+    };
     let tool = value
         .pointer("/holder/tool")
         .and_then(Value::as_str)
@@ -3101,12 +3272,14 @@ mod tests {
             queue_depth: 6,
             active_workers: 1,
             idle_workers: 0,
+            pressure_permille: 840,
         };
         let scale_summary = apply_scale.summary();
         assert!(scale_summary.contains("APPLY COMPUTE SCALE"));
         assert!(scale_summary.contains("nix-builders"));
         assert!(scale_summary.contains("1..=8"));
         assert!(scale_summary.contains("queue=6"));
+        assert!(scale_summary.contains("pressure=84%"));
 
         let payload = build_compute_scale_payload(&ComputeScaleInput {
             pool_id: "nix-builders",
@@ -3504,5 +3677,110 @@ mod tests {
             DeltaApplyOutcome::FullResyncRequired { .. }
         ));
         assert_eq!(snap.head_rv, 22);
+    }
+
+    #[test]
+    fn prompt_capture_endpoint_pane_work_egglog_and_claim_delta_helpers() {
+        // Attempt prompt uses kiln-fleet's exact `{"text": ...}` wire field and rejects empty/control chars.
+        let prompt_payload = build_attempt_prompt_payload("  status update?  ");
+        assert_eq!(
+            prompt_payload,
+            Ok(serde_json::json!({ "text": "status update?" }))
+        );
+        assert!(build_attempt_prompt_payload("   ").is_err());
+        assert!(build_attempt_prompt_payload("bad\x00ctrl").is_err());
+
+        // Pane capture puts `lines` in query string (empty JSON body `{}`) and rejects traversal/invalid IDs.
+        assert_eq!(
+            build_pane_capture_subpath("aspen3", "w1:p1", DEFAULT_PANE_CAPTURE_LINES),
+            Ok("/machines/aspen3/windows/w1:p1/capture?lines=40".to_owned())
+        );
+        assert_eq!(
+            build_pane_capture_subpath("aspen3", "w1:p1", 0),
+            Ok("/machines/aspen3/windows/w1:p1/capture?lines=1".to_owned())
+        );
+        assert!(build_pane_capture_subpath("bad/host", "w1:p1", 40).is_err());
+        assert!(build_pane_capture_subpath("aspen3", "bad/pane", 40).is_err());
+
+        // Egglog URL respects custom web-service endpoints while routing local :8095 to remote console.
+        assert_eq!(
+            resolve_egglog_url(DEFAULT_LOCAL_URL),
+            format!("{DEFAULT_REMOTE_URL}/api/verify/egglog")
+        );
+        assert_eq!(
+            resolve_egglog_url("https://staging.kiln.dev/"),
+            "https://staging.kiln.dev/api/verify/egglog"
+        );
+
+        // Endpoint label never mislabels custom URLs as KILN.BLR.DEV.
+        assert_eq!(format_endpoint_label(DEFAULT_LOCAL_URL), "LOCAL :8095");
+        assert_eq!(format_endpoint_label(DEFAULT_REMOTE_URL), "KILN.BLR.DEV");
+        assert_eq!(
+            format_endpoint_label("http://100.110.43.11:8095"),
+            "100.110.43.11:8095"
+        );
+
+        // Pane subtitle omits empty separators on live Herdr windows.
+        assert_eq!(
+            format_pane_subtitle("", ""),
+            "Observed Herdr pane (click CAPTURE for live output)"
+        );
+        assert_eq!(format_pane_subtitle("bash", ""), "bash");
+        assert_eq!(format_pane_subtitle("", "editor"), "editor");
+        assert_eq!(format_pane_subtitle("omp", "omp"), "omp");
+        assert_eq!(format_pane_subtitle("omp", "kiln"), "omp  —  kiln");
+
+        // Work filter matches status and priority as well as repo and title.
+        let blocked_work = WorkRow {
+            repository: "onixresearch/kiln".to_owned(),
+            title: "fix race".to_owned(),
+            priority: 50,
+            blocked: true,
+            interactive: false,
+        };
+        assert!(work_matches_filter(&blocked_work, "blocked"));
+        assert!(work_matches_filter(&blocked_work, "p50"));
+        assert!(!work_matches_filter(&blocked_work, "ready"));
+
+        // Egglog output classifier distinguishes verified, counterexample, and error.
+        assert_eq!(
+            classify_egglog_output(r#"{"receipt":{"verdict":"verified"}}"#),
+            (SignalTone::Success, "VERIFIED")
+        );
+        assert_eq!(
+            classify_egglog_output(r#"{"verdict":"counterexample"}"#),
+            (SignalTone::Warning, "COUNTEREXAMPLE")
+        );
+        assert_eq!(
+            classify_egglog_output("Invalid JSON: EOF"),
+            (SignalTone::Danger, "ERROR")
+        );
+
+        // Watch claim delta preserves narrow path scope (`target path`) and whole scope (`target .`).
+        let narrow = serde_json::json!({
+            "identity": "c-narrow",
+            "scope": { "target": { "repository": "onixresearch/kiln" }, "path": { "path": "crates/kiln-fleet" } },
+            "holder": { "tool": "antigravity", "host": "britton-desktop" },
+            "fence": 77,
+            "purpose": "test narrow"
+        });
+        let row = parse_claim_row_from_value(&narrow, "c-narrow");
+        assert_eq!(
+            row.as_ref().map(|r| r.scope.as_str()),
+            Some("onixresearch/kiln crates/kiln-fleet")
+        );
+
+        let whole = serde_json::json!({
+            "identity": "c-whole",
+            "scope": { "target": { "machine": "aspen3" }, "path": "whole" },
+            "holder": { "tool": "onix-deploy", "host": "britton-desktop" },
+            "fence": 78,
+            "purpose": "deploy"
+        });
+        let row_whole = parse_claim_row_from_value(&whole, "c-whole");
+        assert_eq!(
+            row_whole.as_ref().map(|r| r.scope.as_str()),
+            Some("aspen3 .")
+        );
     }
 }

@@ -397,17 +397,25 @@ pub fn sidebar_rule_style() -> impl Fn(&Theme) -> rule::Style {
 
 /// Solid ink primary action (`--primary` / `--primary-foreground`, square 0 radius).
 pub fn primary_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => p.primary_hover,
-            _ => p.primary,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
+    move |_theme, status| match status {
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(p.muted)),
+            text_color: p.muted_foreground,
+            border: square_border(p.border, 1.0),
+            ..Default::default()
+        },
+        button::Status::Hovered | button::Status::Pressed => button::Style {
+            background: Some(Background::Color(p.primary_hover)),
             text_color: p.primary_foreground,
             border: square_border(p.primary, 1.0),
             ..Default::default()
-        }
+        },
+        button::Status::Active => button::Style {
+            background: Some(Background::Color(p.primary)),
+            text_color: p.primary_foreground,
+            border: square_border(p.primary, 1.0),
+            ..Default::default()
+        },
     }
 }
 
@@ -417,6 +425,14 @@ pub fn action_button_style(
     primary: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        if matches!(status, button::Status::Disabled) {
+            return button::Style {
+                background: Some(Background::Color(p.muted)),
+                text_color: p.muted_foreground,
+                border: square_border(p.border, 1.0),
+                ..Default::default()
+            };
+        }
         if primary {
             let bg = match status {
                 button::Status::Hovered | button::Status::Pressed => p.primary_hover,
@@ -446,51 +462,85 @@ pub fn action_button_style(
 
 /// Paper secondary action (`--secondary` with 1px `--frame` border).
 pub fn secondary_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let bg = match status {
-            button::Status::Hovered => p.muted,
-            button::Status::Pressed => p.accent,
-            _ => p.secondary,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
+    move |_theme, status| match status {
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(p.muted)),
+            text_color: p.muted_foreground,
+            border: square_border(p.border, 1.0),
+            ..Default::default()
+        },
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(p.muted)),
             text_color: p.foreground,
             border: square_border(p.frame, 1.0),
             ..Default::default()
-        }
+        },
+        button::Status::Pressed => button::Style {
+            background: Some(Background::Color(p.accent)),
+            text_color: p.foreground,
+            border: square_border(p.frame, 1.0),
+            ..Default::default()
+        },
+        button::Status::Active => button::Style {
+            background: Some(Background::Color(p.secondary)),
+            text_color: p.foreground,
+            border: square_border(p.frame, 1.0),
+            ..Default::default()
+        },
     }
 }
 
 /// Signal-crimson destructive action (`--danger` on `--danger-background`).
 pub fn danger_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let (bg, fg) = match status {
-            button::Status::Hovered | button::Status::Pressed => (p.danger, p.primary_foreground),
-            _ => (p.danger_bg, p.danger),
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
+    move |_theme, status| match status {
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(p.muted)),
+            text_color: p.muted_foreground,
+            border: square_border(p.border, 1.0),
+            ..Default::default()
+        },
+        button::Status::Hovered | button::Status::Pressed => button::Style {
+            background: Some(Background::Color(p.danger)),
+            text_color: p.primary_foreground,
             border: square_border(p.danger, 1.0),
             ..Default::default()
-        }
+        },
+        button::Status::Active => button::Style {
+            background: Some(Background::Color(p.danger_bg)),
+            text_color: p.danger,
+            border: square_border(p.danger, 1.0),
+            ..Default::default()
+        },
     }
 }
 
 /// Subtle ghost button (samples / secondary toggles).
 pub fn ghost_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let bg = match status {
-            button::Status::Hovered => Some(Background::Color(p.list_hover)),
-            button::Status::Pressed => Some(Background::Color(p.accent)),
-            _ => None,
-        };
-        button::Style {
-            background: bg,
+    move |_theme, status| match status {
+        button::Status::Disabled => button::Style {
+            background: None,
+            text_color: p.border_emphasis,
+            border: square_border(p.border, 1.0),
+            ..Default::default()
+        },
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(p.list_hover)),
+            text_color: p.foreground,
+            border: square_border(p.border, 1.0),
+            ..Default::default()
+        },
+        button::Status::Pressed => button::Style {
+            background: Some(Background::Color(p.accent)),
+            text_color: p.foreground,
+            border: square_border(p.border, 1.0),
+            ..Default::default()
+        },
+        button::Status::Active => button::Style {
+            background: None,
             text_color: p.muted_foreground,
             border: square_border(p.border, 1.0),
             ..Default::default()
-        }
+        },
     }
 }
 
@@ -565,7 +615,7 @@ pub fn input_style(p: KilnPalette) -> impl Fn(&Theme, text_input::Status) -> tex
             icon: p.muted_foreground,
             placeholder: p.muted_foreground,
             value: p.foreground,
-            selection: hex_alpha(LIGHT_PALETTE.code_selection.to_hex(), 0.55),
+            selection: hex_alpha(p.identity.code_selection.to_hex(), 0.55),
         }
     }
 }

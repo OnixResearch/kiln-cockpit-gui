@@ -8,13 +8,14 @@ use serde_json::Value;
 
 use crate::core::{
     ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CockpitSnapshot, ComputeScaleInput,
-    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL, LivePolicyView,
+    DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL, LivePolicyView,
     PendingMutation, PrApprovalView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch,
-    WorkloadIdentityView, api_prefix, build_compute_scale_payload, build_force_clear_request,
-    parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json, parse_claims_json,
-    parse_live_policy_json, parse_machines_json, parse_reconcile_plan_json,
-    parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
-    parse_windows_json, parse_work_json, parse_workload_identity_json, sanitize_bearer_token,
+    WorkloadIdentityView, api_prefix, build_attempt_prompt_payload, build_compute_scale_payload,
+    build_force_clear_request, build_pane_capture_subpath, parse_approvals_json,
+    parse_attempts_json, parse_autoscale_decision_json, parse_claims_json, parse_live_policy_json,
+    parse_machines_json, parse_reconcile_plan_json, parse_remediation_plan_json,
+    parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch, parse_windows_json,
+    parse_work_json, parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
     summarize_pane_osc7501,
 };
 
@@ -565,13 +566,14 @@ pub fn execute_mutation(
             attempt_id,
             agent_name,
             message,
-        } => (
-            format!("/attempts/{attempt_id}/prompt"),
-            serde_json::json!({
-                "message": message
-            }),
-            format!("Sent prompt to {agent_name}."),
-        ),
+        } => {
+            let prompt_body = build_attempt_prompt_payload(message)?;
+            (
+                format!("/attempts/{attempt_id}/prompt"),
+                prompt_body,
+                format!("Sent prompt to {agent_name}."),
+            )
+        }
         PendingMutation::InterruptAttempt {
             attempt_id,
             agent_name,
@@ -703,6 +705,7 @@ pub fn execute_mutation(
             queue_depth,
             active_workers,
             idle_workers,
+            pressure_permille,
         } => {
             let payload = build_compute_scale_payload(&ComputeScaleInput {
                 pool_id,
@@ -712,7 +715,7 @@ pub fn execute_mutation(
                 queue_depth: *queue_depth,
                 active_workers: *active_workers,
                 idle_workers: *idle_workers,
-                pressure_permille: DEFAULT_AUTOSCALE_PRESSURE_PERMILLE,
+                pressure_permille: *pressure_permille,
             });
             let url = format!("{base_url}{prefix}/compute/scale/apply");
             let val = post_json_value(client, base_url, &url, payload)?;
@@ -773,10 +776,12 @@ pub fn capture_pane(
 ) -> Result<PaneCaptureResult, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/machines/{machine}/windows/{pane_id}/capture");
-    let val = post_json_value(client, base_url, &url, serde_json::json!({ "lines": 40 }))?;
+    let subpath = build_pane_capture_subpath(machine, pane_id, DEFAULT_PANE_CAPTURE_LINES)?;
+    let url = format!("{base_url}{prefix}{subpath}");
+    let val = post_json_value(client, base_url, &url, serde_json::json!({}))?;
     let text = val
         .get("text")
+        .or_else(|| val.get("ansi"))
         .or_else(|| val.get("output"))
         .and_then(Value::as_str)
         .unwrap_or("(empty pane capture)")
@@ -789,11 +794,14 @@ pub fn capture_pane(
     })
 }
 
-pub fn verify_egglog(payload_json: &str) -> Result<String, String> {
+pub fn verify_egglog(base_url: &str, payload_json: &str) -> Result<String, String> {
     let parsed: Value =
         serde_json::from_str(payload_json).map_err(|err| format!("Invalid JSON: {err}"))?;
     let client = agent();
-    let url = format!("{DEFAULT_REMOTE_URL}/api/verify/egglog");
-    let out = post_json_value(client, DEFAULT_REMOTE_URL, &url, parsed)?;
+    let url = resolve_egglog_url(base_url);
+    let origin = url
+        .strip_suffix("/api/verify/egglog")
+        .unwrap_or(DEFAULT_REMOTE_URL);
+    let out = post_json_value(client, origin, &url, parsed)?;
     serde_json::to_string_pretty(&out).map_err(|err| format!("format receipt: {err}"))
 }
