@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use kiln_ui_core::fleet_snapshot;
 use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use kiln_ui_core::DEFAULT_NUDGE_TEMPLATE;
@@ -67,7 +68,7 @@ pub fn tab_label(tab: CockpitTab) -> &'static str {
         .map_or(tab.as_str(), |(_, label)| *label)
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MachineRow {
     pub name: String,
     pub health: String,
@@ -83,7 +84,7 @@ pub struct MachineRow {
     pub taint_count: usize,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AttemptRow {
     pub attempt_id: String,
     pub repository: String,
@@ -94,7 +95,7 @@ pub struct AttemptRow {
     pub fence: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReconcilePlanSummary {
     pub dry_run: bool,
     pub drift_action_count: usize,
@@ -108,7 +109,60 @@ pub struct ReconcilePlanSummary {
     pub degraded_count: usize,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Redacted API token metadata view (never stores plaintext secrets or digests).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ApiTokenView {
+    pub token_id: String,
+    pub label: String,
+    pub owner: String,
+    pub role: String,
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
+    pub expires_ms: u64,
+    #[serde(default)]
+    pub revoked_at_ms: Option<u64>,
+}
+
+/// Candidate-bound contributor pull-request approval view.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrApprovalView {
+    pub approval_id: String,
+    pub repository: String,
+    #[serde(default)]
+    pub pull_request_number: u64,
+    pub candidate_id: String,
+    pub revision: String,
+    pub author: String,
+    pub status: String,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Public OIDC Workload Identity discovery + JWKS summary view.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadIdentityView {
+    pub issuer: String,
+    pub jwks_uri: String,
+    #[serde(default)]
+    pub key_count: usize,
+    #[serde(default)]
+    pub active_kid: Option<String>,
+}
+
+/// Dry-run self-healing CI remediation plan preview.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemediationPreview {
+    pub fingerprint: String,
+    pub action: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
     pub claims: Vec<ClaimRow>,
@@ -121,6 +175,12 @@ pub struct CockpitSnapshot {
     pub head_rv: u64,
     pub finalizers: Vec<FinalizerRow>,
     pub reconcile_plan: Option<ReconcilePlanSummary>,
+    #[serde(default)]
+    pub tokens: Vec<ApiTokenView>,
+    #[serde(default)]
+    pub approvals: Vec<PrApprovalView>,
+    #[serde(default)]
+    pub workload_identity: Option<WorkloadIdentityView>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -155,6 +215,15 @@ pub enum PendingMutation {
     InterruptAttempt {
         attempt_id: String,
         agent_name: String,
+    },
+    RevokeToken {
+        token_id: String,
+    },
+    DecidePrApproval {
+        approval_id: String,
+        expected_candidate_id: String,
+        approve: bool,
+        reason: Option<String>,
     },
 }
 
@@ -201,6 +270,23 @@ impl PendingMutation {
             }
             Self::InterruptAttempt { agent_name, .. } => {
                 format!("INTERRUPT active agent '{agent_name}' (sends Ctrl-C)?")
+            }
+            Self::RevokeToken { token_id } => {
+                format!("REVOKE API token '{token_id}' permanently?")
+            }
+            Self::DecidePrApproval {
+                approval_id,
+                expected_candidate_id,
+                approve,
+                ..
+            } => {
+                if *approve {
+                    format!(
+                        "APPROVE PR gate '{approval_id}' (candidate '{expected_candidate_id}')?"
+                    )
+                } else {
+                    format!("REJECT PR gate '{approval_id}' (candidate '{expected_candidate_id}')?")
+                }
             }
         }
     }
@@ -292,6 +378,24 @@ pub fn check_freshness(observed_at_ms: u64, now_ms: u64) -> Result<u64, String> 
         ));
     }
     Ok(age_ms)
+}
+
+/// Validate and trim an optional Bearer token from `KILN_FLEET_TOKEN`.
+/// Rejects empty values, CR/LF, ASCII control characters, or internal whitespace.
+#[must_use]
+pub fn sanitize_bearer_token(raw: &str) -> Option<String> {
+    if raw.chars().any(|ch| ch == '\r' || ch == '\n') {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Determine whether a base URL speaks direct `kiln-fleet` `/v1` or `kiln-web-service` `/api/fleet`.
@@ -408,6 +512,26 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         .get("attempts")
         .map(parse_attempts_json)
         .unwrap_or_default();
+    let tokens = value
+        .get("tokens")
+        .map(|raw_tokens| {
+            if raw_tokens.is_array() {
+                parse_tokens_json(&serde_json::json!({ "tokens": raw_tokens }))
+            } else {
+                parse_tokens_json(raw_tokens)
+            }
+        })
+        .unwrap_or_default();
+    let approvals = value
+        .get("approvals")
+        .map(|raw_approvals| {
+            if raw_approvals.is_array() {
+                parse_approvals_json(&serde_json::json!({ "approvals": raw_approvals }))
+            } else {
+                parse_approvals_json(raw_approvals)
+            }
+        })
+        .unwrap_or_default();
     let dispatch_state = value
         .get("dispatch_state")
         .or_else(|| value.pointer("/dispatch/state"))
@@ -426,6 +550,9 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         head_rv: base.head_rv,
         finalizers: base.finalizers,
         reconcile_plan: None,
+        tokens,
+        approvals,
+        workload_identity: None,
     })
 }
 
@@ -531,6 +658,203 @@ pub fn parse_reconcile_plan_json(value: &Value) -> Option<ReconcilePlanSummary> 
         in_sync_count: count_hosts("in_sync_hosts"),
         drifted_count: count_hosts("drifted_hosts"),
         degraded_count: count_hosts("degraded_hosts"),
+    })
+}
+
+fn non_empty_clean_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    let text = value.get(key).and_then(Value::as_str)?.trim();
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text)
+}
+
+/// Parse redacted `GET /v1/tokens` (or `/api/fleet/tokens`) JSON payload.
+/// Fails closed on malformed entries and never stores plaintext secrets or digests.
+#[must_use]
+pub fn parse_tokens_json(value: &Value) -> Vec<ApiTokenView> {
+    let Some(rows) = value.get("tokens").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|item| {
+            if !item.is_object() {
+                return None;
+            }
+            let token_id = non_empty_clean_str(item, "token_id")?.to_owned();
+            let owner = non_empty_clean_str(item, "owner")?.to_owned();
+            let role = non_empty_clean_str(item, "role")?.to_owned();
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.chars().any(char::is_control))
+                .unwrap_or("")
+                .to_owned();
+            let allowed_repos = item
+                .get("allowed_repos")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let created_ms = item.get("created_ms").and_then(Value::as_u64).unwrap_or(0);
+            let expires_ms = item.get("expires_ms").and_then(Value::as_u64).unwrap_or(0);
+            let revoked_at_ms = item.get("revoked_at_ms").and_then(Value::as_u64);
+            Some(ApiTokenView {
+                token_id,
+                label,
+                owner,
+                role,
+                allowed_repos,
+                created_ms,
+                expires_ms,
+                revoked_at_ms,
+            })
+        })
+        .collect()
+}
+
+/// Parse `GET /v1/approvals` (or `/api/fleet/approvals`) JSON payload.
+/// Fails closed on entries missing required identity, candidate, or status fields.
+#[must_use]
+pub fn parse_approvals_json(value: &Value) -> Vec<PrApprovalView> {
+    let Some(rows) = value.get("approvals").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|item| {
+            if !item.is_object() {
+                return None;
+            }
+            let approval_id = non_empty_clean_str(item, "approval_id")?.to_owned();
+            let repository = non_empty_clean_str(item, "repository")?.to_owned();
+            let pull_request_number = item.get("pull_request_number").and_then(Value::as_u64)?;
+            let candidate_id = non_empty_clean_str(item, "candidate_id")?.to_owned();
+            let status = non_empty_clean_str(item, "status")?.to_owned();
+            let revision = item
+                .get("revision")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.chars().any(char::is_control))
+                .unwrap_or("")
+                .to_owned();
+            let author = item
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.chars().any(char::is_control))
+                .unwrap_or("")
+                .to_owned();
+            let decided_by = item
+                .get("decided_by")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(ToOwned::to_owned);
+            let reason = item
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(ToOwned::to_owned);
+            Some(PrApprovalView {
+                approval_id,
+                repository,
+                pull_request_number,
+                candidate_id,
+                revision,
+                author,
+                status,
+                decided_by,
+                reason,
+            })
+        })
+        .collect()
+}
+
+/// Parse `/.well-known/openid-configuration` + `/.well-known/jwks.json` into a
+/// read-only [`WorkloadIdentityView`]. Fails closed on malformed discovery or JWKS.
+#[must_use]
+pub fn parse_workload_identity_json(
+    discovery: &Value,
+    jwks: &Value,
+) -> Option<WorkloadIdentityView> {
+    let issuer = non_empty_clean_str(discovery, "issuer")?;
+    let jwks_uri = non_empty_clean_str(discovery, "jwks_uri")?;
+    if (!issuer.starts_with("https://") && !issuer.starts_with("http://"))
+        || (!jwks_uri.starts_with("https://") && !jwks_uri.starts_with("http://"))
+    {
+        return None;
+    }
+    let keys = jwks.get("keys").and_then(Value::as_array)?;
+    if !keys.iter().all(Value::is_object) {
+        return None;
+    }
+    let active_kid = keys
+        .iter()
+        .find_map(|key| non_empty_clean_str(key, "kid").map(ToOwned::to_owned));
+    Some(WorkloadIdentityView {
+        issuer: issuer.to_owned(),
+        jwks_uri: jwks_uri.to_owned(),
+        key_count: keys.len(),
+        active_kid,
+    })
+}
+
+/// Parse a read-only `POST /v1/remediate/plan` (or `/api/fleet/remediate/plan`) response.
+/// Fails closed when `fingerprint` or a valid `decision.outcome` is missing.
+#[must_use]
+pub fn parse_remediation_plan_json(value: &Value) -> Option<RemediationPreview> {
+    let fingerprint = non_empty_clean_str(value, "fingerprint")?.to_owned();
+    let decision = value.get("decision")?;
+    let outcome = non_empty_clean_str(decision, "outcome")?;
+    let reason = match outcome {
+        "disabled" => "automated remediation is disabled by policy".to_owned(),
+        "branch_not_eligible" => {
+            let branch = non_empty_clean_str(decision, "branch")?;
+            format!("branch '{branch}' is not eligible for auto-remediation")
+        }
+        "skip_active_duplicate" => {
+            let active_candidate = non_empty_clean_str(decision, "active_candidate_id")?;
+            format!("active repair already running for candidate '{active_candidate}'")
+        }
+        "defer_cooldown" => {
+            let retry_after_ms = decision.get("retry_after_ms").and_then(Value::as_u64)?;
+            if retry_after_ms >= 1_000 {
+                format!("cooldown active (retry after {}s)", retry_after_ms / 1_000)
+            } else {
+                format!("cooldown active (retry after {retry_after_ms}ms)")
+            }
+        }
+        "enqueue_repair_work" => {
+            let prompt_summary = non_empty_clean_str(decision, "prompt_summary")?;
+            let attempt = decision.get("attempt_number").and_then(Value::as_u64);
+            let priority = non_empty_clean_str(decision, "priority_label");
+            match (attempt, priority) {
+                (Some(n), Some(prio)) => format!("attempt #{n} ({prio}): {prompt_summary}"),
+                (Some(n), None) => format!("attempt #{n}: {prompt_summary}"),
+                _ => prompt_summary.to_owned(),
+            }
+        }
+        "escalate_operator" => {
+            let raw_reason = non_empty_clean_str(decision, "reason")?;
+            match decision.get("attempts_exhausted").and_then(Value::as_u64) {
+                Some(n) if n > 0 => format!("{raw_reason} (attempts exhausted: {n})"),
+                _ => raw_reason.to_owned(),
+            }
+        }
+        _ => return None,
+    };
+    Some(RemediationPreview {
+        fingerprint,
+        action: outcome.to_owned(),
+        reason,
     })
 }
 
@@ -723,8 +1047,16 @@ fn canonicalize_workflow(val: &Value) -> Value {
 #[must_use]
 pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
     let mut out = String::new();
+    let oidc_tag = match &snap.workload_identity {
+        Some(wi) => format!(
+            " · oidc: {} ({}k)",
+            wi.active_kid.as_deref().unwrap_or("none"),
+            wi.key_count
+        ),
+        None => String::new(),
+    };
     out.push_str(&format!(
-        "KILN COCKPIT GUI --once ({url}) · RV:{} · dispatch: {} · machines: {} · claims: {} · work: {} · panes: {} · finalizers: {}\n",
+        "KILN COCKPIT GUI --once ({url}) · RV:{} · dispatch: {} · machines: {} · claims: {} · work: {} · panes: {} · finalizers: {} · tokens: {} · approvals: {}{oidc_tag}\n",
         snap.head_rv,
         snap.dispatch_state,
         snap.machines.len(),
@@ -732,6 +1064,8 @@ pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
         snap.work.len(),
         snap.panes.len(),
         snap.finalizers.len(),
+        snap.tokens.len(),
+        snap.approvals.len(),
     ));
     if let Some(err) = &snap.error {
         out.push_str(&format!("ERROR: {err}\n"));
@@ -1047,5 +1381,385 @@ mod tests {
             parse_reconcile_plan_json(&serde_json::json!({"ok": true})),
             None
         );
+    }
+
+    #[test]
+    fn parses_api_tokens_redacted_and_rejects_malformed() {
+        let valid = serde_json::json!({
+            "tokens": [
+                {
+                    "token_id": "tok_01",
+                    "label": "deploy-bot",
+                    "owner": "britton",
+                    "role": "admin",
+                    "allowed_repos": ["onixresearch/*", "brittonr/aspen"],
+                    "digest_blake3": "should-never-be-stored",
+                    "token": "kiln_secret_should_be_ignored",
+                    "created_ms": 1_000,
+                    "expires_ms": 2_000,
+                    "revoked_at_ms": null
+                },
+                {
+                    "token_id": "tok_02",
+                    "label": "old-ci",
+                    "owner": "ci-runner",
+                    "role": "read_only",
+                    "allowed_repos": [],
+                    "created_ms": 500,
+                    "expires_ms": 1_500,
+                    "revoked_at_ms": 1_200
+                },
+                {
+                    "token_id": "",
+                    "owner": "bad",
+                    "role": "admin"
+                },
+                {
+                    "token_id": "tok_missing_role",
+                    "owner": "bad"
+                },
+                "not-an-object"
+            ]
+        });
+
+        let parsed = parse_tokens_json(&valid);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.first(),
+            Some(&ApiTokenView {
+                token_id: "tok_01".to_owned(),
+                label: "deploy-bot".to_owned(),
+                owner: "britton".to_owned(),
+                role: "admin".to_owned(),
+                allowed_repos: vec!["onixresearch/*".to_owned(), "brittonr/aspen".to_owned()],
+                created_ms: 1_000,
+                expires_ms: 2_000,
+                revoked_at_ms: None,
+            })
+        );
+        assert_eq!(parsed.get(1).and_then(|t| t.revoked_at_ms), Some(1_200));
+
+        let serialized = serde_json::to_string(&parsed).unwrap_or_default();
+        assert!(!serialized.contains("should-never-be-stored"));
+        assert!(!serialized.contains("kiln_secret_should_be_ignored"));
+
+        // Empty / malformed payloads fail closed.
+        assert!(parse_tokens_json(&serde_json::json!({})).is_empty());
+        assert!(parse_tokens_json(&serde_json::json!({"tokens": "bad"})).is_empty());
+        assert!(parse_tokens_json(&serde_json::json!({"tokens": [{}]})).is_empty());
+
+        let revoke = PendingMutation::RevokeToken {
+            token_id: "tok_01".to_owned(),
+        };
+        assert!(revoke.summary().contains("REVOKE API token 'tok_01'"));
+    }
+
+    #[test]
+    fn parses_pr_approvals_and_rejects_malformed() {
+        let valid = serde_json::json!({
+            "approvals": [
+                {
+                    "approval_id": "apr_01",
+                    "repository": "onixresearch/kiln",
+                    "pull_request_number": 77,
+                    "candidate_id": "cand-abc",
+                    "revision": "deadbeef1234",
+                    "author": "ext-dev",
+                    "association": "first_time_contributor",
+                    "status": "pending",
+                    "decided_by": null,
+                    "reason": null
+                },
+                {
+                    "approval_id": "apr_02",
+                    "repository": "onixresearch/kiln",
+                    "pull_request_number": 78,
+                    "candidate_id": "cand-def",
+                    "revision": "cafebabe5678",
+                    "author": "contrib",
+                    "status": "approved",
+                    "decided_by": "britton-desktop",
+                    "reason": "reviewed diff"
+                },
+                {
+                    "approval_id": "apr_missing_pr_num",
+                    "repository": "onixresearch/kiln",
+                    "candidate_id": "cand-bad",
+                    "status": "pending"
+                },
+                {}
+            ]
+        });
+
+        let parsed = parse_approvals_json(&valid);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.first(),
+            Some(&PrApprovalView {
+                approval_id: "apr_01".to_owned(),
+                repository: "onixresearch/kiln".to_owned(),
+                pull_request_number: 77,
+                candidate_id: "cand-abc".to_owned(),
+                revision: "deadbeef1234".to_owned(),
+                author: "ext-dev".to_owned(),
+                status: "pending".to_owned(),
+                decided_by: None,
+                reason: None,
+            })
+        );
+        assert_eq!(
+            parsed.get(1).and_then(|a| a.decided_by.as_deref()),
+            Some("britton-desktop")
+        );
+        assert_eq!(
+            parsed.get(1).and_then(|a| a.reason.as_deref()),
+            Some("reviewed diff")
+        );
+
+        // Empty / malformed payloads fail closed.
+        assert!(parse_approvals_json(&serde_json::json!({})).is_empty());
+        assert!(parse_approvals_json(&serde_json::json!({"approvals": null})).is_empty());
+
+        let approve = PendingMutation::DecidePrApproval {
+            approval_id: "apr_01".to_owned(),
+            expected_candidate_id: "cand-abc".to_owned(),
+            approve: true,
+            reason: Some("lgtm".to_owned()),
+        };
+        assert!(approve.summary().contains("APPROVE PR gate 'apr_01'"));
+        assert!(approve.summary().contains("cand-abc"));
+
+        let reject = PendingMutation::DecidePrApproval {
+            approval_id: "apr_01".to_owned(),
+            expected_candidate_id: "cand-abc".to_owned(),
+            approve: false,
+            reason: None,
+        };
+        assert!(reject.summary().contains("REJECT PR gate 'apr_01'"));
+    }
+
+    #[test]
+    fn parses_workload_identity_discovery_and_jwks_fail_closed() {
+        let discovery = serde_json::json!({
+            "issuer": "https://kiln.blr.dev",
+            "jwks_uri": "https://kiln.blr.dev/.well-known/jwks.json",
+            "id_token_signing_alg_values_supported": ["EdDSA"]
+        });
+        let jwks = serde_json::json!({
+            "keys": [
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "sig",
+                    "alg": "EdDSA",
+                    "kid": "0123456789abcdef",
+                    "x": "abc"
+                },
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "sig",
+                    "alg": "EdDSA",
+                    "kid": "fedcba9876543210",
+                    "x": "def"
+                }
+            ]
+        });
+
+        assert_eq!(
+            parse_workload_identity_json(&discovery, &jwks),
+            Some(WorkloadIdentityView {
+                issuer: "https://kiln.blr.dev".to_owned(),
+                jwks_uri: "https://kiln.blr.dev/.well-known/jwks.json".to_owned(),
+                key_count: 2,
+                active_kid: Some("0123456789abcdef".to_owned()),
+            })
+        );
+
+        // Empty keys array is still a valid JWKS document with 0 keys.
+        assert_eq!(
+            parse_workload_identity_json(&discovery, &serde_json::json!({ "keys": [] })),
+            Some(WorkloadIdentityView {
+                issuer: "https://kiln.blr.dev".to_owned(),
+                jwks_uri: "https://kiln.blr.dev/.well-known/jwks.json".to_owned(),
+                key_count: 0,
+                active_kid: None,
+            })
+        );
+
+        // Malformed / missing / non-http discovery or JWKS fails closed.
+        assert_eq!(
+            parse_workload_identity_json(&serde_json::json!({}), &jwks),
+            None
+        );
+        assert_eq!(
+            parse_workload_identity_json(
+                &serde_json::json!({ "issuer": "ftp://bad", "jwks_uri": "https://kiln.blr.dev/jwks" }),
+                &jwks
+            ),
+            None
+        );
+        assert_eq!(
+            parse_workload_identity_json(&discovery, &serde_json::json!({})),
+            None
+        );
+        assert_eq!(
+            parse_workload_identity_json(&discovery, &serde_json::json!({ "keys": ["bad"] })),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_remediation_plan_decisions_and_rejects_malformed() {
+        let enqueue = serde_json::json!({
+            "fingerprint": "blake3:abcd1234",
+            "decision": {
+                "outcome": "enqueue_repair_work",
+                "fingerprint": "blake3:abcd1234",
+                "repository": "onixresearch/kiln",
+                "branch": "main",
+                "revision": "rev1",
+                "candidate_id": "cand1",
+                "attempt_number": 1,
+                "prompt_summary": "Fix Nix eval error in flake.nix",
+                "priority_label": "high"
+            }
+        });
+        assert_eq!(
+            parse_remediation_plan_json(&enqueue),
+            Some(RemediationPreview {
+                fingerprint: "blake3:abcd1234".to_owned(),
+                action: "enqueue_repair_work".to_owned(),
+                reason: "attempt #1 (high): Fix Nix eval error in flake.nix".to_owned(),
+            })
+        );
+
+        let escalate = serde_json::json!({
+            "fingerprint": "blake3:deadbeef",
+            "decision": {
+                "outcome": "escalate_operator",
+                "fingerprint": "blake3:deadbeef",
+                "reason": "deploy guard degraded on aspen3",
+                "attempts_exhausted": 3
+            }
+        });
+        assert_eq!(
+            parse_remediation_plan_json(&escalate),
+            Some(RemediationPreview {
+                fingerprint: "blake3:deadbeef".to_owned(),
+                action: "escalate_operator".to_owned(),
+                reason: "deploy guard degraded on aspen3 (attempts exhausted: 3)".to_owned(),
+            })
+        );
+
+        let cooldown = serde_json::json!({
+            "fingerprint": "blake3:1111",
+            "decision": {
+                "outcome": "defer_cooldown",
+                "fingerprint": "blake3:1111",
+                "retry_after_ms": 120_000
+            }
+        });
+        assert_eq!(
+            parse_remediation_plan_json(&cooldown).map(|p| (p.action, p.reason)),
+            Some((
+                "defer_cooldown".to_owned(),
+                "cooldown active (retry after 120s)".to_owned()
+            ))
+        );
+
+        let duplicate = serde_json::json!({
+            "fingerprint": "blake3:2222",
+            "decision": {
+                "outcome": "skip_active_duplicate",
+                "fingerprint": "blake3:2222",
+                "active_candidate_id": "cand-99"
+            }
+        });
+        assert!(
+            parse_remediation_plan_json(&duplicate).is_some_and(|p| p.action
+                == "skip_active_duplicate"
+                && p.reason.contains("cand-99"))
+        );
+
+        let branch_ineligible = serde_json::json!({
+            "fingerprint": "blake3:3333",
+            "decision": {
+                "outcome": "branch_not_eligible",
+                "branch": "wip/experiment"
+            }
+        });
+        assert!(
+            parse_remediation_plan_json(&branch_ineligible).is_some_and(|p| p.action
+                == "branch_not_eligible"
+                && p.reason.contains("wip/experiment"))
+        );
+
+        let disabled = serde_json::json!({
+            "fingerprint": "blake3:4444",
+            "decision": { "outcome": "disabled" }
+        });
+        assert!(parse_remediation_plan_json(&disabled).is_some_and(|p| p.action == "disabled"));
+
+        // Malformed / missing / unknown outcome payloads fail closed.
+        assert_eq!(parse_remediation_plan_json(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_remediation_plan_json(
+                &serde_json::json!({ "fingerprint": "fp", "decision": {} })
+            ),
+            None
+        );
+        assert_eq!(
+            parse_remediation_plan_json(&serde_json::json!({
+                "fingerprint": "fp",
+                "decision": { "outcome": "unknown_variant" }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_remediation_plan_json(&serde_json::json!({
+                "fingerprint": "",
+                "decision": { "outcome": "disabled" }
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn sanitizes_bearer_token_and_rejects_crlf_and_control_chars() {
+        assert_eq!(
+            sanitize_bearer_token("  kiln_0123456789abcdef01234567  "),
+            Some("kiln_0123456789abcdef01234567".to_owned())
+        );
+        assert_eq!(sanitize_bearer_token(""), None);
+        assert_eq!(sanitize_bearer_token("   \t  "), None);
+        assert_eq!(sanitize_bearer_token("kiln_abc\r\nX-Injected: 1"), None);
+        assert_eq!(sanitize_bearer_token("kiln_abc\n"), None);
+        assert_eq!(sanitize_bearer_token("kiln_abc\x00def"), None);
+        assert_eq!(sanitize_bearer_token("kiln_abc def"), None);
+    }
+
+    #[test]
+    fn cockpit_snapshot_serde_defaults_backward_compatible() {
+        let legacy_json = serde_json::json!({
+            "machines": [],
+            "claims": [],
+            "work": [],
+            "attempts": [],
+            "panes": [],
+            "dispatch_state": "running",
+            "error": null,
+            "observed_at_ms": 123,
+            "head_rv": 7,
+            "finalizers": [],
+            "reconcile_plan": null
+        });
+        let decoded: Result<CockpitSnapshot, _> = serde_json::from_value(legacy_json);
+        assert!(decoded.is_ok());
+        if let Ok(snap) = decoded {
+            assert!(snap.tokens.is_empty());
+            assert!(snap.approvals.is_empty());
+            assert_eq!(snap.workload_identity, None);
+        }
     }
 }

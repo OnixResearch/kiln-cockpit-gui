@@ -7,13 +7,36 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::core::{
-    CLAIM_RENEW_MINUTES, CockpitSnapshot, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL, PendingMutation,
-    ReconcilePlanSummary, WatchBatch, api_prefix, parse_attempts_json, parse_claims_json,
-    parse_machines_json, parse_reconcile_plan_json, parse_snapshot_json, parse_watch_json,
-    parse_windows_json, parse_work_json, should_refetch_after_watch, summarize_pane_osc7501,
+    ApiTokenView, CLAIM_RENEW_MINUTES, CockpitSnapshot, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL,
+    PendingMutation, PrApprovalView, ReconcilePlanSummary, RemediationPreview, WatchBatch,
+    WorkloadIdentityView, api_prefix, parse_approvals_json, parse_attempts_json, parse_claims_json,
+    parse_machines_json, parse_reconcile_plan_json, parse_remediation_plan_json,
+    parse_snapshot_json, parse_tokens_json, parse_watch_json, parse_windows_json, parse_work_json,
+    parse_workload_identity_json, sanitize_bearer_token, should_refetch_after_watch,
+    summarize_pane_osc7501,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+const BEARER_TOKEN_ENV: &str = "KILN_FLEET_TOKEN";
+
+fn configured_bearer_token() -> Option<String> {
+    std::env::var(BEARER_TOKEN_ENV)
+        .ok()
+        .and_then(|raw| sanitize_bearer_token(&raw))
+}
+
+/// Returns `true` when a valid `KILN_FLEET_TOKEN` Bearer credential is configured.
+#[must_use]
+pub fn has_bearer_token() -> bool {
+    configured_bearer_token().is_some()
+}
+
+fn apply_auth(req: ureq::Request) -> ureq::Request {
+    match configured_bearer_token() {
+        Some(token) => req.set("Authorization", &format!("Bearer {token}")),
+        None => req,
+    }
+}
 
 /// Persistent keep-alive HTTP/TLS connection pool (avoids per-poll TLS handshakes).
 fn agent() -> &'static ureq::Agent {
@@ -49,8 +72,7 @@ pub fn unix_now_ms() -> u64 {
 #[must_use]
 pub fn resolve_default_url() -> String {
     let client = agent();
-    if client
-        .get(&format!("{DEFAULT_LOCAL_URL}/v1/health"))
+    if apply_auth(client.get(&format!("{DEFAULT_LOCAL_URL}/v1/health")))
         .call()
         .is_ok()
     {
@@ -61,8 +83,7 @@ pub fn resolve_default_url() -> String {
 }
 
 fn fetch_json(client: &ureq::Agent, url: &str) -> Result<Value, String> {
-    let resp = client
-        .get(url)
+    let resp = apply_auth(client.get(url))
         .call()
         .map_err(|err| format!("GET {url}: {err}"))?;
     resp.into_json::<Value>()
@@ -76,7 +97,7 @@ enum GetTextOutcome {
 }
 
 fn fetch_text_with_404(client: &ureq::Agent, url: &str) -> GetTextOutcome {
-    match client.get(url).call() {
+    match apply_auth(client.get(url)).call() {
         Ok(resp) => match resp.into_string() {
             Ok(body) => GetTextOutcome::Ok(body),
             Err(err) => GetTextOutcome::Err(format!("decode {url}: {err}")),
@@ -86,17 +107,48 @@ fn fetch_text_with_404(client: &ureq::Agent, url: &str) -> GetTextOutcome {
     }
 }
 
+fn post_json_value(
+    client: &ureq::Agent,
+    base_url: &str,
+    url: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    match apply_auth(
+        client
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Origin", base_url),
+    )
+    .send_json(payload)
+    {
+        Ok(resp) => resp
+            .into_json::<Value>()
+            .map_err(|err| format!("decode {url}: {err}")),
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            if detail.is_empty() {
+                Err(format!("POST {url}: HTTP {code}"))
+            } else {
+                Err(format!("POST {url} (HTTP {code}): {detail}"))
+            }
+        }
+        Err(err) => Err(format!("POST {url}: {err}")),
+    }
+}
+
 fn post_json(
     client: &ureq::Agent,
     base_url: &str,
     url: &str,
     payload: Value,
 ) -> Result<(), String> {
-    match client
-        .post(url)
-        .set("Content-Type", "application/json")
-        .set("Origin", base_url)
-        .send_json(payload)
+    match apply_auth(
+        client
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Origin", base_url),
+    )
+    .send_json(payload)
     {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(code, resp)) => {
@@ -150,13 +202,51 @@ pub fn fetch_reconcile_plan(base_url: &str) -> Result<ReconcilePlanSummary, Stri
         .ok_or_else(|| format!("decode {url}: unexpected reconcile plan payload"))
 }
 
+/// Fetch read-only dry-run `POST {prefix}/remediate/plan` remediation preview.
+pub fn fetch_remediation_plan(
+    base_url: &str,
+    payload: Value,
+) -> Result<RemediationPreview, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/remediate/plan");
+    let val = post_json_value(agent(), base_url, &url, payload)?;
+    parse_remediation_plan_json(&val)
+        .ok_or_else(|| format!("decode {url}: unexpected remediation plan payload"))
+}
+
+fn fetch_tokens(client: &ureq::Agent, base_url: &str, prefix: &str) -> Option<Vec<ApiTokenView>> {
+    fetch_json(client, &format!("{base_url}{prefix}/tokens"))
+        .ok()
+        .map(|val| parse_tokens_json(&val))
+}
+
+fn fetch_approvals(
+    client: &ureq::Agent,
+    base_url: &str,
+    prefix: &str,
+) -> Option<Vec<PrApprovalView>> {
+    fetch_json(client, &format!("{base_url}{prefix}/approvals"))
+        .ok()
+        .map(|val| parse_approvals_json(&val))
+}
+
+fn fetch_workload_identity(client: &ureq::Agent, base_url: &str) -> Option<WorkloadIdentityView> {
+    let discovery = fetch_json(
+        client,
+        &format!("{base_url}/.well-known/openid-configuration"),
+    )
+    .ok()?;
+    let jwks = fetch_json(client, &format!("{base_url}/.well-known/jwks.json")).ok()?;
+    parse_workload_identity_json(&discovery, &jwks)
+}
+
 /// Poll `GET /v1/watch?since=<rv>` (or `/api/fleet/watch?since=<rv>`),
 /// surfacing `410 Gone` as `WatchBatch { resync_required: true, .. }`.
 pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchBatch, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}/watch?since={since_rv}");
-    match client.get(&url).call() {
+    match apply_auth(client.get(&url)).call() {
         Ok(resp) => {
             let body = resp
                 .into_string()
@@ -210,6 +300,9 @@ fn fetch_legacy_snapshot(
     let dispatch_state =
         fetch_dispatch_state(client, base_url, prefix).unwrap_or_else(|| "unknown".to_owned());
     let reconcile_plan = fetch_reconcile_plan(base_url).ok();
+    let tokens = fetch_tokens(client, base_url, prefix).unwrap_or_default();
+    let approvals = fetch_approvals(client, base_url, prefix).unwrap_or_default();
+    let workload_identity = fetch_workload_identity(client, base_url);
 
     match machines_res {
         Ok(machines_val) => {
@@ -236,6 +329,9 @@ fn fetch_legacy_snapshot(
                 head_rv: 0,
                 finalizers: Vec::new(),
                 reconcile_plan,
+                tokens,
+                approvals,
+                workload_identity,
             }
         }
         Err(err) => CockpitSnapshot {
@@ -250,6 +346,9 @@ fn fetch_legacy_snapshot(
             head_rv: 0,
             finalizers: Vec::new(),
             reconcile_plan: None,
+            tokens: Vec::new(),
+            approvals: Vec::new(),
+            workload_identity: None,
         },
     }
 }
@@ -269,6 +368,13 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                 }
                 snap.panes = fetch_panes_for_machines(client, base_url, prefix, &snap.machines);
                 snap.reconcile_plan = fetch_reconcile_plan(base_url).ok();
+                if let Some(tokens) = fetch_tokens(client, base_url, prefix) {
+                    snap.tokens = tokens;
+                }
+                if let Some(approvals) = fetch_approvals(client, base_url, prefix) {
+                    snap.approvals = approvals;
+                }
+                snap.workload_identity = fetch_workload_identity(client, base_url);
                 snap
             } else {
                 fetch_legacy_snapshot(client, base_url, prefix, now_ms)
@@ -287,6 +393,9 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
             head_rv: 0,
             finalizers: Vec::new(),
             reconcile_plan: None,
+            tokens: Vec::new(),
+            approvals: Vec::new(),
+            workload_identity: None,
         },
     }
 }
@@ -295,9 +404,7 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
 /// once one live SSE event frame arrives (used by the SSE push listener).
 pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
     let url = format!("{base_url}/api/events");
-    let resp = sse_agent()
-        .get(&url)
-        .set("Accept", "text/event-stream")
+    let resp = apply_auth(sse_agent().get(&url).set("Accept", "text/event-stream"))
         .call()
         .map_err(|err| format!("SSE {url}: {err}"))?;
     let mut reader = BufReader::new(resp.into_reader());
@@ -425,6 +532,33 @@ pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<St
             }),
             format!("Interrupted agent {agent_name}."),
         ),
+        PendingMutation::RevokeToken { token_id } => (
+            format!("/tokens/{token_id}/revoke"),
+            serde_json::json!({}),
+            format!("Revoked API token {token_id}."),
+        ),
+        PendingMutation::DecidePrApproval {
+            approval_id,
+            expected_candidate_id,
+            approve,
+            reason,
+        } => {
+            let mut body = serde_json::json!({
+                "expected_candidate_id": expected_candidate_id,
+                "approve": approve,
+            });
+            if let Some(trimmed) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(map) = body.as_object_mut()
+            {
+                map.insert("reason".to_owned(), Value::String(trimmed.to_owned()));
+            }
+            let label = if *approve {
+                format!("Approved PR gate {approval_id}.")
+            } else {
+                format!("Rejected PR gate {approval_id}.")
+            };
+            (format!("/approvals/{approval_id}/approve"), body, label)
+        }
     };
     let url = format!("{base_url}{prefix}{subpath}");
     post_json(client, base_url, &url, payload)?;
@@ -446,15 +580,7 @@ pub fn capture_pane(
     let client = agent();
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}/machines/{machine}/windows/{pane_id}/capture");
-    let resp = client
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .set("Origin", base_url)
-        .send_json(serde_json::json!({ "lines": 40 }))
-        .map_err(|err| format!("POST {url}: {err}"))?;
-    let val = resp
-        .into_json::<Value>()
-        .map_err(|err| format!("decode capture: {err}"))?;
+    let val = post_json_value(client, base_url, &url, serde_json::json!({ "lines": 40 }))?;
     let text = val
         .get("text")
         .or_else(|| val.get("output"))
@@ -474,14 +600,6 @@ pub fn verify_egglog(payload_json: &str) -> Result<String, String> {
         serde_json::from_str(payload_json).map_err(|err| format!("Invalid JSON: {err}"))?;
     let client = agent();
     let url = format!("{DEFAULT_REMOTE_URL}/api/verify/egglog");
-    let resp = client
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .set("Origin", DEFAULT_REMOTE_URL)
-        .send_json(parsed)
-        .map_err(|err| format!("POST {url}: {err}"))?;
-    let out: Value = resp
-        .into_json::<Value>()
-        .map_err(|err| format!("decode Egglog receipt: {err}"))?;
+    let out = post_json_value(client, DEFAULT_REMOTE_URL, &url, parsed)?;
     serde_json::to_string_pretty(&out).map_err(|err| format!("format receipt: {err}"))
 }

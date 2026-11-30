@@ -26,7 +26,7 @@ use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, w
 use crate::client::{PaneCaptureResult, WatchPollResult};
 use crate::core::{
     COCKPIT_TABS, CockpitSnapshot, CockpitTab, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE,
-    DEFAULT_REMOTE_URL, GaugeAnimator, PendingMutation, SAMPLE_EGGLOG_MERGE,
+    DEFAULT_REMOTE_URL, GaugeAnimator, PendingMutation, RemediationPreview, SAMPLE_EGGLOG_MERGE,
     SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, check_freshness, format_plain_snapshot,
     matches_filter, tab_label, verify_egglog_offline,
 };
@@ -130,6 +130,7 @@ struct CockpitApp {
     notice: Option<String>,
     loading: bool,
     pane_capture: Option<PaneCaptureResult>,
+    remediation_preview: Option<RemediationPreview>,
     egglog_editor: text_editor::Content,
     egglog_output: Option<String>,
 }
@@ -153,6 +154,8 @@ enum Message {
     ConfirmMutation,
     CancelMutation,
     MutationFinished(Result<String, String>),
+    PreviewRemediation,
+    RemediationPreviewed(Result<RemediationPreview, String>),
     CapturePane(String, String),
     PaneCaptured(Result<PaneCaptureResult, String>),
     EgglogEdited(text_editor::Action),
@@ -185,6 +188,7 @@ impl CockpitApp {
             notice: None,
             loading: true,
             pane_capture: None,
+            remediation_preview: None,
             egglog_editor: text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW),
             egglog_output: None,
         };
@@ -400,6 +404,7 @@ impl CockpitApp {
             Message::SwitchEndpoint(next_url) => {
                 self.url = next_url;
                 self.pending = None;
+                self.remediation_preview = None;
                 self.sse_live = false;
                 self.sse_listening = false;
                 self.loading = true;
@@ -470,6 +475,39 @@ impl CockpitApp {
                     Task::none()
                 }
             },
+            Message::PreviewRemediation => {
+                let url = self.url.clone();
+                self.notice = Some("Running read-only remediation dry-run...".to_owned());
+                let payload = serde_json::json!({
+                    "report": {
+                        "repository": "onixresearch/kiln",
+                        "branch": "main",
+                        "revision": "HEAD",
+                        "candidate_id": "cockpit-dry-run",
+                        "source": { "kind": "nix_eval" },
+                        "error_summary": "cockpit dry-run remediation probe"
+                    }
+                });
+                off_thread_task(
+                    move || client::fetch_remediation_plan(&url, payload),
+                    Message::RemediationPreviewed,
+                )
+            }
+            Message::RemediationPreviewed(res) => {
+                match res {
+                    Ok(preview) => {
+                        self.notice = Some(format!(
+                            "Remediation dry-run: {} ({})",
+                            preview.action, preview.fingerprint
+                        ));
+                        self.remediation_preview = Some(preview);
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Remediation dry-run unavailable: {err}"));
+                    }
+                }
+                Task::none()
+            }
             Message::CapturePane(machine, pane_id) => {
                 let url = self.url.clone();
                 self.notice = Some(format!("Capturing {machine}:{pane_id}..."));
@@ -573,8 +611,28 @@ impl CockpitApp {
             let active = self.tab == tab;
             let count = match tab {
                 CockpitTab::Machines => format!("{}", self.snapshot.machines.len()),
-                CockpitTab::Claims => format!("{}", self.snapshot.claims.len()),
-                CockpitTab::Work => format!("{}", self.snapshot.work.len()),
+                CockpitTab::Claims => {
+                    if self.snapshot.tokens.is_empty() {
+                        format!("{}", self.snapshot.claims.len())
+                    } else {
+                        format!(
+                            "{}/{}",
+                            self.snapshot.claims.len(),
+                            self.snapshot.tokens.len()
+                        )
+                    }
+                }
+                CockpitTab::Work => {
+                    if self.snapshot.approvals.is_empty() {
+                        format!("{}", self.snapshot.work.len())
+                    } else {
+                        format!(
+                            "{}/{}",
+                            self.snapshot.work.len(),
+                            self.snapshot.approvals.len()
+                        )
+                    }
+                }
                 CockpitTab::Panes => {
                     format!(
                         "{}/{}",
@@ -646,15 +704,28 @@ impl CockpitApp {
             "IDLE 0%".to_owned()
         };
 
+        let bearer_configured = client::has_bearer_token();
         let controls = column![
             text("CONTROL LINK")
                 .font(FONT_MONO)
                 .size(10)
                 .color(SIDEBAR_MUTED),
-            text(endpoint_label)
-                .font(FONT_MONO_BOLD)
-                .size(11)
-                .color(SIDEBAR_FG),
+            row![
+                text(endpoint_label)
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .color(SIDEBAR_FG),
+                horizontal_space(),
+                text(if bearer_configured { "BEARER" } else { "PEER" })
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(if bearer_configured {
+                        p.success
+                    } else {
+                        SIDEBAR_MUTED
+                    }),
+            ]
+            .align_y(Alignment::Center),
             button(text(switch_label).font(FONT_MONO).size(10))
                 .style(theme::sidebar_control_button_style())
                 .padding([6, 8])
@@ -833,9 +904,15 @@ impl CockpitApp {
         let is_paused = self.snapshot.dispatch_state == "paused";
 
         let (eyebrow, title) = match self.tab {
-            CockpitTab::Machines => ("FLEET TELEMETRY · PRESSURE & SLOTS", "Enrolled Machines"),
-            CockpitTab::Claims => ("COORDINATOR AUTHORITY · FENCES", "Active Fleet Claims"),
-            CockpitTab::Work => ("ADMISSION & QUEUE · PRIORITIES", "Fleet Work Queue"),
+            CockpitTab::Machines => ("FLEET TELEMETRY · PRESSURE & OIDC", "Enrolled Machines"),
+            CockpitTab::Claims => (
+                "COORDINATOR AUTHORITY · FENCES & API TOKENS",
+                "Active Claims & Tokens",
+            ),
+            CockpitTab::Work => (
+                "ADMISSION & QUEUE · PRIORITIES & PR GATES",
+                "Work Queue & PR Approvals",
+            ),
             CockpitTab::Panes => ("LIVE HERDR EXECUTION · OSC 7501", "Active Attempts & Panes"),
             CockpitTab::Egglog => ("FORMAL VERIFICATION · E-GRAPHS", "Egglog Proof Runner"),
         };
@@ -906,6 +983,33 @@ impl CockpitApp {
             pause: !is_paused,
         }));
 
+        let pending_approvals = self
+            .snapshot
+            .approvals
+            .iter()
+            .filter(|a| a.status.eq_ignore_ascii_case("pending"))
+            .count();
+
+        let mut badges = row![conn_pill, rv_badge, fin_badge]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if let Some(wi) = &self.snapshot.workload_identity {
+            let kid_label = wi.active_kid.as_deref().unwrap_or("none");
+            badges = badges.push(signal_badge(
+                p,
+                SignalTone::Info,
+                format!("OIDC {kid_label} ({}K)", wi.key_count),
+            ));
+        }
+        if pending_approvals > 0 {
+            badges = badges.push(signal_badge(
+                p,
+                SignalTone::Warning,
+                format!("PR:{pending_approvals}"),
+            ));
+        }
+        badges = badges.push(dispatch_badge).push(dispatch_btn);
+
         row![
             column![
                 text(eyebrow)
@@ -919,9 +1023,7 @@ impl CockpitApp {
             ]
             .spacing(2),
             horizontal_space(),
-            row![conn_pill, rv_badge, fin_badge, dispatch_badge, dispatch_btn]
-                .spacing(8)
-                .align_y(Alignment::Center),
+            badges,
         ]
         .align_y(Alignment::End)
         .width(Length::Fill)
@@ -1189,6 +1291,7 @@ impl CockpitApp {
 
         column![
             machines_panel,
+            self.view_workload_identity_panel(p),
             self.view_reconcile_plan_panel(p),
             self.view_finalizers_panel(p),
         ]
@@ -1196,12 +1299,76 @@ impl CockpitApp {
         .into()
     }
 
+    fn view_workload_identity_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut panel = column![
+            panel_header(
+                p,
+                "WORKLOAD IDENTITY (OIDC / JWKS)",
+                "/.WELL-KNOWN/OPENID-CONFIGURATION · /.WELL-KNOWN/JWKS.JSON",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        if let Some(wi) = &self.snapshot.workload_identity {
+            let kid_text = wi.active_kid.as_deref().unwrap_or("none");
+            let auth_badge = if client::has_bearer_token() {
+                signal_badge(p, SignalTone::Success, "BEARER AUTH".to_owned())
+            } else {
+                signal_badge(p, SignalTone::Queued, "PEER AUTH".to_owned())
+            };
+            let body = column![
+                row![
+                    signal_badge(p, SignalTone::Info, format!("KID: {kid_text}")),
+                    signal_badge(
+                        p,
+                        if wi.key_count > 0 {
+                            SignalTone::Success
+                        } else {
+                            SignalTone::Warning
+                        },
+                        format!("JWKS KEYS: {}", wi.key_count),
+                    ),
+                    auth_badge,
+                    horizontal_space(),
+                    text(format!("ISSUER: {}", wi.issuer))
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .color(p.foreground),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(format!("JWKS URI: {}", wi.jwks_uri))
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+            ]
+            .spacing(6);
+            panel = panel.push(container(body).padding([12, 16]).width(Length::Fill));
+        } else {
+            panel = panel.push(
+                container(
+                    text("Workload Identity OIDC/JWKS unavailable (older server or endpoint 404).")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                )
+                .padding([12, 16])
+                .width(Length::Fill),
+            );
+        }
+
+        container(panel)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
     fn view_reconcile_plan_panel(&self, p: KilnPalette) -> Element<'_, Message> {
         let mut panel = column![
             panel_header(
                 p,
-                "DRY-RUN RECONCILE PLAN (READ-ONLY)",
-                "GET /V1/RECONCILE/PLAN · ZERO SIDE EFFECTS",
+                "DRY-RUN RECONCILE & REMEDIATION PLAN (READ-ONLY)",
+                "GET /V1/RECONCILE/PLAN · POST /V1/REMEDIATE/PLAN",
             ),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
         ];
@@ -1270,6 +1437,51 @@ impl CockpitApp {
                 .width(Length::Fill),
             );
         }
+
+        panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+
+        let mut remediation_row = row![
+            text("REMEDIATION DRY-RUN")
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.muted_foreground),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(preview) = &self.remediation_preview {
+            let tone = match preview.action.as_str() {
+                "enqueue_repair_work" => SignalTone::Success,
+                "escalate_operator" => SignalTone::Danger,
+                "defer_cooldown" | "skip_active_duplicate" => SignalTone::Warning,
+                _ => SignalTone::Queued,
+            };
+            remediation_row = remediation_row
+                .push(signal_badge(p, tone, preview.action.to_uppercase()))
+                .push(
+                    text(format!("{}  ·  {}", preview.fingerprint, preview.reason))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.foreground),
+                );
+        } else {
+            remediation_row = remediation_row.push(
+                text("Zero side-effects policy probe.")
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+            );
+        }
+        remediation_row = remediation_row.push(horizontal_space()).push(
+            button(text("PREVIEW REMEDIATION").font(FONT_MONO_BOLD).size(10))
+                .style(theme::secondary_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::PreviewRemediation),
+        );
+        panel = panel.push(
+            container(remediation_row)
+                .padding([10, 16])
+                .width(Length::Fill),
+        );
 
         container(panel)
             .width(Length::Fill)
@@ -1425,6 +1637,113 @@ impl CockpitApp {
             );
         }
 
+        let claims_panel = container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p));
+
+        column![claims_panel, self.view_api_tokens_panel(p)]
+            .spacing(12)
+            .into()
+    }
+
+    fn view_api_tokens_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut rows = column![
+            panel_header(
+                p,
+                "SCOPED API TOKENS",
+                "GET /V1/TOKENS · REVOCABLE · SECRETS REDACTED",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        let mut count = 0usize;
+        for tok in &self.snapshot.tokens {
+            let repo_matches = tok
+                .allowed_repos
+                .iter()
+                .any(|repo| matches_filter(&self.filter, repo));
+            if !matches_filter(&self.filter, &tok.token_id)
+                && !matches_filter(&self.filter, &tok.label)
+                && !matches_filter(&self.filter, &tok.owner)
+                && !matches_filter(&self.filter, &tok.role)
+                && !repo_matches
+            {
+                continue;
+            }
+            if count > 0 {
+                rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
+            count += 1;
+
+            let is_revoked = tok.revoked_at_ms.is_some();
+            let (status_label, status_tone) = if is_revoked {
+                ("REVOKED", SignalTone::Danger)
+            } else {
+                ("ACTIVE", SignalTone::Success)
+            };
+            let repos_summary = if tok.allowed_repos.is_empty() {
+                "repos: none".to_owned()
+            } else {
+                format!("repos: {}", tok.allowed_repos.join(", "))
+            };
+            let label_prefix = if tok.label.is_empty() {
+                String::new()
+            } else {
+                format!("{}  ·  ", tok.label)
+            };
+
+            let mut tok_row = row![
+                column![
+                    row![
+                        text(&tok.token_id)
+                            .font(FONT_MONO_BOLD)
+                            .size(13)
+                            .color(p.foreground),
+                        signal_badge(p, SignalTone::Info, tok.role.to_uppercase()),
+                        signal_badge(p, status_tone, status_label.to_owned()),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "{label_prefix}owner: {}  ·  {repos_summary}",
+                        tok.owner
+                    ))
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if !is_revoked {
+                tok_row = tok_row.push(
+                    button(text("REVOKE").font(FONT_MONO_BOLD).size(11))
+                        .style(theme::danger_button_style(p))
+                        .padding([5, 10])
+                        .on_press(Message::RequestMutation(PendingMutation::RevokeToken {
+                            token_id: tok.token_id.clone(),
+                        })),
+                );
+            }
+
+            rows = rows.push(container(tok_row).padding([10, 16]).width(Length::Fill));
+        }
+
+        if count == 0 {
+            rows = rows.push(
+                container(
+                    text("No matching API tokens (or endpoint unavailable on server).")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
+        }
+
         container(rows)
             .width(Length::Fill)
             .style(theme::framed_panel_style(p))
@@ -1485,6 +1804,145 @@ impl CockpitApp {
             rows = rows.push(
                 container(
                     text("No matching queued work.")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
+        }
+
+        let work_panel = container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p));
+
+        column![work_panel, self.view_pr_approvals_panel(p)]
+            .spacing(12)
+            .into()
+    }
+
+    fn view_pr_approvals_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut rows = column![
+            panel_header(
+                p,
+                "PR CONTRIBUTOR APPROVALS QUEUE",
+                "CANDIDATE-BOUND · APPROVE / REJECT",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        let mut count = 0usize;
+        for appr in &self.snapshot.approvals {
+            if !matches_filter(&self.filter, &appr.approval_id)
+                && !matches_filter(&self.filter, &appr.repository)
+                && !matches_filter(&self.filter, &appr.candidate_id)
+                && !matches_filter(&self.filter, &appr.revision)
+                && !matches_filter(&self.filter, &appr.author)
+                && !matches_filter(&self.filter, &appr.status)
+            {
+                continue;
+            }
+            if count > 0 {
+                rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
+            count += 1;
+
+            let is_pending = appr.status.eq_ignore_ascii_case("pending");
+            let status_tone = if is_pending {
+                SignalTone::Warning
+            } else if appr.status.eq_ignore_ascii_case("approved") {
+                SignalTone::Success
+            } else if appr.status.eq_ignore_ascii_case("rejected") {
+                SignalTone::Danger
+            } else {
+                SignalTone::Queued
+            };
+
+            let rev_short: String = appr.revision.chars().take(12).collect();
+            let mut detail = format!(
+                "author: {}  ·  candidate: {}  ·  rev: {}",
+                if appr.author.is_empty() {
+                    "unknown"
+                } else {
+                    appr.author.as_str()
+                },
+                appr.candidate_id,
+                if rev_short.is_empty() {
+                    "n/a"
+                } else {
+                    rev_short.as_str()
+                },
+            );
+            if let Some(decided_by) = &appr.decided_by {
+                detail.push_str(&format!("  ·  by: {decided_by}"));
+            }
+            if let Some(reason) = &appr.reason {
+                detail.push_str(&format!("  ·  {reason}"));
+            }
+
+            let mut appr_row = row![
+                column![
+                    row![
+                        text(format!("{}#{}", appr.repository, appr.pull_request_number))
+                            .font(FONT_MONO_BOLD)
+                            .size(13)
+                            .color(p.foreground),
+                        signal_badge(p, status_tone, appr.status.to_uppercase()),
+                        text(&appr.approval_id)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(detail)
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if is_pending {
+                appr_row = appr_row
+                    .push(
+                        button(text("APPROVE").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::primary_button_style(p))
+                            .padding([5, 10])
+                            .on_press(Message::RequestMutation(
+                                PendingMutation::DecidePrApproval {
+                                    approval_id: appr.approval_id.clone(),
+                                    expected_candidate_id: appr.candidate_id.clone(),
+                                    approve: true,
+                                    reason: Some("approved via kiln-cockpit-gui".to_owned()),
+                                },
+                            )),
+                    )
+                    .push(
+                        button(text("REJECT").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::danger_button_style(p))
+                            .padding([5, 10])
+                            .on_press(Message::RequestMutation(
+                                PendingMutation::DecidePrApproval {
+                                    approval_id: appr.approval_id.clone(),
+                                    expected_candidate_id: appr.candidate_id.clone(),
+                                    approve: false,
+                                    reason: Some("rejected via kiln-cockpit-gui".to_owned()),
+                                },
+                            )),
+                    );
+            }
+
+            rows = rows.push(container(appr_row).padding([10, 16]).width(Length::Fill));
+        }
+
+        if count == 0 {
+            rows = rows.push(
+                container(
+                    text("No matching PR contributor approvals.")
                         .font(FONT_MONO)
                         .size(12)
                         .color(p.muted_foreground),
