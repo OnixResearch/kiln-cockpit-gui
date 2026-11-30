@@ -23,12 +23,15 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, window};
 
-use crate::client::{PaneCaptureResult, WatchPollResult};
+use crate::client::{MutationOutcome, PaneCaptureResult, WatchPollResult};
 use crate::core::{
-    COCKPIT_TABS, CockpitSnapshot, CockpitTab, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE,
-    DEFAULT_REMOTE_URL, GaugeAnimator, PendingMutation, RemediationPreview, SAMPLE_EGGLOG_MERGE,
-    SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, check_freshness, format_plain_snapshot,
-    matches_filter, tab_label, verify_egglog_offline,
+    AutoscaleDecisionView, COCKPIT_TABS, CockpitSnapshot, CockpitTab, ComputeScaleInput,
+    DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID,
+    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_AUTOSCALE_PROVIDER, DEFAULT_LOCAL_URL,
+    DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, GaugeAnimator, LivePolicyView,
+    MAX_MACHINE_SLOT_CAP, PendingMutation, RemediationPreview, SAMPLE_EGGLOG_MERGE,
+    SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, build_compute_scale_payload, check_freshness,
+    format_plain_snapshot, matches_filter, tab_label, verify_egglog_offline,
 };
 use crate::theme::{
     BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED, SignalTone,
@@ -131,6 +134,8 @@ struct CockpitApp {
     loading: bool,
     pane_capture: Option<PaneCaptureResult>,
     remediation_preview: Option<RemediationPreview>,
+    live_policy: Option<LivePolicyView>,
+    autoscale_decision: Option<AutoscaleDecisionView>,
     egglog_editor: text_editor::Content,
     egglog_output: Option<String>,
 }
@@ -153,9 +158,11 @@ enum Message {
     RequestMutation(PendingMutation),
     ConfirmMutation,
     CancelMutation,
-    MutationFinished(Result<String, String>),
+    MutationFinished(Result<MutationOutcome, String>),
     PreviewRemediation,
     RemediationPreviewed(Result<RemediationPreview, String>),
+    PlanComputeScale,
+    ComputeScalePlanned(Result<AutoscaleDecisionView, String>),
     CapturePane(String, String),
     PaneCaptured(Result<PaneCaptureResult, String>),
     EgglogEdited(text_editor::Action),
@@ -189,6 +196,8 @@ impl CockpitApp {
             loading: true,
             pane_capture: None,
             remediation_preview: None,
+            live_policy: None,
+            autoscale_decision: None,
             egglog_editor: text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW),
             egglog_output: None,
         };
@@ -405,6 +414,8 @@ impl CockpitApp {
                 self.url = next_url;
                 self.pending = None;
                 self.remediation_preview = None;
+                self.live_policy = None;
+                self.autoscale_decision = None;
                 self.sse_live = false;
                 self.sse_listening = false;
                 self.loading = true;
@@ -461,8 +472,14 @@ impl CockpitApp {
                 )
             }
             Message::MutationFinished(res) => match res {
-                Ok(msg) => {
-                    self.notice = Some(msg);
+                Ok(outcome) => {
+                    self.notice = Some(outcome.message);
+                    if let Some(policy) = outcome.live_policy {
+                        self.live_policy = Some(policy);
+                    }
+                    if let Some(decision) = outcome.autoscale_decision {
+                        self.autoscale_decision = Some(decision);
+                    }
                     self.loading = true;
                     let url = self.url.clone();
                     off_thread_task(
@@ -504,6 +521,45 @@ impl CockpitApp {
                     }
                     Err(err) => {
                         self.notice = Some(format!("Remediation dry-run unavailable: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::PlanComputeScale => {
+                let url = self.url.clone();
+                let (queue_depth, active_workers, idle_workers, pressure_permille) =
+                    live_scale_observation(&self.snapshot);
+                self.notice = Some("Running read-only compute autoscale plan...".to_owned());
+                let payload = build_compute_scale_payload(&ComputeScaleInput {
+                    pool_id: DEFAULT_AUTOSCALE_POOL_ID,
+                    provider: DEFAULT_AUTOSCALE_PROVIDER,
+                    min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
+                    max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
+                    queue_depth,
+                    active_workers,
+                    idle_workers,
+                    pressure_permille,
+                });
+                off_thread_task(
+                    move || client::fetch_compute_scale_plan(&url, payload),
+                    Message::ComputeScalePlanned,
+                )
+            }
+            Message::ComputeScalePlanned(res) => {
+                match res {
+                    Ok(decision) => {
+                        self.notice = Some(format!(
+                            "Scale plan [{}]: {} ({} -> {}, Δ{})",
+                            decision.pool_id,
+                            decision.action,
+                            decision.current_workers,
+                            decision.target_workers,
+                            decision.delta
+                        ));
+                        self.autoscale_decision = Some(decision);
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Scale plan unavailable: {err}"));
                     }
                 }
                 Task::none()
@@ -1187,12 +1243,49 @@ impl CockpitApp {
                 ));
             }
 
+            let live_slot_override = self
+                .live_policy
+                .as_ref()
+                .and_then(|lp| lp.machine_slot_overrides.get(&m.name))
+                .copied();
+            let effective_cap = live_slot_override
+                .unwrap_or_else(|| u32::try_from(m.cap_slots).unwrap_or(MAX_MACHINE_SLOT_CAP))
+                .min(MAX_MACHINE_SLOT_CAP);
+            let dec_slots = effective_cap.saturating_sub(1);
+            let inc_slots = effective_cap.saturating_add(1).min(MAX_MACHINE_SLOT_CAP);
+
+            if let Some(ov) = live_slot_override {
+                header = header.push(signal_badge(p, SignalTone::Info, format!("OVERRIDE:{ov}")));
+            }
+
             header = header
                 .push(
                     text(format!("SLOTS {}/{}", m.free_slots, m.cap_slots))
                         .font(FONT_MONO)
                         .size(11)
                         .color(p.muted_foreground),
+                )
+                .push(
+                    button(text("-1").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 7])
+                        .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
+                            machine_slot: Some((m.name.clone(), dec_slots)),
+                            autonomous_reconcile: None,
+                            auto_remediate: None,
+                            reload_from_disk: false,
+                        })),
+                )
+                .push(
+                    button(text("+1").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 7])
+                        .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
+                            machine_slot: Some((m.name.clone(), inc_slots)),
+                            autonomous_reconcile: None,
+                            auto_remediate: None,
+                            reload_from_disk: false,
+                        })),
                 )
                 .push(
                     text(format!("taints={}", m.taint_count))
@@ -1291,12 +1384,230 @@ impl CockpitApp {
 
         column![
             machines_panel,
+            self.view_live_sdlc_panel(p),
             self.view_workload_identity_panel(p),
             self.view_reconcile_plan_panel(p),
             self.view_finalizers_panel(p),
         ]
         .spacing(12)
         .into()
+    }
+
+    fn view_live_sdlc_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut panel = column![
+            panel_header(
+                p,
+                "LIVE SDLC CONTROL & COMPUTE AUTOSCALING",
+                "POST /V1/CONFIG/RELOAD · /V1/COMPUTE/SCALE/{PLAN,APPLY}",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        let auto_reconcile = self
+            .live_policy
+            .as_ref()
+            .is_some_and(|lp| lp.autonomous_reconcile);
+        let auto_remediate = self
+            .live_policy
+            .as_ref()
+            .is_some_and(|lp| lp.auto_remediate);
+
+        let mut policy_row = row![
+            text("LIVE POLICY")
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.muted_foreground),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let Some(lp) = &self.live_policy {
+            policy_row = policy_row
+                .push(signal_badge(
+                    p,
+                    SignalTone::Info,
+                    format!("GEN:{}", lp.generation),
+                ))
+                .push(signal_badge(
+                    p,
+                    if lp.autonomous_reconcile {
+                        SignalTone::Success
+                    } else {
+                        SignalTone::Queued
+                    },
+                    if lp.autonomous_reconcile {
+                        "RECONCILE:ON".to_owned()
+                    } else {
+                        "RECONCILE:OFF".to_owned()
+                    },
+                ))
+                .push(signal_badge(
+                    p,
+                    if lp.auto_remediate {
+                        SignalTone::Success
+                    } else {
+                        SignalTone::Queued
+                    },
+                    if lp.auto_remediate {
+                        "AUTO_REMEDIATE:ON".to_owned()
+                    } else {
+                        "AUTO_REMEDIATE:OFF".to_owned()
+                    },
+                ));
+            if !lp.machine_slot_overrides.is_empty() {
+                policy_row = policy_row.push(signal_badge(
+                    p,
+                    SignalTone::Warning,
+                    format!("OVERRIDES:{}", lp.machine_slot_overrides.len()),
+                ));
+            }
+        } else {
+            policy_row = policy_row.push(signal_badge(
+                p,
+                SignalTone::Queued,
+                "UNSYNCED (CLICK RELOAD DISK)".to_owned(),
+            ));
+        }
+
+        policy_row = policy_row
+            .push(horizontal_space())
+            .push(
+                button(
+                    text(if auto_reconcile {
+                        "AUTONOMOUS RECONCILE: ON"
+                    } else {
+                        "AUTONOMOUS RECONCILE: OFF"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+                )
+                .style(theme::action_button_style(p, auto_reconcile))
+                .padding([5, 10])
+                .on_press(Message::RequestMutation(
+                    PendingMutation::ReloadConfig {
+                        machine_slot: None,
+                        autonomous_reconcile: Some(!auto_reconcile),
+                        auto_remediate: None,
+                        reload_from_disk: false,
+                    },
+                )),
+            )
+            .push(
+                button(
+                    text(if auto_remediate {
+                        "AUTO REMEDIATE: ON"
+                    } else {
+                        "AUTO REMEDIATE: OFF"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::RequestMutation(
+                    PendingMutation::ReloadConfig {
+                        machine_slot: None,
+                        autonomous_reconcile: None,
+                        auto_remediate: Some(!auto_remediate),
+                        reload_from_disk: false,
+                    },
+                )),
+            )
+            .push(
+                button(text("RELOAD DISK").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
+                        machine_slot: None,
+                        autonomous_reconcile: None,
+                        auto_remediate: None,
+                        reload_from_disk: true,
+                    })),
+            );
+
+        panel = panel
+            .push(container(policy_row).padding([10, 16]).width(Length::Fill))
+            .push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+
+        let (queue_depth, active_workers, idle_workers, _pressure_permille) =
+            live_scale_observation(&self.snapshot);
+        let mut scale_row = row![
+            text("COMPUTE SCALE")
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.muted_foreground),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let Some(dec) = &self.autoscale_decision {
+            let tone = match dec.action.as_str() {
+                "scale_up" => SignalTone::Success,
+                "scale_down" => SignalTone::Info,
+                "budget_capped" => SignalTone::Danger,
+                "cooldown_active" => SignalTone::Warning,
+                _ => SignalTone::Queued,
+            };
+            scale_row = scale_row
+                .push(signal_badge(p, tone, dec.action.to_uppercase()))
+                .push(
+                    text(format!(
+                        "{}  {} -> {} (Δ{})  ·  {}",
+                        dec.pool_id, dec.current_workers, dec.target_workers, dec.delta, dec.reason
+                    ))
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.foreground),
+                );
+        } else {
+            scale_row = scale_row.push(
+                text(format!(
+                    "POOL {} ({}) · bounds {}..={} · queue={} active={} idle={}",
+                    DEFAULT_AUTOSCALE_POOL_ID,
+                    DEFAULT_AUTOSCALE_PROVIDER,
+                    DEFAULT_AUTOSCALE_MIN_WORKERS,
+                    DEFAULT_AUTOSCALE_MAX_WORKERS,
+                    queue_depth,
+                    active_workers,
+                    idle_workers,
+                ))
+                .font(FONT_MONO)
+                .size(11)
+                .color(p.muted_foreground),
+            );
+        }
+
+        scale_row = scale_row
+            .push(horizontal_space())
+            .push(
+                button(text("SCALE PLAN").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::PlanComputeScale),
+            )
+            .push(
+                button(text("SCALE APPLY").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::ApplyComputeScale {
+                            pool_id: DEFAULT_AUTOSCALE_POOL_ID.to_owned(),
+                            provider: DEFAULT_AUTOSCALE_PROVIDER.to_owned(),
+                            min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
+                            max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
+                            queue_depth,
+                            active_workers,
+                            idle_workers,
+                        },
+                    )),
+            );
+
+        panel = panel.push(container(scale_row).padding([10, 16]).width(Length::Fill));
+
+        container(panel)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
     }
 
     fn view_workload_identity_panel(&self, p: KilnPalette) -> Element<'_, Message> {
@@ -1367,8 +1678,8 @@ impl CockpitApp {
         let mut panel = column![
             panel_header(
                 p,
-                "DRY-RUN RECONCILE & REMEDIATION PLAN (READ-ONLY)",
-                "GET /V1/RECONCILE/PLAN · POST /V1/REMEDIATE/PLAN",
+                "DRY-RUN RECONCILE & REMEDIATION PLAN",
+                "GET /V1/RECONCILE/PLAN · POST /V1/REMEDIATE/{PLAN,APPLY}",
             ),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
         ];
@@ -1471,12 +1782,33 @@ impl CockpitApp {
                     .color(p.muted_foreground),
             );
         }
-        remediation_row = remediation_row.push(horizontal_space()).push(
-            button(text("PREVIEW REMEDIATION").font(FONT_MONO_BOLD).size(10))
-                .style(theme::secondary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::PreviewRemediation),
+        let remediation_error_summary = self.remediation_preview.as_ref().map_or_else(
+            || "cockpit operator remediation trigger".to_owned(),
+            |preview| preview.reason.clone(),
         );
+        remediation_row = remediation_row
+            .push(horizontal_space())
+            .push(
+                button(text("PREVIEW REMEDIATION").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::PreviewRemediation),
+            )
+            .push(
+                button(text("APPLY REMEDIATION").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::ApplyRemediation {
+                            repository: "onixresearch/kiln".to_owned(),
+                            branch: "main".to_owned(),
+                            revision: "HEAD".to_owned(),
+                            candidate_id: "cockpit-live-remediate".to_owned(),
+                            gate_name: "cargo-test".to_owned(),
+                            error_summary: remediation_error_summary,
+                        },
+                    )),
+            );
         panel = panel.push(
             container(remediation_row)
                 .padding([10, 16])
@@ -2217,6 +2549,30 @@ impl CockpitApp {
 
         col.into()
     }
+}
+
+fn live_scale_observation(snap: &CockpitSnapshot) -> (u32, u32, u32, u16) {
+    let queue_depth =
+        u32::try_from(snap.work.iter().filter(|w| !w.blocked).count()).unwrap_or(u32::MAX);
+    let active_workers = u32::try_from(snap.attempts.len()).unwrap_or(u32::MAX);
+    let idle_total = snap
+        .machines
+        .iter()
+        .filter(|m| m.health.eq_ignore_ascii_case("available") && !m.draining)
+        .fold(0u64, |acc, m| acc.saturating_add(m.free_slots));
+    let idle_workers = u32::try_from(idle_total).unwrap_or(u32::MAX);
+    let max_cpu_pct = snap
+        .machines
+        .iter()
+        .filter(|m| m.health.eq_ignore_ascii_case("available"))
+        .filter_map(|m| m.cpu_pct)
+        .max();
+    let pressure_permille = max_cpu_pct.map_or(DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, |pct| {
+        u16::try_from(pct.saturating_mul(10))
+            .unwrap_or(1_000)
+            .min(1_000)
+    });
+    (queue_depth, active_workers, idle_workers, pressure_permille)
 }
 
 fn panel_header<'a, M: 'a>(p: KilnPalette, title: &'a str, subtitle: &'a str) -> Element<'a, M> {

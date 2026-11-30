@@ -7,9 +7,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::core::{
-    ApiTokenView, CLAIM_RENEW_MINUTES, CockpitSnapshot, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL,
+    ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CockpitSnapshot, ComputeScaleInput,
+    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_LOCAL_URL, DEFAULT_REMOTE_URL, LivePolicyView,
     PendingMutation, PrApprovalView, ReconcilePlanSummary, RemediationPreview, WatchBatch,
-    WorkloadIdentityView, api_prefix, parse_approvals_json, parse_attempts_json, parse_claims_json,
+    WorkloadIdentityView, api_prefix, build_compute_scale_payload, parse_approvals_json,
+    parse_attempts_json, parse_autoscale_decision_json, parse_claims_json, parse_live_policy_json,
     parse_machines_json, parse_reconcile_plan_json, parse_remediation_plan_json,
     parse_snapshot_json, parse_tokens_json, parse_watch_json, parse_windows_json, parse_work_json,
     parse_workload_identity_json, sanitize_bearer_token, should_refetch_after_watch,
@@ -212,6 +214,18 @@ pub fn fetch_remediation_plan(
     let val = post_json_value(agent(), base_url, &url, payload)?;
     parse_remediation_plan_json(&val)
         .ok_or_else(|| format!("decode {url}: unexpected remediation plan payload"))
+}
+
+/// Fetch read-only dry-run `POST {prefix}/compute/scale/plan` autoscaling decision.
+pub fn fetch_compute_scale_plan(
+    base_url: &str,
+    payload: Value,
+) -> Result<AutoscaleDecisionView, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/compute/scale/plan");
+    let val = post_json_value(agent(), base_url, &url, payload)?;
+    parse_autoscale_decision_json(&val)
+        .ok_or_else(|| format!("decode {url}: unexpected compute scale plan payload"))
 }
 
 fn fetch_tokens(client: &ureq::Agent, base_url: &str, prefix: &str) -> Option<Vec<ApiTokenView>> {
@@ -447,7 +461,27 @@ pub fn uncordon_machine(base_url: &str, machine: &str) -> Result<String, String>
     Ok(format!("Uncordoned host {machine}."))
 }
 
-pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<String, String> {
+#[derive(Clone, Debug)]
+pub struct MutationOutcome {
+    pub message: String,
+    pub live_policy: Option<LivePolicyView>,
+    pub autoscale_decision: Option<AutoscaleDecisionView>,
+}
+
+impl MutationOutcome {
+    fn text(message: String) -> Self {
+        Self {
+            message,
+            live_policy: None,
+            autoscale_decision: None,
+        }
+    }
+}
+
+pub fn execute_mutation(
+    base_url: &str,
+    mutation: &PendingMutation,
+) -> Result<MutationOutcome, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
     let (subpath, payload, label) = match mutation {
@@ -468,11 +502,12 @@ pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<St
             cordon,
             reason,
         } => {
-            return if *cordon {
-                cordon_machine(base_url, machine, reason)
+            let msg = if *cordon {
+                cordon_machine(base_url, machine, reason)?
             } else {
-                uncordon_machine(base_url, machine)
+                uncordon_machine(base_url, machine)?
             };
+            return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::DispatchPause { pause } => (
             if *pause {
@@ -559,10 +594,154 @@ pub fn execute_mutation(base_url: &str, mutation: &PendingMutation) -> Result<St
             };
             (format!("/approvals/{approval_id}/approve"), body, label)
         }
+        PendingMutation::ReloadConfig {
+            machine_slot,
+            autonomous_reconcile,
+            auto_remediate,
+            reload_from_disk,
+        } => {
+            let mut body = serde_json::Map::new();
+            if *reload_from_disk {
+                body.insert("reload_from_disk".to_owned(), Value::Bool(true));
+            }
+            if let Some((machine, max_slots)) = machine_slot {
+                body.insert(
+                    "machine_slots".to_owned(),
+                    serde_json::json!([{ "machine": machine, "max_slots": max_slots }]),
+                );
+            }
+            if let Some(enabled) = autonomous_reconcile {
+                body.insert("autonomous_reconcile".to_owned(), Value::Bool(*enabled));
+            }
+            if let Some(enabled) = auto_remediate {
+                body.insert("auto_remediate".to_owned(), Value::Bool(*enabled));
+            }
+            let url = format!("{base_url}{prefix}/config/reload");
+            let val = post_json_value(client, base_url, &url, Value::Object(body))?;
+            let live_policy = parse_live_policy_json(&val);
+            let message = match &live_policy {
+                Some(policy) => format!(
+                    "Live policy reloaded (gen {}, autonomous_reconcile={}, auto_remediate={}, overrides={}).",
+                    policy.generation,
+                    policy.autonomous_reconcile,
+                    policy.auto_remediate,
+                    policy.machine_slot_overrides.len(),
+                ),
+                None => "Live policy reloaded.".to_owned(),
+            };
+            return Ok(MutationOutcome {
+                message,
+                live_policy,
+                autoscale_decision: None,
+            });
+        }
+        PendingMutation::ApplyRemediation {
+            repository,
+            branch,
+            revision,
+            candidate_id,
+            gate_name,
+            error_summary,
+        } => {
+            let source = if gate_name.trim().is_empty() {
+                serde_json::json!({ "kind": "nix_eval" })
+            } else {
+                serde_json::json!({ "kind": "check_gate", "gate_name": gate_name.trim() })
+            };
+            let payload = serde_json::json!({
+                "report": {
+                    "repository": repository,
+                    "branch": branch,
+                    "revision": revision,
+                    "candidate_id": candidate_id,
+                    "source": source,
+                    "error_summary": error_summary,
+                }
+            });
+            let url = format!("{base_url}{prefix}/remediate/apply");
+            let val = post_json_value(client, base_url, &url, payload)?;
+            let enqueued = val
+                .get("enqueued")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let message = if enqueued {
+                let attempt_key = val
+                    .get("attempt_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("enqueued");
+                format!("Remediation enqueued ({attempt_key}).")
+            } else if let Some(preview) = parse_remediation_plan_json(&val) {
+                format!(
+                    "Remediation {}: {} ({})",
+                    preview.action, preview.reason, preview.fingerprint
+                )
+            } else {
+                "Remediation apply processed.".to_owned()
+            };
+            return Ok(MutationOutcome::text(message));
+        }
+        PendingMutation::ApplyComputeScale {
+            pool_id,
+            provider,
+            min_workers,
+            max_workers,
+            queue_depth,
+            active_workers,
+            idle_workers,
+        } => {
+            let payload = build_compute_scale_payload(&ComputeScaleInput {
+                pool_id,
+                provider,
+                min_workers: *min_workers,
+                max_workers: *max_workers,
+                queue_depth: *queue_depth,
+                active_workers: *active_workers,
+                idle_workers: *idle_workers,
+                pressure_permille: DEFAULT_AUTOSCALE_PRESSURE_PERMILLE,
+            });
+            let url = format!("{base_url}{prefix}/compute/scale/apply");
+            let val = post_json_value(client, base_url, &url, payload)?;
+            let autoscale_decision = parse_autoscale_decision_json(&val);
+            let applied = val
+                .pointer("/report/applied")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let provisioned = val
+                .pointer("/report/provisioned")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let retired = val
+                .pointer("/report/retired")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let message = match &autoscale_decision {
+                Some(dec) if applied => format!(
+                    "Compute scale applied on {} ({}: {} -> {}, +{} / -{} workers).",
+                    dec.pool_id,
+                    dec.action,
+                    dec.current_workers,
+                    dec.target_workers,
+                    provisioned,
+                    retired,
+                ),
+                Some(dec) => format!(
+                    "Compute scale {} on {} (no provisioner change): {}",
+                    dec.action, dec.pool_id, dec.reason
+                ),
+                None => format!(
+                    "Compute scale apply complete on {pool_id} (applied={applied}, +{provisioned}/-{retired})."
+                ),
+            };
+            return Ok(MutationOutcome {
+                message,
+                live_policy: None,
+                autoscale_decision,
+            });
+        }
     };
     let url = format!("{base_url}{prefix}{subpath}");
     post_json(client, base_url, &url, payload)?;
-    Ok(label)
+    Ok(MutationOutcome::text(label))
 }
 
 #[derive(Clone, Debug)]

@@ -313,10 +313,7 @@ pub fn table_head_style(p: KilnPalette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-pub fn signal_badge_style(
-    p: KilnPalette,
-    tone: SignalTone,
-) -> impl Fn(&Theme) -> container::Style {
+pub fn signal_badge_style(p: KilnPalette, tone: SignalTone) -> impl Fn(&Theme) -> container::Style {
     let (fg, bg) = p.signal(tone);
     move |_theme| container::Style {
         background: Some(Background::Color(bg)),
@@ -326,10 +323,7 @@ pub fn signal_badge_style(
     }
 }
 
-pub fn connection_pill_style(
-    p: KilnPalette,
-    live: bool,
-) -> impl Fn(&Theme) -> container::Style {
+pub fn connection_pill_style(p: KilnPalette, live: bool) -> impl Fn(&Theme) -> container::Style {
     let fg = if live { p.success } else { p.danger };
     move |_theme| container::Style {
         background: Some(Background::Color(p.secondary)),

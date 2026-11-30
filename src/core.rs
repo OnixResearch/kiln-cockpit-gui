@@ -21,6 +21,30 @@ pub use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 
 /// Lease extension duration used by Claim Renew actions.
 pub const CLAIM_RENEW_MINUTES: u64 = 30;
+/// Hard upper bound on `max_slots` for any single machine live policy override.
+pub const MAX_MACHINE_SLOT_CAP: u32 = 128;
+/// Default compute pool identifier used by cockpit autoscaling actions.
+pub const DEFAULT_AUTOSCALE_POOL_ID: &str = "nix-builders";
+/// Default compute provisioner provider used by cockpit autoscaling actions.
+pub const DEFAULT_AUTOSCALE_PROVIDER: &str = "micro_vm_pool";
+/// Default minimum worker floor for cockpit compute autoscaling.
+pub const DEFAULT_AUTOSCALE_MIN_WORKERS: u32 = 1;
+/// Default maximum worker ceiling for cockpit compute autoscaling.
+pub const DEFAULT_AUTOSCALE_MAX_WORKERS: u32 = 8;
+/// Default target queued items per worker for cockpit compute autoscaling.
+pub const DEFAULT_AUTOSCALE_TARGET_QUEUE_PER_WORKER: u32 = 2;
+/// Default scale-up cooldown window in milliseconds.
+pub const DEFAULT_AUTOSCALE_UP_COOLDOWN_MS: u64 = 30_000;
+/// Default scale-down cooldown window in milliseconds.
+pub const DEFAULT_AUTOSCALE_DOWN_COOLDOWN_MS: u64 = 60_000;
+/// Default maximum workers added or removed in a single scaling step.
+pub const DEFAULT_AUTOSCALE_MAX_STEP: u32 = 4;
+/// Default estimated worker unit cost in US cents per hour.
+pub const DEFAULT_AUTOSCALE_UNIT_COST_CENTS_HR: u64 = 100;
+/// Default hourly budget ceiling in US cents.
+pub const DEFAULT_AUTOSCALE_MAX_BUDGET_CENTS_HR: u64 = 2_000;
+/// Default fallback pressure reading in permille when hosts have no CPU samples.
+pub const DEFAULT_AUTOSCALE_PRESSURE_PERMILLE: u16 = 500;
 /// Default local loopback `kiln-fleet` endpoint.
 pub const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:8095";
 /// Default tailnet/production Kiln Factory console endpoint.
@@ -162,6 +186,67 @@ pub struct RemediationPreview {
     pub reason: String,
 }
 
+/// Live hot-reloaded fleet policy state returned by `POST /v1/config/reload`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LivePolicyView {
+    pub generation: u64,
+    pub autonomous_reconcile: bool,
+    pub auto_remediate: bool,
+    #[serde(default)]
+    pub machine_slot_overrides: BTreeMap<String, u32>,
+}
+
+/// Deterministic compute pool autoscaling decision (`POST /v1/compute/scale/{plan,apply}`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AutoscaleDecisionView {
+    pub pool_id: String,
+    pub action: String,
+    pub delta: u32,
+    pub current_workers: u32,
+    pub target_workers: u32,
+    pub reason: String,
+}
+
+/// Input parameters for building a `POST /v1/compute/scale/{plan,apply}` payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComputeScaleInput<'a> {
+    pub pool_id: &'a str,
+    pub provider: &'a str,
+    pub min_workers: u32,
+    pub max_workers: u32,
+    pub queue_depth: u32,
+    pub active_workers: u32,
+    pub idle_workers: u32,
+    pub pressure_permille: u16,
+}
+
+/// Build a validated JSON request body for `POST /v1/compute/scale/{plan,apply}`.
+#[must_use]
+pub fn build_compute_scale_payload(input: &ComputeScaleInput<'_>) -> Value {
+    let clamped_min = input.min_workers.min(input.max_workers);
+    let clamped_pressure = input.pressure_permille.min(1_000);
+    serde_json::json!({
+        "spec": {
+            "pool_id": input.pool_id,
+            "provider": input.provider,
+            "min_workers": clamped_min,
+            "max_workers": input.max_workers,
+            "target_queue_per_worker": DEFAULT_AUTOSCALE_TARGET_QUEUE_PER_WORKER,
+            "scale_up_cooldown_ms": DEFAULT_AUTOSCALE_UP_COOLDOWN_MS,
+            "scale_down_cooldown_ms": DEFAULT_AUTOSCALE_DOWN_COOLDOWN_MS,
+            "max_scale_step": DEFAULT_AUTOSCALE_MAX_STEP,
+            "unit_cost_cents_per_hour": DEFAULT_AUTOSCALE_UNIT_COST_CENTS_HR,
+            "max_hourly_budget_cents": DEFAULT_AUTOSCALE_MAX_BUDGET_CENTS_HR,
+        },
+        "observation": {
+            "queue_depth": input.queue_depth,
+            "active_workers": input.active_workers,
+            "idle_workers": input.idle_workers,
+            "pressure_permille": clamped_pressure,
+        }
+    })
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
@@ -224,6 +309,29 @@ pub enum PendingMutation {
         expected_candidate_id: String,
         approve: bool,
         reason: Option<String>,
+    },
+    ReloadConfig {
+        machine_slot: Option<(String, u32)>,
+        autonomous_reconcile: Option<bool>,
+        auto_remediate: Option<bool>,
+        reload_from_disk: bool,
+    },
+    ApplyRemediation {
+        repository: String,
+        branch: String,
+        revision: String,
+        candidate_id: String,
+        gate_name: String,
+        error_summary: String,
+    },
+    ApplyComputeScale {
+        pool_id: String,
+        provider: String,
+        min_workers: u32,
+        max_workers: u32,
+        queue_depth: u32,
+        active_workers: u32,
+        idle_workers: u32,
     },
 }
 
@@ -288,6 +396,56 @@ impl PendingMutation {
                     format!("REJECT PR gate '{approval_id}' (candidate '{expected_candidate_id}')?")
                 }
             }
+            Self::ReloadConfig {
+                machine_slot,
+                autonomous_reconcile,
+                auto_remediate,
+                reload_from_disk,
+            } => {
+                let mut parts = Vec::new();
+                if *reload_from_disk {
+                    parts.push("reload from disk".to_owned());
+                }
+                if let Some((machine, max_slots)) = machine_slot {
+                    parts.push(format!("machine '{machine}' max_slots={max_slots}"));
+                }
+                if let Some(enabled) = autonomous_reconcile {
+                    parts.push(format!("autonomous_reconcile={enabled}"));
+                }
+                if let Some(enabled) = auto_remediate {
+                    parts.push(format!("auto_remediate={enabled}"));
+                }
+                if parts.is_empty() {
+                    "RELOAD live fleet config (no-op patch)?".to_owned()
+                } else {
+                    format!("RELOAD live fleet config ({})?", parts.join(", "))
+                }
+            }
+            Self::ApplyRemediation {
+                repository,
+                branch,
+                revision,
+                candidate_id,
+                gate_name,
+                error_summary,
+            } => {
+                let rev_short: String = revision.chars().take(12).collect();
+                let err_preview: String = error_summary.chars().take(48).collect();
+                format!(
+                    "APPLY REMEDIATION for '{repository}'@{branch} ({rev_short}, candidate '{candidate_id}', gate '{gate_name}'): \"{err_preview}\"?"
+                )
+            }
+            Self::ApplyComputeScale {
+                pool_id,
+                provider,
+                min_workers,
+                max_workers,
+                queue_depth,
+                active_workers,
+                idle_workers,
+            } => format!(
+                "APPLY COMPUTE SCALE on pool '{pool_id}' ({provider}, bounds {min_workers}..={max_workers}, queue={queue_depth}, active={active_workers}, idle={idle_workers})?"
+            ),
         }
     }
 }
@@ -854,6 +1012,100 @@ pub fn parse_remediation_plan_json(value: &Value) -> Option<RemediationPreview> 
     Some(RemediationPreview {
         fingerprint,
         action: outcome.to_owned(),
+        reason,
+    })
+}
+
+fn opt_u32(value: &Value, key: &str) -> Option<u32> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+/// Parse a `POST /v1/config/reload` (or `/api/fleet/config/reload`) response or
+/// inner policy object into a fail-closed [`LivePolicyView`].
+#[must_use]
+pub fn parse_live_policy_json(value: &Value) -> Option<LivePolicyView> {
+    let policy = match value.get("policy") {
+        Some(inner) => inner.as_object()?,
+        None => value.as_object()?,
+    };
+    let generation = policy.get("generation").and_then(Value::as_u64)?;
+    let autonomous_reconcile = policy
+        .get("autonomous_reconcile")
+        .and_then(Value::as_bool)?;
+    let auto_remediate = policy.get("auto_remediate").and_then(Value::as_bool)?;
+    let mut machine_slot_overrides = BTreeMap::new();
+    if let Some(raw_overrides) = policy.get("machine_slot_overrides") {
+        let map = raw_overrides.as_object()?;
+        for (raw_key, raw_slots) in map {
+            let machine = raw_key.trim();
+            if machine.is_empty() || machine.chars().any(char::is_control) {
+                return None;
+            }
+            let slots = raw_slots
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n <= MAX_MACHINE_SLOT_CAP)?;
+            machine_slot_overrides.insert(machine.to_owned(), slots);
+        }
+    }
+    Some(LivePolicyView {
+        generation,
+        autonomous_reconcile,
+        auto_remediate,
+        machine_slot_overrides,
+    })
+}
+
+/// Parse a `POST /v1/compute/scale/plan` (`{"decision": ...}`),
+/// `POST /v1/compute/scale/apply` (`{"report": {"decision": ...}}`), or raw
+/// decision JSON payload into a fail-closed [`AutoscaleDecisionView`].
+#[must_use]
+pub fn parse_autoscale_decision_json(value: &Value) -> Option<AutoscaleDecisionView> {
+    let decision = if let Some(report) = value.get("report") {
+        report.get("decision")?
+    } else if let Some(inner) = value.get("decision") {
+        inner
+    } else {
+        value
+    };
+    if !decision.is_object() {
+        return None;
+    }
+    let pool_id = non_empty_clean_str(decision, "pool_id")?.to_owned();
+    let action = non_empty_clean_str(decision, "action")?;
+    let reason = non_empty_clean_str(decision, "reason")?.to_owned();
+    let (delta, current_workers, target_workers) = match action {
+        "scale_up" | "scale_down" => {
+            let delta = opt_u32(decision, "delta")?;
+            let current_workers = opt_u32(decision, "current_workers")?;
+            let target_workers = opt_u32(decision, "target_workers")?;
+            (delta, current_workers, target_workers)
+        }
+        "hold" => {
+            let current_workers = opt_u32(decision, "current_workers")?;
+            (0, current_workers, current_workers)
+        }
+        "cooldown_active" => {
+            let _retry_after_ms = decision.get("retry_after_ms").and_then(Value::as_u64)?;
+            let current_workers = opt_u32(decision, "current_workers").unwrap_or(0);
+            (0, current_workers, current_workers)
+        }
+        "budget_capped" => {
+            let current_workers = opt_u32(decision, "current_workers")?;
+            let _max_affordable = opt_u32(decision, "max_affordable_workers")?;
+            (0, current_workers, current_workers)
+        }
+        _ => return None,
+    };
+    Some(AutoscaleDecisionView {
+        pool_id,
+        action: action.to_owned(),
+        delta,
+        current_workers,
+        target_workers,
         reason,
     })
 }
@@ -1761,5 +2013,346 @@ mod tests {
             assert!(snap.approvals.is_empty());
             assert_eq!(snap.workload_identity, None);
         }
+    }
+
+    #[test]
+    fn parses_live_policy_json_and_rejects_malformed() {
+        let envelope = serde_json::json!({
+            "policy": {
+                "generation": 4,
+                "autonomous_reconcile": true,
+                "auto_remediate": false,
+                "machine_slot_overrides": {
+                    "aspen3": 6,
+                    "aspen1": 2
+                },
+                "tick_ms": 5_000,
+                "updated_ms": 123_456
+            }
+        });
+        let mut expected_overrides = BTreeMap::new();
+        expected_overrides.insert("aspen1".to_owned(), 2);
+        expected_overrides.insert("aspen3".to_owned(), 6);
+        assert_eq!(
+            parse_live_policy_json(&envelope),
+            Some(LivePolicyView {
+                generation: 4,
+                autonomous_reconcile: true,
+                auto_remediate: false,
+                machine_slot_overrides: expected_overrides,
+            })
+        );
+
+        // Direct policy object without overrides defaults machine_slot_overrides to empty.
+        let direct = serde_json::json!({
+            "generation": 0,
+            "autonomous_reconcile": false,
+            "auto_remediate": true
+        });
+        assert_eq!(
+            parse_live_policy_json(&direct),
+            Some(LivePolicyView {
+                generation: 0,
+                autonomous_reconcile: false,
+                auto_remediate: true,
+                machine_slot_overrides: BTreeMap::new(),
+            })
+        );
+
+        // Negative cases fail closed.
+        assert_eq!(parse_live_policy_json(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_live_policy_json(&serde_json::json!({ "policy": "not-an-object" })),
+            None
+        );
+        assert_eq!(
+            parse_live_policy_json(&serde_json::json!({
+                "policy": {
+                    "generation": 1,
+                    "autonomous_reconcile": true
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_live_policy_json(&serde_json::json!({
+                "policy": {
+                    "generation": 1,
+                    "autonomous_reconcile": true,
+                    "auto_remediate": false,
+                    "machine_slot_overrides": { "aspen3": 999 }
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_live_policy_json(&serde_json::json!({
+                "policy": {
+                    "generation": 1,
+                    "autonomous_reconcile": true,
+                    "auto_remediate": false,
+                    "machine_slot_overrides": { "": 2 }
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_live_policy_json(&serde_json::json!({
+                "policy": {
+                    "generation": 1,
+                    "autonomous_reconcile": true,
+                    "auto_remediate": false,
+                    "machine_slot_overrides": ["bad"]
+                }
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_autoscale_decision_variants_and_rejects_malformed() {
+        let scale_up = serde_json::json!({
+            "decision": {
+                "action": "scale_up",
+                "pool_id": "nix-builders",
+                "delta": 2,
+                "current_workers": 1,
+                "target_workers": 3,
+                "estimated_hourly_cents": 300,
+                "reason": "scaling up by 2 to 3 workers"
+            }
+        });
+        assert_eq!(
+            parse_autoscale_decision_json(&scale_up),
+            Some(AutoscaleDecisionView {
+                pool_id: "nix-builders".to_owned(),
+                action: "scale_up".to_owned(),
+                delta: 2,
+                current_workers: 1,
+                target_workers: 3,
+                reason: "scaling up by 2 to 3 workers".to_owned(),
+            })
+        );
+
+        let apply_scale_down = serde_json::json!({
+            "report": {
+                "pool_id": "nix-builders",
+                "provider": "micro_vm_pool",
+                "applied": true,
+                "provisioned": [],
+                "retired": ["w-1", "w-2"],
+                "decision": {
+                    "action": "scale_down",
+                    "pool_id": "nix-builders",
+                    "delta": 2,
+                    "current_workers": 3,
+                    "target_workers": 1,
+                    "estimated_hourly_cents": 100,
+                    "reason": "scaling down 2 idle workers to 1"
+                }
+            }
+        });
+        assert_eq!(
+            parse_autoscale_decision_json(&apply_scale_down),
+            Some(AutoscaleDecisionView {
+                pool_id: "nix-builders".to_owned(),
+                action: "scale_down".to_owned(),
+                delta: 2,
+                current_workers: 3,
+                target_workers: 1,
+                reason: "scaling down 2 idle workers to 1".to_owned(),
+            })
+        );
+
+        let hold = serde_json::json!({
+            "decision": {
+                "action": "hold",
+                "pool_id": "nix-builders",
+                "current_workers": 2,
+                "reason": "holding at 2 workers"
+            }
+        });
+        assert_eq!(
+            parse_autoscale_decision_json(&hold),
+            Some(AutoscaleDecisionView {
+                pool_id: "nix-builders".to_owned(),
+                action: "hold".to_owned(),
+                delta: 0,
+                current_workers: 2,
+                target_workers: 2,
+                reason: "holding at 2 workers".to_owned(),
+            })
+        );
+
+        let cooldown = serde_json::json!({
+            "decision": {
+                "action": "cooldown_active",
+                "pool_id": "nix-builders",
+                "retry_after_ms": 20_000,
+                "reason": "scale-up cooldown active"
+            }
+        });
+        assert_eq!(
+            parse_autoscale_decision_json(&cooldown),
+            Some(AutoscaleDecisionView {
+                pool_id: "nix-builders".to_owned(),
+                action: "cooldown_active".to_owned(),
+                delta: 0,
+                current_workers: 0,
+                target_workers: 0,
+                reason: "scale-up cooldown active".to_owned(),
+            })
+        );
+
+        let budget_capped = serde_json::json!({
+            "decision": {
+                "action": "budget_capped",
+                "pool_id": "nix-builders",
+                "current_workers": 1,
+                "max_affordable_workers": 1,
+                "max_hourly_budget_cents": 100,
+                "reason": "exceeds hourly budget ceiling"
+            }
+        });
+        assert_eq!(
+            parse_autoscale_decision_json(&budget_capped),
+            Some(AutoscaleDecisionView {
+                pool_id: "nix-builders".to_owned(),
+                action: "budget_capped".to_owned(),
+                delta: 0,
+                current_workers: 1,
+                target_workers: 1,
+                reason: "exceeds hourly budget ceiling".to_owned(),
+            })
+        );
+
+        // Negative cases fail closed.
+        assert_eq!(parse_autoscale_decision_json(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_autoscale_decision_json(&serde_json::json!({ "decision": "bad" })),
+            None
+        );
+        assert_eq!(
+            parse_autoscale_decision_json(&serde_json::json!({
+                "decision": {
+                    "action": "unknown_action",
+                    "pool_id": "nix-builders",
+                    "reason": "nope"
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_autoscale_decision_json(&serde_json::json!({
+                "decision": {
+                    "action": "scale_up",
+                    "pool_id": "nix-builders",
+                    "reason": "missing delta/workers"
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_autoscale_decision_json(&serde_json::json!({
+                "decision": {
+                    "action": "cooldown_active",
+                    "pool_id": "nix-builders",
+                    "reason": "missing retry_after_ms"
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_autoscale_decision_json(&serde_json::json!({
+                "decision": {
+                    "action": "hold",
+                    "pool_id": "",
+                    "current_workers": 1,
+                    "reason": "empty pool"
+                }
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn formats_live_sdlc_mutation_summaries_and_scale_payload() {
+        let reload_disk = PendingMutation::ReloadConfig {
+            machine_slot: None,
+            autonomous_reconcile: None,
+            auto_remediate: None,
+            reload_from_disk: true,
+        };
+        assert!(reload_disk.summary().contains("reload from disk"));
+
+        let reload_inline = PendingMutation::ReloadConfig {
+            machine_slot: Some(("aspen3".to_owned(), 6)),
+            autonomous_reconcile: Some(true),
+            auto_remediate: Some(false),
+            reload_from_disk: false,
+        };
+        let inline_summary = reload_inline.summary();
+        assert!(inline_summary.contains("aspen3"));
+        assert!(inline_summary.contains("max_slots=6"));
+        assert!(inline_summary.contains("autonomous_reconcile=true"));
+        assert!(inline_summary.contains("auto_remediate=false"));
+
+        let reload_noop = PendingMutation::ReloadConfig {
+            machine_slot: None,
+            autonomous_reconcile: None,
+            auto_remediate: None,
+            reload_from_disk: false,
+        };
+        assert!(reload_noop.summary().contains("no-op"));
+
+        let apply_rem = PendingMutation::ApplyRemediation {
+            repository: "onixresearch/kiln".to_owned(),
+            branch: "main".to_owned(),
+            revision: "0123456789abcdef0123456789".to_owned(),
+            candidate_id: "cand-42".to_owned(),
+            gate_name: "cargo-test".to_owned(),
+            error_summary: "assertion failed in smoke test".to_owned(),
+        };
+        let rem_summary = apply_rem.summary();
+        assert!(rem_summary.contains("APPLY REMEDIATION"));
+        assert!(rem_summary.contains("onixresearch/kiln"));
+        assert!(rem_summary.contains("cand-42"));
+        assert!(rem_summary.contains("cargo-test"));
+
+        let apply_scale = PendingMutation::ApplyComputeScale {
+            pool_id: "nix-builders".to_owned(),
+            provider: "micro_vm_pool".to_owned(),
+            min_workers: 1,
+            max_workers: 8,
+            queue_depth: 6,
+            active_workers: 1,
+            idle_workers: 0,
+        };
+        let scale_summary = apply_scale.summary();
+        assert!(scale_summary.contains("APPLY COMPUTE SCALE"));
+        assert!(scale_summary.contains("nix-builders"));
+        assert!(scale_summary.contains("1..=8"));
+        assert!(scale_summary.contains("queue=6"));
+
+        let payload = build_compute_scale_payload(&ComputeScaleInput {
+            pool_id: "nix-builders",
+            provider: "micro_vm_pool",
+            min_workers: 10,
+            max_workers: 8,
+            queue_depth: 4,
+            active_workers: 2,
+            idle_workers: 1,
+            pressure_permille: 1_500,
+        });
+        assert_eq!(
+            payload.pointer("/spec/min_workers").and_then(Value::as_u64),
+            Some(8)
+        );
+        assert_eq!(
+            payload
+                .pointer("/observation/pressure_permille")
+                .and_then(Value::as_u64),
+            Some(1_000)
+        );
     }
 }

@@ -7,7 +7,7 @@ description = "Native iced desktop GUI Steering Cockpit for Kiln Factory"
 
 [dependencies]
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "advanced"] }
-kiln-ui-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "06172f202a18ee392c094e84a98149b36fe286ca" }
+kiln-ui-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "12837a8ea719e68f32fbccd1a338d2715d5f7136" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
