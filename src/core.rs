@@ -196,6 +196,7 @@ pub enum CockpitTab {
     Work,
     Panes,
     Cairn,
+    Editor,
     Egglog,
 }
 
@@ -209,6 +210,7 @@ impl CockpitTab {
             Self::Work => "work",
             Self::Panes => "panes",
             Self::Cairn => "cairn",
+            Self::Editor => "editor",
             Self::Egglog => "egglog",
         }
     }
@@ -222,9 +224,10 @@ impl CockpitTab {
             "work" => Ok(Self::Work),
             "panes" => Ok(Self::Panes),
             "cairn" => Ok(Self::Cairn),
+            "editor" => Ok(Self::Editor),
             "egglog" => Ok(Self::Egglog),
             other => Err(format!(
-                "unknown view '{other}' (expected machines, claims, work, panes, cairn, or egglog)"
+                "unknown view '{other}' (expected machines, claims, work, panes, cairn, editor, or egglog)"
             )),
         }
     }
@@ -238,7 +241,8 @@ impl CockpitTab {
             Self::Claims => Self::Work,
             Self::Work => Self::Panes,
             Self::Panes => Self::Cairn,
-            Self::Cairn => Self::Egglog,
+            Self::Cairn => Self::Editor,
+            Self::Editor => Self::Egglog,
             Self::Egglog => Self::Machines,
         }
     }
@@ -259,8 +263,8 @@ pub struct CockpitModuleSpec {
 /// Canonical ordered registry of all cockpit UI modules.
 ///
 /// `Egglog` is opt-in (`default_enabled: false`) so the default cockpit loads
-/// only the 5 core Factory views (`Machines`, `Claims`, `Work`, `Panes`, `Cairn`).
-pub const COCKPIT_MODULES: [CockpitModuleSpec; 6] = [
+/// the 6 core Factory views (`Machines`, `Claims`, `Work`, `Panes`, `Cairn`, `Editor`).
+pub const COCKPIT_MODULES: [CockpitModuleSpec; 7] = [
     CockpitModuleSpec {
         tab: CockpitTab::Machines,
         id: "machines",
@@ -307,6 +311,15 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 6] = [
         default_enabled: true,
     },
     CockpitModuleSpec {
+        tab: CockpitTab::Editor,
+        id: "editor",
+        label: "Visual Editor",
+        short_label: "EDT",
+        kicker: "CAIRN & LATTICE · RAT-NODEGRAPH",
+        title: "Cairn & Lattice Visual Editor",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
         tab: CockpitTab::Egglog,
         id: "egglog",
         label: "Egglog Verifier",
@@ -320,13 +333,14 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 6] = [
 /// Return the static [`CockpitModuleSpec`] for a [`CockpitTab`].
 #[must_use]
 pub const fn module_spec(tab: CockpitTab) -> &'static CockpitModuleSpec {
-    let [machines, claims, work, panes, cairn, egglog] = &COCKPIT_MODULES;
+    let [machines, claims, work, panes, cairn, editor, egglog] = &COCKPIT_MODULES;
     match tab {
         CockpitTab::Machines => machines,
         CockpitTab::Claims => claims,
         CockpitTab::Work => work,
         CockpitTab::Panes => panes,
         CockpitTab::Cairn => cairn,
+        CockpitTab::Editor => editor,
         CockpitTab::Egglog => egglog,
     }
 }
@@ -12253,8 +12267,11 @@ mod tests {
     fn validates_project_and_cairn_forms_and_builds_mutation_payloads() {
         let tab = CockpitTab::parse("cairn").unwrap_or_else(|_| unreachable!());
         assert_eq!(tab, CockpitTab::Cairn);
+        let editor_tab = CockpitTab::parse("editor").unwrap_or_else(|_| unreachable!());
+        assert_eq!(editor_tab, CockpitTab::Editor);
         assert_eq!(CockpitTab::Panes.next(), CockpitTab::Cairn);
-        assert_eq!(CockpitTab::Cairn.next(), CockpitTab::Egglog);
+        assert_eq!(CockpitTab::Cairn.next(), CockpitTab::Editor);
+        assert_eq!(CockpitTab::Editor.next(), CockpitTab::Egglog);
         assert!(CockpitTab::parse("nonexistent").is_err());
 
         let enroll_ok = validate_project_enroll_form(&ProjectEnrollForm {
@@ -14045,7 +14062,7 @@ mod tests {
     #[test]
     fn default_module_config_omits_egglog_and_respects_specs() {
         let cfg = CockpitModuleConfig::default();
-        assert_eq!(cfg.enabled_tabs().len(), 5);
+        assert_eq!(cfg.enabled_tabs().len(), 6);
         assert_eq!(
             cfg.enabled_tabs(),
             &[
@@ -14054,6 +14071,7 @@ mod tests {
                 CockpitTab::Work,
                 CockpitTab::Panes,
                 CockpitTab::Cairn,
+                CockpitTab::Editor,
             ]
         );
         assert!(!cfg.is_enabled(CockpitTab::Egglog));
@@ -14062,9 +14080,11 @@ mod tests {
         assert!(cfg.is_enabled(CockpitTab::Work));
         assert!(cfg.is_enabled(CockpitTab::Claims));
         assert!(cfg.is_enabled(CockpitTab::Cairn));
+        assert!(cfg.is_enabled(CockpitTab::Editor));
 
         // Static specs match default_enabled and tab_label.
-        assert_eq!(COCKPIT_MODULES.len(), 6);
+        assert_eq!(COCKPIT_MODULES.len(), 7);
+        assert!(module_spec(CockpitTab::Editor).default_enabled);
         assert!(!module_spec(CockpitTab::Egglog).default_enabled);
         for spec in COCKPIT_MODULES {
             assert_eq!(module_spec(spec.tab), &spec);
@@ -14110,25 +14130,27 @@ mod tests {
     fn module_config_disable_guard_ensure_active_next_and_hotkeys() {
         let mut cfg = CockpitModuleConfig::default();
 
-        // Default next_enabled skips disabled Egglog: Cairn -> Machines!
-        assert_eq!(cfg.next_enabled(CockpitTab::Cairn), CockpitTab::Machines);
+        // Default next_enabled skips disabled Egglog: Cairn -> Editor -> Machines!
+        assert_eq!(cfg.next_enabled(CockpitTab::Cairn), CockpitTab::Editor);
+        assert_eq!(cfg.next_enabled(CockpitTab::Editor), CockpitTab::Machines);
         assert_eq!(cfg.next_enabled(CockpitTab::Machines), CockpitTab::Claims);
         assert_eq!(cfg.next_enabled(CockpitTab::Egglog), CockpitTab::Machines);
 
-        // Default hotkeys map 1..=5 and return None for 0 and 6.
+        // Default hotkeys map 1..=6 and return None for 0 and 7.
         assert_eq!(cfg.tab_for_hotkey(0), None);
         assert_eq!(cfg.tab_for_hotkey(1), Some(CockpitTab::Machines));
         assert_eq!(cfg.tab_for_hotkey(2), Some(CockpitTab::Claims));
         assert_eq!(cfg.tab_for_hotkey(3), Some(CockpitTab::Work));
         assert_eq!(cfg.tab_for_hotkey(4), Some(CockpitTab::Panes));
         assert_eq!(cfg.tab_for_hotkey(5), Some(CockpitTab::Cairn));
-        assert_eq!(cfg.tab_for_hotkey(6), None);
+        assert_eq!(cfg.tab_for_hotkey(6), Some(CockpitTab::Editor));
+        assert_eq!(cfg.tab_for_hotkey(7), None);
 
-        // Enabling Egglog makes hotkey 6 resolve to Egglog and Cairn -> Egglog -> Machines.
+        // Enabling Egglog makes hotkey 7 resolve to Egglog and Editor -> Egglog -> Machines.
         assert!(cfg.toggle(CockpitTab::Egglog));
         assert!(cfg.is_enabled(CockpitTab::Egglog));
-        assert_eq!(cfg.tab_for_hotkey(6), Some(CockpitTab::Egglog));
-        assert_eq!(cfg.next_enabled(CockpitTab::Cairn), CockpitTab::Egglog);
+        assert_eq!(cfg.tab_for_hotkey(7), Some(CockpitTab::Egglog));
+        assert_eq!(cfg.next_enabled(CockpitTab::Editor), CockpitTab::Egglog);
         assert_eq!(cfg.next_enabled(CockpitTab::Egglog), CockpitTab::Machines);
 
         // Disabling active tab falls back cleanly via ensure_active_tab.

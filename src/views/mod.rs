@@ -1,11 +1,12 @@
 //! Modular view layer for `kiln-cockpit-gui`.
 //!
 //! Each cockpit view lives in its own focused submodule (`machines`, `claims`,
-//! `work`, `panes`, `cairn`, `egglog`). This module hosts the shared NASA-1975
+//! `work`, `panes`, `cairn`, `editor`, `egglog`). This module hosts the shared NASA-1975
 //! UI primitives, the runtime module-toggle drawer, and the active-view router.
 
 pub mod cairn;
 pub mod claims;
+pub mod editor;
 pub mod egglog;
 pub mod machines;
 pub mod panes;
@@ -66,6 +67,7 @@ pub(crate) fn render_active_view(app: &CockpitApp, p: KilnPalette) -> Element<'_
         CockpitTab::Work => app.view_work(p),
         CockpitTab::Panes => app.view_panes(p),
         CockpitTab::Cairn => app.view_cairn(p),
+        CockpitTab::Editor => app.view_editor(p),
         CockpitTab::Egglog => app.view_egglog(p),
     }
 }

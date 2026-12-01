@@ -10,6 +10,7 @@
 
 mod client;
 mod core;
+mod graph_editor;
 mod rio_terminal;
 mod theme;
 mod views;
@@ -54,11 +55,16 @@ use crate::core::{
     validate_cairn_promote_inputs, validate_project_enroll_form, validate_work_admit_form,
     verify_egglog_offline,
 };
+use crate::graph_editor::{
+    CairnProjectSummary, EdgeId, EditorDomain, EditorNodeKind, ExportFormat, GraphEditorState,
+    resolve_export_file_path,
+};
 use crate::rio_terminal::{HcRioSession, HcTransportKind, RioTerminalAction};
 use crate::theme::{BRAND_RED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED, SignalTone};
 use crate::views::{
     FONT_MONO, FONT_MONO_BOLD, FONT_SANS, FONT_SANS_BOLD, metric_cell, signal_badge,
 };
+use rat_nodegraph::model::{NodeId, PortId};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PANE_CAPTURE_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -129,7 +135,7 @@ fn main() -> iced::Result {
         println!(
             "usage: kiln-cockpit-gui [--url URL] [--once] [--view MODULE] [--modules CSV] [--enable-module MODULE] [--disable-module MODULE]\n\n\
              Minimal 60 FPS native iced desktop Steering Cockpit for Kiln Factory.\n\
-             Modules (default: machines,claims,work,panes,cairn; optional: egglog).\n\
+             Modules (default: machines,claims,work,panes,cairn,editor; optional: egglog).\n\
              Env: KILN_COCKPIT_MODULES=<csv> | Config: $XDG_CONFIG_HOME/kiln-cockpit/modules.json\n\
              Shortcuts: Ctrl+1..N tabs, Ctrl+Tab cycle, Ctrl+M modules, Ctrl+F filter, Ctrl+R refresh, Ctrl+D theme, Esc cancel."
         );
@@ -233,6 +239,9 @@ pub(crate) struct CockpitApp {
     pub(crate) cairn_depend_input: String,
     pub(crate) cairn_validation: Option<CairnValidationResultView>,
     pub(crate) cairn_promote_form: CairnPromoteForm,
+    pub(crate) graph_editor: GraphEditorState,
+    pub(crate) editor_import_open: bool,
+    pub(crate) editor_import_draft: String,
     pub(crate) egglog_editor: Option<text_editor::Content>,
     pub(crate) egglog_output: Option<String>,
 }
@@ -357,6 +366,38 @@ pub(crate) enum Message {
     CairnPromotePathsChanged(String),
     ToggleCairnPromoteInteractive,
     SubmitCairnPromote,
+    EditorSwitchDomain(EditorDomain),
+    EditorAddNode(EditorNodeKind),
+    EditorSelectNode(NodeId),
+    EditorClearSelection,
+    EditorBeginDragNode(NodeId),
+    EditorDragNode(NodeId, i32, i32),
+    EditorStartWiring(PortId),
+    EditorCommitWiring(PortId),
+    EditorCancelWiring,
+    EditorDisconnectEdge(EdgeId),
+    EditorDeleteSelected,
+    EditorSnapSelectedNode,
+    EditorAutoLayout,
+    EditorToggleLayoutDirection,
+    EditorUndo,
+    EditorRedo,
+    EditorPan(f32, f32),
+    EditorZoomSet(f32),
+    EditorZoomDelta(f32),
+    EditorFitView(f32, f32),
+    EditorSelectedTitleChanged(String),
+    EditorSelectedDetailChanged(String),
+    EditorSelectedSlugChanged(String),
+    EditorSelectedProfileChanged(String),
+    EditorSelectedTimeoutChanged(String),
+    EditorLoadCairnProject(String),
+    EditorSetExportFormat(ExportFormat),
+    EditorCopyExport,
+    EditorSaveExport,
+    EditorToggleImportBox,
+    EditorImportDraftChanged(String),
+    EditorApplyImportJson,
     EgglogEdited(text_editor::Action),
     LoadEgglogSample(&'static str),
     RunEgglogRemote,
@@ -446,6 +487,9 @@ impl CockpitApp {
             cairn_depend_input: String::new(),
             cairn_validation: None,
             cairn_promote_form: CairnPromoteForm::default(),
+            graph_editor: GraphEditorState::new(EditorDomain::Lattice),
+            editor_import_open: false,
+            editor_import_draft: String::new(),
             egglog_editor,
             egglog_output: None,
         };
@@ -845,6 +889,10 @@ impl CockpitApp {
                         self.notice = Some("Cancelled.".to_owned());
                     } else if self.modules_drawer_open {
                         self.modules_drawer_open = false;
+                    } else if self.tab == CockpitTab::Editor
+                        && self.graph_editor.wiring_source().is_some()
+                    {
+                        self.graph_editor.cancel_wiring();
                     } else if !self.filter.is_empty() {
                         self.filter.clear();
                     }
@@ -860,7 +908,7 @@ impl CockpitApp {
                     && let Key::Character(ref ch) = key
                 {
                     match ch.as_str() {
-                        "1" | "2" | "3" | "4" | "5" | "6" => {
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" => {
                             if let Ok(idx) = ch.parse::<usize>()
                                 && let Some(target) = self.modules.tab_for_hotkey(idx)
                             {
@@ -872,8 +920,18 @@ impl CockpitApp {
                             return Task::none();
                         }
                         "r" | "R" => return self.update(Message::RefreshNow),
-                        "f" | "F" if self.tab != CockpitTab::Egglog => {
+                        "f" | "F"
+                            if !matches!(self.tab, CockpitTab::Egglog | CockpitTab::Editor) =>
+                        {
                             return text_input::focus(filter_input_id());
+                        }
+                        "z" if self.tab == CockpitTab::Editor => {
+                            let _ = self.graph_editor.undo();
+                            return Task::none();
+                        }
+                        "Z" | "y" | "Y" if self.tab == CockpitTab::Editor => {
+                            let _ = self.graph_editor.redo();
+                            return Task::none();
                         }
                         "d" | "D" => {
                             self.dark_mode = !self.dark_mode;
@@ -2454,6 +2512,235 @@ impl CockpitApp {
                 }
                 Task::none()
             }
+            Message::EditorSwitchDomain(domain) => {
+                self.graph_editor.switch_domain(domain);
+                Task::none()
+            }
+            Message::EditorAddNode(kind) => {
+                let title = format!(
+                    "{} {}",
+                    kind.label(),
+                    self.graph_editor.graph().node_count() + 1
+                );
+                let _ = self
+                    .graph_editor
+                    .add_node(kind, title, kind.default_detail());
+                Task::none()
+            }
+            Message::EditorSelectNode(node_id) => {
+                self.graph_editor.select_node(node_id, false);
+                Task::none()
+            }
+            Message::EditorClearSelection => {
+                self.graph_editor.clear_selection();
+                Task::none()
+            }
+            Message::EditorBeginDragNode(node_id) => {
+                self.graph_editor.select_node(node_id, false);
+                self.graph_editor.push_undo_checkpoint();
+                Task::none()
+            }
+            Message::EditorDragNode(node_id, x, y) => {
+                let _ = self.graph_editor.move_node_live(node_id, x, y);
+                Task::none()
+            }
+            Message::EditorStartWiring(port_id) => {
+                let _ = self.graph_editor.start_wiring(port_id);
+                Task::none()
+            }
+            Message::EditorCommitWiring(port_id) => {
+                let _ = self.graph_editor.commit_wiring(port_id);
+                Task::none()
+            }
+            Message::EditorCancelWiring => {
+                self.graph_editor.cancel_wiring();
+                Task::none()
+            }
+            Message::EditorDisconnectEdge(edge_id) => {
+                let _ = self.graph_editor.disconnect_edge(edge_id);
+                Task::none()
+            }
+            Message::EditorDeleteSelected => {
+                let _ = self.graph_editor.delete_selected();
+                Task::none()
+            }
+            Message::EditorSnapSelectedNode => {
+                if let Some(nid) = self.graph_editor.selected_node() {
+                    let _ = self.graph_editor.snap_node_to_grid(nid);
+                }
+                Task::none()
+            }
+            Message::EditorAutoLayout => {
+                self.graph_editor.run_auto_layout();
+                Task::none()
+            }
+            Message::EditorToggleLayoutDirection => {
+                self.graph_editor.toggle_layout_direction();
+                Task::none()
+            }
+            Message::EditorUndo => {
+                let _ = self.graph_editor.undo();
+                Task::none()
+            }
+            Message::EditorRedo => {
+                let _ = self.graph_editor.redo();
+                Task::none()
+            }
+            Message::EditorPan(dx, dy) => {
+                self.graph_editor.pan_by(dx, dy);
+                Task::none()
+            }
+            Message::EditorZoomSet(zoom) => {
+                self.graph_editor.set_zoom(zoom);
+                Task::none()
+            }
+            Message::EditorZoomDelta(delta) => {
+                let next = self.graph_editor.zoom + delta;
+                self.graph_editor.set_zoom(next);
+                Task::none()
+            }
+            Message::EditorFitView(w, h) => {
+                self.graph_editor.fit_to_viewport(w, h);
+                Task::none()
+            }
+            Message::EditorSelectedTitleChanged(title) => {
+                if let Some(nid) = self.graph_editor.selected_node() {
+                    let detail = self
+                        .graph_editor
+                        .meta(nid)
+                        .map_or_else(String::new, |m| m.detail.clone());
+                    let _ = self.graph_editor.update_node_properties(nid, title, detail);
+                }
+                Task::none()
+            }
+            Message::EditorSelectedDetailChanged(detail) => {
+                if let Some(nid) = self.graph_editor.selected_node() {
+                    let label = self
+                        .graph_editor
+                        .graph()
+                        .node(nid)
+                        .map_or_else(String::new, |n| n.label.clone());
+                    let _ = self.graph_editor.update_node_properties(nid, label, detail);
+                }
+                Task::none()
+            }
+            Message::EditorSelectedSlugChanged(slug) => {
+                if let Some(nid) = self.graph_editor.selected_node()
+                    && let Some(meta) = self.graph_editor.meta(nid).cloned()
+                {
+                    let _ = self.graph_editor.update_node_metadata(
+                        nid,
+                        slug,
+                        meta.profile,
+                        meta.timeout_ms,
+                    );
+                }
+                Task::none()
+            }
+            Message::EditorSelectedProfileChanged(profile) => {
+                if let Some(nid) = self.graph_editor.selected_node()
+                    && let Some(meta) = self.graph_editor.meta(nid).cloned()
+                {
+                    let _ = self.graph_editor.update_node_metadata(
+                        nid,
+                        meta.slug,
+                        profile,
+                        meta.timeout_ms,
+                    );
+                }
+                Task::none()
+            }
+            Message::EditorSelectedTimeoutChanged(raw) => {
+                if let Some(nid) = self.graph_editor.selected_node()
+                    && let Some(meta) = self.graph_editor.meta(nid).cloned()
+                    && let Ok(ms) = raw.trim().parse::<u64>()
+                {
+                    let _ =
+                        self.graph_editor
+                            .update_node_metadata(nid, meta.slug, meta.profile, ms);
+                }
+                Task::none()
+            }
+            Message::EditorLoadCairnProject(repo) => {
+                let summary = CairnProjectSummary::from_cockpit_snapshot(
+                    &repo,
+                    &self.snapshot.projects,
+                    &self.snapshot.cairn_changes,
+                    self.cairn_detail.as_ref(),
+                );
+                self.graph_editor.load_cairn_project_into(&summary);
+                Task::none()
+            }
+            Message::EditorSetExportFormat(fmt) => {
+                self.graph_editor.export_format = fmt;
+                Task::none()
+            }
+            Message::EditorCopyExport => {
+                let content = self.graph_editor.render_export_preview();
+                self.notice = Some(format!(
+                    "Copied {} export ({} bytes) to clipboard.",
+                    self.graph_editor.export_format.label(),
+                    content.len()
+                ));
+                clipboard::write(content)
+            }
+            Message::EditorSaveExport => {
+                let content = self.graph_editor.render_export_preview();
+                let xdg = std::env::var("XDG_STATE_HOME").ok();
+                let home = std::env::var("HOME").ok();
+                let Some(path) = resolve_export_file_path(
+                    xdg.as_deref(),
+                    home.as_deref(),
+                    &self.graph_editor.workflow_name,
+                    self.graph_editor.export_format,
+                ) else {
+                    self.notice = Some("Cannot resolve export directory ($HOME unset).".to_owned());
+                    return Task::none();
+                };
+                if let Some(parent) = path.parent()
+                    && let Err(err) = std::fs::create_dir_all(parent)
+                {
+                    self.notice = Some(format!("Failed to create export dir: {err}"));
+                    return Task::none();
+                }
+                match std::fs::write(&path, &content) {
+                    Ok(()) => {
+                        self.notice = Some(format!("Saved export to {}", path.display()));
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Failed to write export: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::EditorToggleImportBox => {
+                self.editor_import_open = !self.editor_import_open;
+                Task::none()
+            }
+            Message::EditorImportDraftChanged(draft) => {
+                self.editor_import_draft = draft;
+                Task::none()
+            }
+            Message::EditorApplyImportJson => {
+                let raw = self.editor_import_draft.trim();
+                let imported = match self.graph_editor.domain {
+                    EditorDomain::Lattice => GraphEditorState::import_lattice_json(raw),
+                    EditorDomain::Cairn => GraphEditorState::import_cairn_json(raw),
+                };
+                match imported {
+                    Ok(next) => {
+                        self.graph_editor = next;
+                        self.editor_import_open = false;
+                        self.editor_import_draft.clear();
+                        self.notice = Some("Imported graph JSON successfully.".to_owned());
+                    }
+                    Err(err) => {
+                        self.graph_editor.last_error = Some(err.clone());
+                        self.notice = Some(format!("Import failed: {err}"));
+                    }
+                }
+                Task::none()
+            }
             Message::EgglogEdited(action) => {
                 self.egglog_editor
                     .get_or_insert_with(|| text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW))
@@ -2580,6 +2867,9 @@ impl CockpitApp {
                 CockpitTab::Cairn => {
                     let counts = summarize_cairn_stages(&self.snapshot.cairn_changes);
                     format!("{}", counts.total_active)
+                }
+                CockpitTab::Editor => {
+                    format!("{}", self.graph_editor.graph().node_count())
                 }
                 CockpitTab::Egglog => "EGG".to_owned(),
             };
@@ -2835,7 +3125,7 @@ impl CockpitApp {
             );
         }
 
-        if self.tab != CockpitTab::Egglog {
+        if !matches!(self.tab, CockpitTab::Egglog | CockpitTab::Editor) {
             let mut filter_row = row![
                 text("FILTER")
                     .font(FONT_MONO)
@@ -2882,7 +3172,11 @@ impl CockpitApp {
 
         let body = views::render_active_view(self, p);
 
-        content = content.push(scrollable(body).height(Length::Fill));
+        if self.tab == CockpitTab::Editor {
+            content = content.push(container(body).width(Length::Fill).height(Length::Fill));
+        } else {
+            content = content.push(scrollable(body).height(Length::Fill));
+        }
 
         container(content.padding([20, 24]))
             .width(Length::Fill)

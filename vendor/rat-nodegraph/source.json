@@ -1,0 +1,11 @@
+{
+  "repo": "brittonr/rats",
+  "rev": "76e915ae47947f24eef79045055c8f0b03102df6",
+  "path": "subwayrat/crates/rat-nodegraph",
+  "modules": [
+    "model.rs",
+    "layout.rs",
+    "interaction.rs"
+  ],
+  "license": "MIT"
+}
