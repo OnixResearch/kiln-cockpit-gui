@@ -52,7 +52,7 @@ impl CockpitApp {
                 ("UNAVAILABLE", SignalTone::Danger)
             };
 
-            let is_cordoned = m.cordon_reason.is_some();
+            let is_paused = m.pause_reason.is_some();
             let mut header = row![
                 text(&m.name)
                     .font(FONT_MONO_BOLD)
@@ -72,12 +72,8 @@ impl CockpitApp {
                 };
                 header = header.push(signal_badge(p, drift_tone, drift_label));
             }
-            if is_cordoned {
-                header = header.push(signal_badge(
-                    p,
-                    SignalTone::Warning,
-                    "[CORDONED]".to_owned(),
-                ));
+            if is_paused {
+                header = header.push(signal_badge(p, SignalTone::Warning, "[PAUSED]".to_owned()));
             }
 
             let live_slot_override = self
@@ -97,18 +93,18 @@ impl CockpitApp {
                 .push(horizontal_space())
                 .push(
                     button(
-                        text(if is_cordoned { "UNCORDON" } else { "CORDON" })
+                        text(if is_paused { "RESUME" } else { "PAUSE" })
                             .font(FONT_MONO_BOLD)
                             .size(11)
                             .wrapping(text::Wrapping::None),
                     )
-                    .style(theme::action_button_style(p, is_cordoned))
+                    .style(theme::action_button_style(p, is_paused))
                     .padding([5, 11])
                     .on_press(Message::RequestMutation(
-                        PendingMutation::CordonMachine {
+                        PendingMutation::PauseMachine {
                             machine: m.name.clone(),
-                            cordon: !is_cordoned,
-                            reason: "kiln-cockpit-gui operator cordon".to_owned(),
+                            pause: !is_paused,
+                            reason: "kiln-cockpit-gui operator pause".to_owned(),
                         },
                     )),
                 )
@@ -220,9 +216,9 @@ impl CockpitApp {
                 }
             }
 
-            if let Some(reason) = &m.cordon_reason {
+            if let Some(reason) = &m.pause_reason {
                 item = item.push(
-                    text(format!("CORDON REASON: {reason}"))
+                    text(format!("PAUSE REASON: {reason}"))
                         .font(FONT_MONO)
                         .size(11)
                         .color(p.warning),

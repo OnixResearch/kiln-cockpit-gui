@@ -1329,27 +1329,23 @@ pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
     Err("SSE frame cap exceeded".to_owned())
 }
 
-pub fn cordon_machine(
-    base_url: &str,
-    machine: &str,
-    reason: &str,
-) -> Result<String, MutationError> {
+pub fn pause_machine(base_url: &str, machine: &str, reason: &str) -> Result<String, MutationError> {
     let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/machines/{machine}/cordon");
+    let url = format!("{base_url}{prefix}/machines/{machine}/pause");
     post_json(
         agent(),
         base_url,
         &url,
         &serde_json::json!({ "reason": reason }),
     )?;
-    Ok(format!("Cordoned host {machine}."))
+    Ok(format!("Paused host {machine}."))
 }
 
-pub fn uncordon_machine(base_url: &str, machine: &str) -> Result<String, MutationError> {
+pub fn resume_machine(base_url: &str, machine: &str) -> Result<String, MutationError> {
     let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/machines/{machine}/uncordon");
+    let url = format!("{base_url}{prefix}/machines/{machine}/resume");
     post_json(agent(), base_url, &url, &serde_json::json!({}))?;
-    Ok(format!("Uncordoned host {machine}."))
+    Ok(format!("Resumed host {machine}."))
 }
 
 pub fn force_clear_finalizer(
@@ -1472,15 +1468,15 @@ pub fn execute_mutation_for_connection(
                 format!("Undrained host {machine}.")
             },
         ),
-        PendingMutation::CordonMachine {
+        PendingMutation::PauseMachine {
             machine,
-            cordon,
+            pause,
             reason,
         } => {
-            let msg = if *cordon {
-                cordon_machine(base_url, machine, reason)?
+            let msg = if *pause {
+                pause_machine(base_url, machine, reason)?
             } else {
-                uncordon_machine(base_url, machine)?
+                resume_machine(base_url, machine)?
             };
             return Ok(MutationOutcome::text(msg));
         }

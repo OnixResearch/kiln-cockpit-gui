@@ -768,7 +768,7 @@ pub struct MachineRow {
     pub drift_detail: Option<String>,
     #[serde(default)]
     pub conditions: Vec<MachineConditionSummary>,
-    pub cordon_reason: Option<String>,
+    pub pause_reason: Option<String>,
     pub taint_count: usize,
 }
 
@@ -1829,9 +1829,9 @@ pub enum PendingMutation {
         machine: String,
         draining: bool,
     },
-    CordonMachine {
+    PauseMachine {
         machine: String,
-        cordon: bool,
+        pause: bool,
         reason: String,
     },
     DispatchPause {
@@ -2054,13 +2054,13 @@ impl PendingMutation {
                     format!("UNDRAIN host '{machine}' (re-admits dispatches)?")
                 }
             }
-            Self::CordonMachine {
-                machine, cordon, ..
+            Self::PauseMachine {
+                machine, pause, ..
             } => {
-                if *cordon {
-                    format!("CORDON host '{machine}' (blocks new scheduling; checks FDB quorum)?")
+                if *pause {
+                    format!("PAUSE host '{machine}' (blocks new scheduling; checks FDB quorum)?")
                 } else {
-                    format!("UNCORDON host '{machine}' (re-admits scheduling if not degraded)?")
+                    format!("RESUME host '{machine}' (re-admits scheduling if not degraded)?")
                 }
             }
             Self::DispatchPause { pause } => {
@@ -4661,7 +4661,7 @@ pub fn format_machine_conditions_summary(conditions: &[MachineConditionSummary])
         .join(", ")
 }
 
-/// Returns `true` when `filter` matches any machine field, drift detail, cordon, or condition.
+/// Returns `true` when `filter` matches any machine field, drift detail, pause, or condition.
 #[must_use]
 pub fn machine_matches_filter(m: &MachineRow, filter: &str) -> bool {
     matches_filter(filter, &m.name)
@@ -4672,7 +4672,7 @@ pub fn machine_matches_filter(m: &MachineRow, filter: &str) -> bool {
         || m.drift_detail
             .as_deref()
             .is_some_and(|d| matches_filter(filter, d))
-        || m.cordon_reason
+        || m.pause_reason
             .as_deref()
             .is_some_and(|r| matches_filter(filter, r))
         || m.conditions.iter().any(|c| {
@@ -4704,7 +4704,7 @@ fn machine_rows_from_snapshots(
                 drift_state: s.drift_state,
                 drift_detail: None,
                 conditions: Vec::new(),
-                cordon_reason: s.cordon_reason,
+                pause_reason: s.pause_reason,
                 taint_count: s.taint_count,
             }
         })
@@ -4800,17 +4800,17 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
     }
 
     if let Some(scheduling) = value.get("scheduling") {
-        let cordons = scheduling.get("cordons").and_then(Value::as_object);
+        let pauses = scheduling.get("pauses").and_then(Value::as_object);
         let taints = scheduling.get("taints").and_then(Value::as_object);
         for m in &mut machines {
-            if m.cordon_reason.is_none()
-                && let Some(reason) = cordons
+            if m.pause_reason.is_none()
+                && let Some(reason) = pauses
                     .and_then(|map| map.get(&m.name))
-                    .and_then(|c| c.get("Cordoned"))
+                    .and_then(|c| c.get("Paused"))
                     .and_then(|c| c.get("reason"))
                     .and_then(Value::as_str)
             {
-                m.cordon_reason = Some(reason.to_owned());
+                m.pause_reason = Some(reason.to_owned());
             }
             if m.taint_count == 0
                 && let Some(count) = taints
@@ -5167,11 +5167,11 @@ fn apply_machine_scheduling_delta(
         .find(|m| m.name == ev.key)
         .ok_or_else(|| format!("unknown machine '{}' in scheduling delta", ev.key))?;
     if val.as_str() == Some("Active") {
-        machine.cordon_reason = None;
+        machine.pause_reason = None;
         return Ok(());
     }
-    if let Some(reason) = val.pointer("/Cordoned/reason").and_then(Value::as_str) {
-        machine.cordon_reason = Some(clean_inline_text(reason));
+    if let Some(reason) = val.pointer("/Paused/reason").and_then(Value::as_str) {
+        machine.pause_reason = Some(clean_inline_text(reason));
         return Ok(());
     }
     if let Some(taints) = val.as_array() {
@@ -7518,8 +7518,8 @@ pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
             m.health.as_str()
         };
         let drift = m.drift_state.as_deref().unwrap_or("unknown");
-        let cordon = if m.cordon_reason.is_some() {
-            " [CORDONED]"
+        let pause = if m.pause_reason.is_some() {
+            " [PAUSED]"
         } else {
             ""
         };
@@ -7535,7 +7535,7 @@ pub fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
             format!(" · cond[{cond_summary}]")
         };
         out.push_str(&format!(
-            "  - {:<18} {:<11} [{drift}]{cordon} taints={} {pressure} (slots {}/{}){cond_suffix}\n",
+            "  - {:<18} {:<11} [{drift}]{pause} taints={} {pressure} (slots {}/{}){cond_suffix}\n",
             m.name, state, m.taint_count, m.free_slots, m.cap_slots
         ));
     }
@@ -10875,7 +10875,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_unified_snapshot_drift_cordon_taints_slots_and_finalizers() {
+    fn parses_unified_snapshot_drift_pause_taints_slots_and_finalizers() {
         let raw = r#"{
             "head_rv": 42,
             "machines": {
@@ -10886,7 +10886,7 @@ mod tests {
                         "draining": true,
                         "pressure": { "cpu_permille": 350, "memory_permille": 610, "overloaded": false },
                         "slots": { "omp": { "free": 1, "capacity": 4 } },
-                        "cordon": { "Cordoned": { "reason": "deploying kernel", "since_ms": 1, "drain_deadline_ms": 2 } },
+                        "pause": { "Paused": { "reason": "deploying kernel", "since_ms": 1, "drain_deadline_ms": 2 } },
                         "taints": [{ "key": "gpu", "value": "rocm", "effect": "NoSchedule" }]
                     },
                     {
@@ -10940,7 +10940,7 @@ mod tests {
         };
         assert_eq!(aspen3.name, "aspen3");
         assert_eq!(aspen3.drift_state.as_deref(), Some("drifted"));
-        assert_eq!(aspen3.cordon_reason.as_deref(), Some("deploying kernel"));
+        assert_eq!(aspen3.pause_reason.as_deref(), Some("deploying kernel"));
         assert_eq!(aspen3.taint_count, 1);
         assert_eq!(aspen3.free_slots, 1);
         assert_eq!(aspen3.cap_slots, 4);
@@ -10949,7 +10949,7 @@ mod tests {
             return;
         };
         assert_eq!(aspen1.drift_state.as_deref(), Some("in_sync"));
-        assert_eq!(aspen1.cordon_reason, None);
+        assert_eq!(aspen1.pause_reason, None);
         assert_eq!(aspen1.taint_count, 0);
 
         let Some(fin) = snap.finalizers.first() else {
@@ -10961,12 +10961,12 @@ mod tests {
         assert_eq!(fin.stuck_key.as_deref(), Some("worktree_pruned"));
         assert_eq!(fin.last_error.as_deref(), Some("dirty tree"));
 
-        let cordon_msg = PendingMutation::CordonMachine {
+        let pause_msg = PendingMutation::PauseMachine {
             machine: "aspen3".to_owned(),
-            cordon: true,
+            pause: true,
             reason: "maintenance".to_owned(),
         };
-        assert!(cordon_msg.summary().contains("CORDON host 'aspen3'"));
+        assert!(pause_msg.summary().contains("PAUSE host 'aspen3'"));
     }
 
     #[test]
@@ -11973,7 +11973,7 @@ mod tests {
         assert_eq!(snap.head_rv, 14);
         assert_eq!(snap.observed_at_ms, 2_000);
 
-        // 2. Multi-resource incremental delta batch: claim add + cordon + drift/conditions + finalizer.
+        // 2. Multi-resource incremental delta batch: claim add + pause + drift/conditions + finalizer.
         let claim_payload = serde_json::json!({
             "identity": "clm-1",
             "scope": { "target": { "repository": "onixresearch/kiln" } },
@@ -11982,8 +11982,8 @@ mod tests {
             "purpose": "verify watch"
         })
         .to_string();
-        let cordon_payload = serde_json::json!({
-            "Cordoned": { "reason": "kernel deploy", "since_ms": 1, "drain_deadline_ms": 2 }
+        let pause_payload = serde_json::json!({
+            "Paused": { "reason": "kernel deploy", "since_ms": 1, "drain_deadline_ms": 2 }
         })
         .to_string();
         let drift_payload = serde_json::json!({
@@ -12013,7 +12013,7 @@ mod tests {
             "head_rv": 18,
             "events": [
                 { "rv": 15, "kind": "added", "resource": "claim", "key": "clm-1", "payload_json": claim_payload },
-                { "rv": 16, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": cordon_payload },
+                { "rv": 16, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": pause_payload },
                 { "rv": 17, "kind": "modified", "resource": "machine_drift", "key": "aspen3", "payload_json": drift_payload },
                 { "rv": 18, "kind": "added", "resource": "finalizer", "key": "att-9", "payload_json": fin_payload }
             ],
@@ -12041,7 +12041,7 @@ mod tests {
         assert_eq!(
             snap.machines
                 .first()
-                .and_then(|m| m.cordon_reason.as_deref()),
+                .and_then(|m| m.pause_reason.as_deref()),
             Some("kernel deploy")
         );
         assert_eq!(
@@ -12061,7 +12061,7 @@ mod tests {
             Some(&vec!["worktree_pruned".to_owned()])
         );
 
-        // 3. Delete claim + uncordon + force-clear finalizer terminal transition in-place.
+        // 3. Delete claim + resume + force-clear finalizer terminal transition in-place.
         let terminal_fin = serde_json::json!({
             "phase": {
                 "phase": "terminal",
@@ -12098,7 +12098,7 @@ mod tests {
         assert_eq!(
             snap.machines
                 .first()
-                .and_then(|m| m.cordon_reason.as_deref()),
+                .and_then(|m| m.pause_reason.as_deref()),
             None
         );
         assert!(!snap.finalizer_pending_keys.contains_key("att-9"));
