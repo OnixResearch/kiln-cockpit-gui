@@ -5,49 +5,62 @@
 //! - Demand-driven 60 FPS gauge interpolation (`window::frames()` runs ONLY
 //!   while telemetry gauges are actively easing, dropping to 0% idle CPU at rest).
 //! - Minimal NASA-1975 visual design: hairline dividers, tight spacing, zero
-//!   unnecessary nested chrome, full keyboard steering (`Ctrl+1..5`, `Ctrl+F`,
+//!   unnecessary nested chrome, full keyboard steering (`Ctrl+1..6`, `Ctrl+F`,
 //!   `Ctrl+R`, `Ctrl+D`, `Esc`).
 
 mod client;
 mod core;
+mod rio_terminal;
 mod theme;
 
 use std::time::{Duration, Instant};
 
+use iced::clipboard;
 use iced::font::{Family, Style as FontStyle, Weight};
 use iced::futures::channel::oneshot;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
-    Space, button, column, container, horizontal_rule, horizontal_space, progress_bar, rich_text,
-    row, scrollable, span, text, text_editor, text_input, vertical_rule,
+    Space, button, canvas, column, container, horizontal_rule, horizontal_space, progress_bar, row,
+    scrollable, text, text_editor, text_input, vertical_rule,
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, window};
 
 use crate::client::{MutationOutcome, PaneCaptureResult, WatchStepOutcome};
 use crate::core::{
-    AnsiRgb, AutoscaleDecisionView, CATPPUCCIN_MOCHA_TEXT, COCKPIT_TABS, CockpitSnapshot,
-    CockpitTab, ComputeScaleInput, DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS,
+    AutoscaleDecisionView, COCKPIT_TABS, CairnArtifactTab, CairnChangeDetailView, CairnCreateForm,
+    CairnPromoteForm, CairnStageFilter, CairnValidationResultView, CockpitSnapshot, CockpitTab,
+    ComputeScaleInput, DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS,
     DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_AUTOSCALE_PROVIDER,
-    DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
-    DeltaApplyOutcome, GaugeAnimator, LivePolicyView, MAX_MACHINE_SLOT_CAP, PendingMutation,
-    RemediationPreview, SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS,
-    abbreviate_id, active_attempt_count, apply_watch_batch, build_compute_scale_payload,
-    build_panes_view_model, check_freshness, classify_attempt_phase_tone, classify_egglog_output,
+    DEFAULT_CAIRN_ARCHIVE_REASON, DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
+    DEFAULT_CAIRN_PROMOTE_PRIORITY, DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL,
+    DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DEFAULT_WORK_CANCEL_REASON, DeltaApplyOutcome,
+    GaugeAnimator, LivePolicyView, MAX_MACHINE_SLOT_CAP, MAX_TOP_CAIRN_REPOS, MAX_TOP_WORK_REPOS,
+    MAX_WORK_PRIORITY, PendingMutation, ProjectEnrollForm, RemediationPreview, SAMPLE_EGGLOG_MERGE,
+    SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, WORK_PAGE_SIZE, WorkAdmitForm, WorkSortMode,
+    WorkStatusFilter, abbreviate_id, active_attempt_count, apply_watch_batch,
+    build_compute_scale_payload, build_panes_view_model, check_freshness,
+    classify_attempt_phase_tone, classify_cairn_stage_tone, classify_egglog_output,
     classify_herdr_pane_badge, classify_merge_train_status_tone, classify_work_badge,
-    condition_signal_tone, finalizer_clearable_keys, format_condition_badge_label,
-    format_endpoint_label, format_herdr_pane_subtitle, format_machine_conditions_summary,
-    format_plain_snapshot, format_work_secondary_meta, machine_matches_filter, matches_filter,
-    merge_train_entry_matches_filter, normalize_attempt_prompt, normalize_force_clear_reason,
-    parse_ansi_styled_lines, summarize_work_queue, tab_label, verify_egglog_offline,
-    work_matches_filter, work_meta_key,
+    condition_signal_tone, filter_and_sort_work, filter_cairn_changes, finalizer_clearable_keys,
+    format_condition_badge_label, format_endpoint_label, format_herdr_pane_subtitle,
+    format_machine_conditions_summary, format_plain_snapshot, format_work_secondary_meta,
+    machine_matches_filter, matches_filter, merge_train_entry_matches_filter,
+    normalize_attempt_prompt, normalize_force_clear_reason, pane_meta_key, project_matches_filter,
+    summarize_cairn_repos, summarize_cairn_stages, summarize_work_queue, summarize_work_repos,
+    tab_label, validate_cairn_create_form, validate_cairn_promote_inputs,
+    validate_project_enroll_form, validate_work_admit_form, verify_egglog_offline, work_meta_key,
 };
+use crate::rio_terminal::{HcRioSession, HcTransportKind, RioTerminalAction, RioTerminalCanvas};
 use crate::theme::{
     BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED, SignalTone,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PANE_CAPTURE_POLL_INTERVAL: Duration = Duration::from_secs(3);
-const TERMINAL_CAPTURE_VIEW_LINES: usize = 200;
+const RIO_PTY_POLL_INTERVAL: Duration = Duration::from_millis(33);
+const RIO_VIEWPORT_HEIGHT: f32 = 460.0;
+const RIO_DEFAULT_COLS: u16 = 110;
+const RIO_DEFAULT_ROWS: u16 = 25;
 /// Run a full snapshot refresh every N poll ticks (~10s) so live telemetry gauges,
 /// panes, attempts, dispatch state, tokens, and approvals stay fresh alongside
 /// 2-second incremental `/v1/watch` control-plane deltas.
@@ -88,15 +101,6 @@ const FONT_SANS_SEMI: Font = Font {
     ..Font::DEFAULT
 };
 
-fn ansi_rgb_to_color(rgb: AnsiRgb, dim: bool) -> Color {
-    Color {
-        r: f32::from(rgb.r) / 255.0,
-        g: f32::from(rgb.g) / 255.0,
-        b: f32::from(rgb.b) / 255.0,
-        a: if dim { 0.62 } else { 1.0 },
-    }
-}
-
 fn filter_input_id() -> text_input::Id {
     text_input::Id::new("cockpit-filter-input")
 }
@@ -135,7 +139,7 @@ fn main() -> iced::Result {
                 println!(
                     "usage: kiln-cockpit-gui [--url URL] [--once]\n\n\
                      Minimal 60 FPS native iced desktop Steering Cockpit for Kiln Factory.\n\
-                     Shortcuts: Ctrl+1..5 tabs, Ctrl+F filter, Ctrl+R refresh, Ctrl+D theme, Esc cancel."
+                     Shortcuts: Ctrl+1..6 tabs, Ctrl+F filter, Ctrl+R refresh, Ctrl+D theme, Esc cancel."
                 );
                 return Ok(());
             }
@@ -180,13 +184,40 @@ struct CockpitApp {
     pending: Option<PendingMutation>,
     notice: Option<String>,
     loading: bool,
-    pane_capture: Option<PaneCaptureResult>,
+    rio_session: Option<HcRioSession>,
+    rio_focused: bool,
+    rio_interactive: bool,
+    rio_quick_send: String,
+    rio_cols: u16,
+    rio_rows: u16,
     pane_capture_live: bool,
     pane_capture_inflight: bool,
     capture_in_flight: Option<(String, String)>,
+    work_status_filter: WorkStatusFilter,
+    work_repo_filter: Option<String>,
+    work_sort_mode: WorkSortMode,
+    work_show_admit_form: bool,
+    work_admit_form: WorkAdmitForm,
+    work_inspected_key: Option<String>,
+    work_show_all: bool,
     remediation_preview: Option<RemediationPreview>,
     live_policy: Option<LivePolicyView>,
     autoscale_decision: Option<AutoscaleDecisionView>,
+    project_show_enroll_form: bool,
+    project_enroll_form: ProjectEnrollForm,
+    project_slug_edited: bool,
+    cairn_stage_filter: CairnStageFilter,
+    cairn_repo_filter: Option<String>,
+    cairn_show_create_form: bool,
+    cairn_create_form: CairnCreateForm,
+    cairn_inspected: Option<(String, String, bool)>,
+    cairn_detail: Option<CairnChangeDetailView>,
+    cairn_detail_loading: bool,
+    cairn_artifact_tab: CairnArtifactTab,
+    cairn_artifact_editor: text_editor::Content,
+    cairn_depend_input: String,
+    cairn_validation: Option<CairnValidationResultView>,
+    cairn_promote_form: CairnPromoteForm,
     egglog_editor: text_editor::Content,
     egglog_output: Option<String>,
 }
@@ -216,11 +247,64 @@ enum Message {
     RemediationPreviewed(u64, Result<RemediationPreview, String>),
     PlanComputeScale,
     ComputeScalePlanned(u64, Result<AutoscaleDecisionView, String>),
-    CapturePane(String, String),
+    OpenRioPane(String, String),
+    RioPtyTick,
+    RioAction(RioTerminalAction),
+    ToggleRioMode,
+    RioQuickSendChanged(String),
+    RioQuickSendSubmit,
+    RioSendCtrlC,
+    RioSendEsc,
+    RioInterruptPane,
+    RioClipboardLoaded(Option<String>),
+    RioWindowOpFinished(u64, Result<String, String>),
+    DetachRio,
     CapturePollTick,
     TogglePaneCaptureLive,
     PaneCaptured(u64, bool, Result<PaneCaptureResult, String>),
-    ClearPaneCapture,
+    SetWorkStatusFilter(WorkStatusFilter),
+    ToggleWorkRepoFilter(Option<String>),
+    CycleWorkSortMode,
+    ToggleWorkAdmitForm,
+    WorkAdmitRepoChanged(String),
+    WorkAdmitTitleChanged(String),
+    WorkAdmitOutcomeChanged(String),
+    WorkAdmitPathsChanged(String),
+    WorkAdmitPriorityChanged(String),
+    WorkAdmitBudgetChanged(String),
+    ToggleWorkAdmitInteractive,
+    SubmitWorkAdmit,
+    ToggleInspectWork(String),
+    ToggleWorkShowAll,
+    ToggleProjectEnrollForm,
+    ProjectEnrollRepoChanged(String),
+    ProjectEnrollSlugChanged(String),
+    ProjectEnrollCheckoutChanged(String),
+    ToggleProjectEnrollMode,
+    SubmitProjectEnroll,
+    SetCairnStageFilter(CairnStageFilter),
+    ToggleCairnRepoFilter(Option<String>),
+    ToggleCairnCreateForm,
+    CairnCreateRepoChanged(String),
+    CairnCreateIdChanged(String),
+    CairnCreateRequestChanged(String),
+    CairnCreateDomainChanged(String),
+    SubmitCairnCreate,
+    InspectCairnChange(String, String, bool),
+    CloseCairnInspector,
+    CairnDetailLoaded(u64, String, String, Result<CairnChangeDetailView, String>),
+    SelectCairnArtifactTab(CairnArtifactTab),
+    CairnArtifactEdited(text_editor::Action),
+    SaveCairnArtifact,
+    CairnDependInputChanged(String),
+    AddCairnDependency,
+    ValidateCairnNow(String, String),
+    CairnValidatedNow(u64, Result<MutationOutcome, String>),
+    CairnPromotePriorityChanged(String),
+    CairnPromoteBudgetChanged(String),
+    CairnPromotePathsChanged(String),
+    ToggleCairnPromoteInteractive,
+    SubmitCairnPromote,
     EgglogEdited(text_editor::Action),
     LoadEgglogSample(&'static str),
     RunEgglogRemote,
@@ -256,13 +340,40 @@ impl CockpitApp {
             pending: None,
             notice: None,
             loading: true,
-            pane_capture: None,
+            rio_session: None,
+            rio_focused: false,
+            rio_interactive: false,
+            rio_quick_send: String::new(),
+            rio_cols: RIO_DEFAULT_COLS,
+            rio_rows: RIO_DEFAULT_ROWS,
             pane_capture_live: true,
             pane_capture_inflight: false,
             capture_in_flight: None,
+            work_status_filter: WorkStatusFilter::All,
+            work_repo_filter: None,
+            work_sort_mode: WorkSortMode::Priority,
+            work_show_admit_form: false,
+            work_admit_form: WorkAdmitForm::default(),
+            work_inspected_key: None,
+            work_show_all: false,
             remediation_preview: None,
             live_policy: None,
             autoscale_decision: None,
+            project_show_enroll_form: false,
+            project_enroll_form: ProjectEnrollForm::default(),
+            project_slug_edited: false,
+            cairn_stage_filter: CairnStageFilter::All,
+            cairn_repo_filter: None,
+            cairn_show_create_form: false,
+            cairn_create_form: CairnCreateForm::default(),
+            cairn_inspected: None,
+            cairn_detail: None,
+            cairn_detail_loading: false,
+            cairn_artifact_tab: CairnArtifactTab::Proposal,
+            cairn_artifact_editor: text_editor::Content::new(),
+            cairn_depend_input: String::new(),
+            cairn_validation: None,
+            cairn_promote_form: CairnPromoteForm::default(),
             egglog_editor: text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW),
             egglog_output: None,
         };
@@ -285,6 +396,13 @@ impl CockpitApp {
         (app, initial_task)
     }
 
+    fn detach_rio_session(&mut self) {
+        self.rio_session = None;
+        self.rio_focused = false;
+        self.pane_capture_inflight = false;
+        self.capture_in_flight = None;
+    }
+
     fn title(&self) -> String {
         format!("Kiln — {} ({})", tab_label(self.tab), self.url)
     }
@@ -298,12 +416,24 @@ impl CockpitApp {
             iced::time::every(POLL_INTERVAL).map(|_| Message::Tick),
             keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers))),
         ];
-        // Live Herdr ANSI capture polling: runs ONLY while View 2 has an open capture
-        // and the operator hasn't paused live auto-refresh.
-        if self.tab == CockpitTab::Panes && self.pane_capture.is_some() && self.pane_capture_live {
-            subs.push(
-                iced::time::every(PANE_CAPTURE_POLL_INTERVAL).map(|_| Message::CapturePollTick),
-            );
+        if self.tab == CockpitTab::Panes
+            && let Some(session) = &self.rio_session
+        {
+            match session.transport {
+                HcTransportKind::LivePty => {
+                    // ~30-60 FPS PTY reader drain ONLY while a live Rio session is attached.
+                    subs.push(
+                        iced::time::every(RIO_PTY_POLL_INTERVAL).map(|_| Message::RioPtyTick),
+                    );
+                }
+                HcTransportKind::HttpSnapshot if self.pane_capture_live => {
+                    subs.push(
+                        iced::time::every(PANE_CAPTURE_POLL_INTERVAL)
+                            .map(|_| Message::CapturePollTick),
+                    );
+                }
+                HcTransportKind::HttpSnapshot => {}
+            }
         }
         // Demand-driven 60 FPS frame stream: active ONLY while gauges are easing;
         // completely dormant (0% idle CPU) once settled!
@@ -487,6 +617,9 @@ impl CockpitApp {
                 }
             }
             Message::KeyPressed(key, modifiers) => {
+                if self.tab == CockpitTab::Panes && self.rio_interactive && self.rio_focused {
+                    return Task::none();
+                }
                 if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
                     if self.pending.is_some() {
                         self.pending = None;
@@ -500,26 +633,12 @@ impl CockpitApp {
                     && let Key::Character(ref ch) = key
                 {
                     match ch.as_str() {
-                        "1" => {
-                            self.tab = CockpitTab::Machines;
-                            return Task::none();
-                        }
-                        "2" => {
-                            self.tab = CockpitTab::Claims;
-                            return Task::none();
-                        }
-                        "3" => {
-                            self.tab = CockpitTab::Work;
-                            return Task::none();
-                        }
-                        "4" => {
-                            self.tab = CockpitTab::Panes;
-                            return Task::none();
-                        }
-                        "5" => {
-                            self.tab = CockpitTab::Egglog;
-                            return Task::none();
-                        }
+                        "1" => return self.update(Message::SelectTab(CockpitTab::Machines)),
+                        "2" => return self.update(Message::SelectTab(CockpitTab::Claims)),
+                        "3" => return self.update(Message::SelectTab(CockpitTab::Work)),
+                        "4" => return self.update(Message::SelectTab(CockpitTab::Panes)),
+                        "5" => return self.update(Message::SelectTab(CockpitTab::Cairn)),
+                        "6" => return self.update(Message::SelectTab(CockpitTab::Egglog)),
                         "r" | "R" => return self.update(Message::RefreshNow),
                         "f" | "F" if self.tab != CockpitTab::Egglog => {
                             return text_input::focus(filter_input_id());
@@ -534,7 +653,17 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SelectTab(tab) => {
+                if tab != CockpitTab::Panes {
+                    self.detach_rio_session();
+                }
                 self.tab = tab;
+                if tab == CockpitTab::Cairn
+                    && self.snapshot.projects.is_empty()
+                    && self.snapshot.cairn_changes.is_empty()
+                    && !self.loading
+                {
+                    return self.update(Message::RefreshNow);
+                }
                 Task::none()
             }
             Message::SwitchEndpoint(next_url) => {
@@ -544,9 +673,12 @@ impl CockpitApp {
                 self.url = next_url;
                 self.pending = None;
                 self.notice = None;
-                self.pane_capture = None;
-                self.pane_capture_inflight = false;
-                self.capture_in_flight = None;
+                self.detach_rio_session();
+                self.work_inspected_key = None;
+                self.cairn_inspected = None;
+                self.cairn_detail = None;
+                self.cairn_detail_loading = false;
+                self.cairn_validation = None;
                 self.remediation_preview = None;
                 self.live_policy = None;
                 self.autoscale_decision = None;
@@ -638,19 +770,54 @@ impl CockpitApp {
                 }
                 match res {
                     Ok(outcome) => {
-                        self.notice = Some(outcome.message);
+                        self.notice = Some(outcome.message.clone());
                         if let Some(policy) = outcome.live_policy {
                             self.live_policy = Some(policy);
                         }
                         if let Some(decision) = outcome.autoscale_decision {
                             self.autoscale_decision = Some(decision);
                         }
+                        if let Some(validation) = outcome.cairn_validation {
+                            self.cairn_validation = Some(validation);
+                        }
+                        if outcome.message.starts_with("Archived Cairn change")
+                            && let Some((_, _, archived)) = &mut self.cairn_inspected
+                        {
+                            *archived = true;
+                        }
                         self.loading = true;
                         let url = self.url.clone();
-                        off_thread_task(
+                        let mut tasks = vec![off_thread_task(
                             move || Box::new(client::fetch_snapshot(&url)),
                             move |snap| Message::SnapshotLoaded(ep_gen, snap),
-                        )
+                        )];
+                        if let Some((repo, change_id, archived)) = &self.cairn_inspected {
+                            let detail_url = self.url.clone();
+                            let detail_repo = repo.clone();
+                            let detail_id = change_id.clone();
+                            let map_repo = repo.clone();
+                            let map_id = change_id.clone();
+                            let detail_arch = *archived;
+                            tasks.push(off_thread_task(
+                                move || {
+                                    client::fetch_cairn_detail(
+                                        &detail_url,
+                                        &detail_repo,
+                                        &detail_id,
+                                        detail_arch,
+                                    )
+                                },
+                                move |r| {
+                                    Message::CairnDetailLoaded(
+                                        ep_gen,
+                                        map_repo.clone(),
+                                        map_id.clone(),
+                                        r,
+                                    )
+                                },
+                            ));
+                        }
+                        Task::batch(tasks)
                     }
                     Err(err) => {
                         self.notice = Some(format!("Action failed: {err}"));
@@ -739,16 +906,325 @@ impl CockpitApp {
                 }
                 Task::none()
             }
-            Message::CapturePane(machine, pane_id) => {
+            Message::OpenRioPane(machine, pane_id) => {
+                let terminal_id = self
+                    .snapshot
+                    .pane_meta
+                    .get(&pane_meta_key(&machine, &pane_id))
+                    .and_then(|m| m.terminal_id.clone());
+                let session = HcRioSession::attach(
+                    &machine,
+                    &pane_id,
+                    terminal_id.as_deref(),
+                    self.rio_interactive,
+                    self.rio_cols,
+                    self.rio_rows,
+                );
+                let needs_http = session.transport == HcTransportKind::HttpSnapshot
+                    || session.needs_http_fallback;
+                let target = session.target_address.clone();
+                self.rio_focused = self.rio_interactive;
+                self.rio_session = Some(session);
+
+                if needs_http {
+                    let url = self.url.clone();
+                    let ep_gen = self.endpoint_gen;
+                    self.pane_capture_inflight = true;
+                    self.capture_in_flight = Some((machine.clone(), pane_id.clone()));
+                    self.notice = Some(format!("Rio HTTP capture {machine}:{pane_id}..."));
+                    off_thread_task(
+                        move || client::capture_pane(&url, &machine, &pane_id),
+                        move |res| Message::PaneCaptured(ep_gen, false, res),
+                    )
+                } else {
+                    self.pane_capture_inflight = false;
+                    self.capture_in_flight = None;
+                    self.notice = Some(format!(
+                        "Attached Rio {} to {target}",
+                        if self.rio_interactive {
+                            "INTERACTIVE"
+                        } else {
+                            "OBSERVE"
+                        }
+                    ));
+                    Task::none()
+                }
+            }
+            Message::RioPtyTick => {
+                let mut trigger_http_fallback: Option<(String, String)> = None;
+                if let Some(session) = &mut self.rio_session {
+                    session.drain_pty_events();
+                    if session.needs_http_fallback && !self.pane_capture_inflight {
+                        session.needs_http_fallback = false;
+                        trigger_http_fallback =
+                            Some((session.machine.clone(), session.pane_id.clone()));
+                    }
+                }
+                if let Some((machine, pane_id)) = trigger_http_fallback {
+                    let url = self.url.clone();
+                    let ep_gen = self.endpoint_gen;
+                    self.pane_capture_inflight = true;
+                    self.capture_in_flight = Some((machine.clone(), pane_id.clone()));
+                    return off_thread_task(
+                        move || client::capture_pane(&url, &machine, &pane_id),
+                        move |res| Message::PaneCaptured(ep_gen, true, res),
+                    );
+                }
+                Task::none()
+            }
+            Message::RioAction(action) => match action {
+                RioTerminalAction::FocusChanged(focused) => {
+                    self.rio_focused = focused;
+                    Task::none()
+                }
+                RioTerminalAction::Resized { cols, rows } => {
+                    self.rio_cols = cols;
+                    self.rio_rows = rows;
+                    if let Some(session) = &mut self.rio_session {
+                        session.resize(cols, rows);
+                    }
+                    Task::none()
+                }
+                RioTerminalAction::ScrollLines(delta) => {
+                    if let Some(session) = &mut self.rio_session {
+                        session.scroll(delta);
+                    }
+                    Task::none()
+                }
+                RioTerminalAction::PasteRequested => {
+                    clipboard::read().map(Message::RioClipboardLoaded)
+                }
+                RioTerminalAction::KeyInput(bytes) => {
+                    let Some(session) = &mut self.rio_session else {
+                        return Task::none();
+                    };
+                    if !self.rio_interactive {
+                        return Task::none();
+                    }
+                    if session.transport == HcTransportKind::LivePty {
+                        if let Err(err) = session.write_pty_bytes(&bytes) {
+                            self.notice = Some(err);
+                        }
+                        return Task::none();
+                    }
+                    // HTTP snapshot fallback interactive key forwarding.
+                    let url = self.url.clone();
+                    let ep_gen = self.endpoint_gen;
+                    let machine = session.machine.clone();
+                    let pane_id = session.pane_id.clone();
+                    if bytes == b"\x03" {
+                        let mutation = PendingMutation::InterruptWindow { machine, pane_id };
+                        return off_thread_task(
+                            move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                            move |res| Message::RioWindowOpFinished(ep_gen, res),
+                        );
+                    }
+                    let key_name = match bytes.as_slice() {
+                        b"\r" | b"\n" => Some("Enter".to_owned()),
+                        b"\x7f" | b"\x08" => Some("BSpace".to_owned()),
+                        b"\t" => Some("Tab".to_owned()),
+                        b"\x1b" => Some("Escape".to_owned()),
+                        b"\x1b[A" => Some("Up".to_owned()),
+                        b"\x1b[B" => Some("Down".to_owned()),
+                        b"\x1b[C" => Some("Right".to_owned()),
+                        b"\x1b[D" => Some("Left".to_owned()),
+                        b"\x1b[H" => Some("Home".to_owned()),
+                        b"\x1b[F" => Some("End".to_owned()),
+                        b"\x1b[5~" => Some("PPage".to_owned()),
+                        b"\x1b[6~" => Some("NPage".to_owned()),
+                        _ => None,
+                    };
+                    if let Some(k) = key_name {
+                        let mutation = PendingMutation::SendWindowKeys {
+                            machine,
+                            pane_id,
+                            keys: vec![k],
+                        };
+                        return off_thread_task(
+                            move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                            move |res| Message::RioWindowOpFinished(ep_gen, res),
+                        );
+                    }
+                    if let Ok(text_str) = std::str::from_utf8(&bytes)
+                        && !text_str.is_empty()
+                        && !text_str.chars().any(char::is_control)
+                    {
+                        let mutation = PendingMutation::SendWindowText {
+                            machine,
+                            pane_id,
+                            text: text_str.to_owned(),
+                        };
+                        return off_thread_task(
+                            move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                            move |res| Message::RioWindowOpFinished(ep_gen, res),
+                        );
+                    }
+                    Task::none()
+                }
+            },
+            Message::ToggleRioMode => {
+                self.rio_interactive = !self.rio_interactive;
+                let Some(prev) = self.rio_session.take() else {
+                    return Task::none();
+                };
+                let machine = prev.machine.clone();
+                let pane_id = prev.pane_id.clone();
+                drop(prev);
+                self.update(Message::OpenRioPane(machine, pane_id))
+            }
+            Message::RioQuickSendChanged(value) => {
+                self.rio_quick_send = value;
+                Task::none()
+            }
+            Message::RioQuickSendSubmit => {
+                let text_to_send = self.rio_quick_send.clone();
+                if text_to_send.trim().is_empty() {
+                    return Task::none();
+                }
+                let Some(session) = &mut self.rio_session else {
+                    return Task::none();
+                };
+                if session.transport == HcTransportKind::LivePty && session.interactive {
+                    let mut payload = text_to_send.into_bytes();
+                    payload.push(b'\r');
+                    match session.write_pty_bytes(&payload) {
+                        Ok(()) => {
+                            self.rio_quick_send.clear();
+                        }
+                        Err(err) => self.notice = Some(err),
+                    }
+                    return Task::none();
+                }
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
-                self.pane_capture_inflight = true;
-                self.capture_in_flight = Some((machine.clone(), pane_id.clone()));
-                self.notice = Some(format!("Capturing {machine}:{pane_id}..."));
+                let mutation = PendingMutation::SendWindowText {
+                    machine: session.machine.clone(),
+                    pane_id: session.pane_id.clone(),
+                    text: format!("{text_to_send}\n"),
+                };
+                self.rio_quick_send.clear();
                 off_thread_task(
-                    move || client::capture_pane(&url, &machine, &pane_id),
-                    move |res| Message::PaneCaptured(ep_gen, false, res),
+                    move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                    move |res| Message::RioWindowOpFinished(ep_gen, res),
                 )
+            }
+            Message::RioSendCtrlC => {
+                let Some(session) = &mut self.rio_session else {
+                    return Task::none();
+                };
+                if session.transport == HcTransportKind::LivePty && session.interactive {
+                    if let Err(err) = session.write_pty_bytes(b"\x03") {
+                        self.notice = Some(err);
+                    }
+                    return Task::none();
+                }
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                let mutation = PendingMutation::SendWindowKeys {
+                    machine: session.machine.clone(),
+                    pane_id: session.pane_id.clone(),
+                    keys: vec!["C-c".to_owned()],
+                };
+                off_thread_task(
+                    move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                    move |res| Message::RioWindowOpFinished(ep_gen, res),
+                )
+            }
+            Message::RioSendEsc => {
+                let Some(session) = &mut self.rio_session else {
+                    return Task::none();
+                };
+                if session.transport == HcTransportKind::LivePty && session.interactive {
+                    if let Err(err) = session.write_pty_bytes(b"\x1b") {
+                        self.notice = Some(err);
+                    }
+                    return Task::none();
+                }
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                let mutation = PendingMutation::SendWindowKeys {
+                    machine: session.machine.clone(),
+                    pane_id: session.pane_id.clone(),
+                    keys: vec!["Escape".to_owned()],
+                };
+                off_thread_task(
+                    move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                    move |res| Message::RioWindowOpFinished(ep_gen, res),
+                )
+            }
+            Message::RioInterruptPane => {
+                let Some(session) = &self.rio_session else {
+                    return Task::none();
+                };
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                let mutation = PendingMutation::InterruptWindow {
+                    machine: session.machine.clone(),
+                    pane_id: session.pane_id.clone(),
+                };
+                off_thread_task(
+                    move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                    move |res| Message::RioWindowOpFinished(ep_gen, res),
+                )
+            }
+            Message::RioClipboardLoaded(opt_text) => {
+                let Some(pasted) = opt_text.filter(|s| !s.is_empty()) else {
+                    return Task::none();
+                };
+                let Some(session) = &mut self.rio_session else {
+                    return Task::none();
+                };
+                if !self.rio_interactive {
+                    return Task::none();
+                }
+                if session.transport == HcTransportKind::LivePty {
+                    if let Err(err) = session.write_pty_bytes(pasted.as_bytes()) {
+                        self.notice = Some(err);
+                    }
+                    return Task::none();
+                }
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                let mutation = PendingMutation::SendWindowText {
+                    machine: session.machine.clone(),
+                    pane_id: session.pane_id.clone(),
+                    text: pasted,
+                };
+                off_thread_task(
+                    move || client::execute_mutation(&url, &mutation).map(|o| o.message),
+                    move |res| Message::RioWindowOpFinished(ep_gen, res),
+                )
+            }
+            Message::RioWindowOpFinished(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                match res {
+                    Ok(msg) => {
+                        self.notice = Some(msg);
+                        if let Some(session) = &self.rio_session
+                            && session.transport == HcTransportKind::HttpSnapshot
+                            && !self.pane_capture_inflight
+                        {
+                            let url = self.url.clone();
+                            let machine = session.machine.clone();
+                            let pane_id = session.pane_id.clone();
+                            self.pane_capture_inflight = true;
+                            return off_thread_task(
+                                move || client::capture_pane(&url, &machine, &pane_id),
+                                move |cap_res| Message::PaneCaptured(ep_gen, true, cap_res),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Window command failed: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::DetachRio => {
+                self.detach_rio_session();
+                Task::none()
             }
             Message::CapturePollTick => {
                 if self.tab != CockpitTab::Panes
@@ -757,12 +1233,15 @@ impl CockpitApp {
                 {
                     return Task::none();
                 }
-                let Some(cap) = &self.pane_capture else {
+                let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
+                if session.transport != HcTransportKind::HttpSnapshot {
+                    return Task::none();
+                }
                 let url = self.url.clone();
-                let machine = cap.machine.clone();
-                let pane_id = cap.pane_id.clone();
+                let machine = session.machine.clone();
+                let pane_id = session.pane_id.clone();
                 let ep_gen = self.endpoint_gen;
                 self.pane_capture_inflight = true;
                 off_thread_task(
@@ -786,13 +1265,22 @@ impl CockpitApp {
                 }
                 match res {
                     Ok(cap) => {
-                        if !is_poll {
-                            self.notice = Some(format!("Captured {}", cap.label));
-                            self.pane_capture = Some(cap);
-                        } else if self.pane_capture.as_ref().is_some_and(|cur| {
-                            cur.machine == cap.machine && cur.pane_id == cap.pane_id
-                        }) {
-                            self.pane_capture = Some(cap);
+                        if let Some(session) = &mut self.rio_session
+                            && session.machine == cap.machine
+                            && session.pane_id == cap.pane_id
+                        {
+                            session.apply_http_snapshot(
+                                &cap.text,
+                                cap.columns,
+                                cap.rows,
+                                cap.osc_summary.clone(),
+                                cap.truncated,
+                                cap.format.clone(),
+                            );
+                            if !is_poll {
+                                self.notice =
+                                    Some(format!("Loaded Rio HTTP snapshot {}", cap.label));
+                            }
                         }
                     }
                     Err(err) => {
@@ -803,10 +1291,381 @@ impl CockpitApp {
                 }
                 Task::none()
             }
-            Message::ClearPaneCapture => {
-                self.pane_capture = None;
-                self.pane_capture_inflight = false;
-                self.capture_in_flight = None;
+            Message::SetWorkStatusFilter(filter) => {
+                self.work_status_filter = filter;
+                Task::none()
+            }
+            Message::ToggleWorkRepoFilter(repo) => {
+                if self.work_repo_filter == repo {
+                    self.work_repo_filter = None;
+                } else {
+                    self.work_repo_filter = repo;
+                }
+                Task::none()
+            }
+            Message::CycleWorkSortMode => {
+                self.work_sort_mode = self.work_sort_mode.next();
+                Task::none()
+            }
+            Message::ToggleWorkAdmitForm => {
+                self.work_show_admit_form = !self.work_show_admit_form;
+                Task::none()
+            }
+            Message::WorkAdmitRepoChanged(val) => {
+                self.work_admit_form.repository = val;
+                Task::none()
+            }
+            Message::WorkAdmitTitleChanged(val) => {
+                self.work_admit_form.title = val;
+                Task::none()
+            }
+            Message::WorkAdmitOutcomeChanged(val) => {
+                self.work_admit_form.requested_outcome = val;
+                Task::none()
+            }
+            Message::WorkAdmitPathsChanged(val) => {
+                self.work_admit_form.permitted_paths = val;
+                Task::none()
+            }
+            Message::WorkAdmitPriorityChanged(val) => {
+                self.work_admit_form.priority = val;
+                Task::none()
+            }
+            Message::WorkAdmitBudgetChanged(val) => {
+                self.work_admit_form.budget_attempts = val;
+                Task::none()
+            }
+            Message::ToggleWorkAdmitInteractive => {
+                self.work_admit_form.interactive = !self.work_admit_form.interactive;
+                Task::none()
+            }
+            Message::SubmitWorkAdmit => {
+                match validate_work_admit_form(&self.work_admit_form) {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
+                        self.notice = None;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleInspectWork(key) => {
+                if self.work_inspected_key.as_deref() == Some(key.as_str()) {
+                    self.work_inspected_key = None;
+                } else {
+                    self.work_inspected_key = Some(key);
+                }
+                Task::none()
+            }
+            Message::ToggleWorkShowAll => {
+                self.work_show_all = !self.work_show_all;
+                Task::none()
+            }
+            Message::ToggleProjectEnrollForm => {
+                self.project_show_enroll_form = !self.project_show_enroll_form;
+                Task::none()
+            }
+            Message::ProjectEnrollRepoChanged(val) => {
+                self.project_enroll_form.repository = val.clone();
+                if !self.project_slug_edited {
+                    let derived = val
+                        .trim()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    self.project_enroll_form.project = derived;
+                }
+                Task::none()
+            }
+            Message::ProjectEnrollSlugChanged(val) => {
+                self.project_slug_edited = !val.trim().is_empty();
+                self.project_enroll_form.project = val;
+                Task::none()
+            }
+            Message::ProjectEnrollCheckoutChanged(val) => {
+                self.project_enroll_form.checkout = val;
+                Task::none()
+            }
+            Message::ToggleProjectEnrollMode => {
+                self.project_enroll_form.dispatchable = !self.project_enroll_form.dispatchable;
+                Task::none()
+            }
+            Message::SubmitProjectEnroll => {
+                match validate_project_enroll_form(&self.project_enroll_form) {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
+                        self.notice = None;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::SetCairnStageFilter(stage) => {
+                self.cairn_stage_filter = stage;
+                Task::none()
+            }
+            Message::ToggleCairnRepoFilter(repo) => {
+                if self.cairn_repo_filter == repo {
+                    self.cairn_repo_filter = None;
+                } else {
+                    self.cairn_repo_filter = repo;
+                }
+                Task::none()
+            }
+            Message::ToggleCairnCreateForm => {
+                self.cairn_show_create_form = !self.cairn_show_create_form;
+                if self.cairn_show_create_form
+                    && self.cairn_create_form.repository.trim().is_empty()
+                {
+                    if let Some(repo) = &self.cairn_repo_filter {
+                        self.cairn_create_form.repository = repo.clone();
+                    } else if let Some(first_proj) = self.snapshot.projects.first() {
+                        self.cairn_create_form.repository = first_proj.repository.clone();
+                    }
+                }
+                Task::none()
+            }
+            Message::CairnCreateRepoChanged(val) => {
+                self.cairn_create_form.repository = val;
+                Task::none()
+            }
+            Message::CairnCreateIdChanged(val) => {
+                self.cairn_create_form.change_id = val;
+                Task::none()
+            }
+            Message::CairnCreateRequestChanged(val) => {
+                self.cairn_create_form.request = val;
+                Task::none()
+            }
+            Message::CairnCreateDomainChanged(val) => {
+                self.cairn_create_form.domain = val;
+                Task::none()
+            }
+            Message::SubmitCairnCreate => {
+                match validate_cairn_create_form(&self.cairn_create_form) {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
+                        self.notice = None;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::InspectCairnChange(repository, change_id, archived) => {
+                let already_open = self
+                    .cairn_inspected
+                    .as_ref()
+                    .is_some_and(|(r, c, _)| r == &repository && c == &change_id);
+                if already_open {
+                    self.cairn_inspected = None;
+                    self.cairn_detail = None;
+                    self.cairn_detail_loading = false;
+                    self.cairn_validation = None;
+                    return Task::none();
+                }
+                self.cairn_inspected = Some((repository.clone(), change_id.clone(), archived));
+                self.cairn_detail = None;
+                self.cairn_detail_loading = true;
+                self.cairn_artifact_tab = CairnArtifactTab::Proposal;
+                self.cairn_artifact_editor = text_editor::Content::new();
+                self.cairn_depend_input.clear();
+                self.cairn_validation = None;
+                self.cairn_promote_form = CairnPromoteForm::default();
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                off_thread_task(
+                    move || client::fetch_cairn_detail(&url, &repository, &change_id, archived),
+                    move |res| match &res {
+                        Ok(d) => Message::CairnDetailLoaded(
+                            ep_gen,
+                            d.repository.clone(),
+                            d.change_id.clone(),
+                            res,
+                        ),
+                        Err(_) => {
+                            Message::CairnDetailLoaded(ep_gen, String::new(), String::new(), res)
+                        }
+                    },
+                )
+            }
+            Message::CloseCairnInspector => {
+                self.cairn_inspected = None;
+                self.cairn_detail = None;
+                self.cairn_detail_loading = false;
+                self.cairn_validation = None;
+                Task::none()
+            }
+            Message::CairnDetailLoaded(ep_gen, repo, change_id, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                self.cairn_detail_loading = false;
+                match res {
+                    Ok(detail) => {
+                        let matches_open =
+                            self.cairn_inspected.as_ref().is_some_and(|(r, c, _)| {
+                                (r == &repo && c == &change_id)
+                                    || (r == &detail.repository && c == &detail.change_id)
+                            });
+                        if matches_open {
+                            let initial_text = match self.cairn_artifact_tab {
+                                CairnArtifactTab::Proposal => detail.proposal.as_str(),
+                                CairnArtifactTab::Design => detail.design.as_str(),
+                                CairnArtifactTab::Tasks => detail.tasks.as_str(),
+                            };
+                            self.cairn_artifact_editor =
+                                text_editor::Content::with_text(initial_text);
+                            self.cairn_detail = Some(detail);
+                        }
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Failed to load Cairn detail: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectCairnArtifactTab(next_tab) => {
+                if self.cairn_artifact_tab == next_tab {
+                    return Task::none();
+                }
+                let current_text = self.cairn_artifact_editor.text();
+                if let Some(detail) = &mut self.cairn_detail {
+                    match self.cairn_artifact_tab {
+                        CairnArtifactTab::Proposal => detail.proposal = current_text,
+                        CairnArtifactTab::Design => detail.design = current_text,
+                        CairnArtifactTab::Tasks => detail.tasks = current_text,
+                    }
+                    let next_text = match next_tab {
+                        CairnArtifactTab::Proposal => detail.proposal.as_str(),
+                        CairnArtifactTab::Design => detail.design.as_str(),
+                        CairnArtifactTab::Tasks => detail.tasks.as_str(),
+                    };
+                    self.cairn_artifact_editor = text_editor::Content::with_text(next_text);
+                }
+                self.cairn_artifact_tab = next_tab;
+                Task::none()
+            }
+            Message::CairnArtifactEdited(action) => {
+                self.cairn_artifact_editor.perform(action);
+                Task::none()
+            }
+            Message::SaveCairnArtifact => {
+                let Some((repo, change_id, _)) = &self.cairn_inspected else {
+                    return Task::none();
+                };
+                let content = self.cairn_artifact_editor.text();
+                if content.trim().is_empty() {
+                    self.notice = Some("Artifact content must not be empty.".to_owned());
+                    return Task::none();
+                }
+                self.pending = Some(PendingMutation::CairnUpdateArtifact {
+                    repository: repo.clone(),
+                    change_id: change_id.clone(),
+                    artifact: self.cairn_artifact_tab.as_wire_str().to_owned(),
+                    content,
+                });
+                Task::none()
+            }
+            Message::CairnDependInputChanged(val) => {
+                self.cairn_depend_input = val;
+                Task::none()
+            }
+            Message::AddCairnDependency => {
+                let Some((repo, change_id, _)) = &self.cairn_inspected else {
+                    return Task::none();
+                };
+                let dep = self.cairn_depend_input.trim().to_owned();
+                if dep.is_empty() {
+                    self.notice = Some("Enter a dependency change ID first.".to_owned());
+                    return Task::none();
+                }
+                self.pending = Some(PendingMutation::CairnDepend {
+                    repository: repo.clone(),
+                    change_id: change_id.clone(),
+                    dependency: dep,
+                    action: "add".to_owned(),
+                });
+                Task::none()
+            }
+            Message::ValidateCairnNow(repository, change_id) => {
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                let mutation = PendingMutation::CairnValidate {
+                    repository,
+                    change_id,
+                };
+                self.notice = Some("Running Cairn gate validation...".to_owned());
+                off_thread_task(
+                    move || client::execute_mutation(&url, &mutation),
+                    move |res| Message::CairnValidatedNow(ep_gen, res),
+                )
+            }
+            Message::CairnValidatedNow(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                match res {
+                    Ok(outcome) => {
+                        self.notice = Some(outcome.message);
+                        if let Some(val) = outcome.cairn_validation {
+                            self.cairn_validation = Some(val);
+                        }
+                        let url = self.url.clone();
+                        off_thread_task(
+                            move || Box::new(client::fetch_snapshot(&url)),
+                            move |snap| Message::SnapshotLoaded(ep_gen, snap),
+                        )
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Validation failed: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::CairnPromotePriorityChanged(val) => {
+                self.cairn_promote_form.priority = val;
+                Task::none()
+            }
+            Message::CairnPromoteBudgetChanged(val) => {
+                self.cairn_promote_form.budget_attempts = val;
+                Task::none()
+            }
+            Message::CairnPromotePathsChanged(val) => {
+                self.cairn_promote_form.permitted_paths = val;
+                Task::none()
+            }
+            Message::ToggleCairnPromoteInteractive => {
+                self.cairn_promote_form.interactive = !self.cairn_promote_form.interactive;
+                Task::none()
+            }
+            Message::SubmitCairnPromote => {
+                let Some((repo, change_id, _)) = &self.cairn_inspected else {
+                    return Task::none();
+                };
+                match validate_cairn_promote_inputs(
+                    repo,
+                    change_id,
+                    &self.cairn_promote_form.priority,
+                    self.cairn_promote_form.interactive,
+                    &self.cairn_promote_form.permitted_paths,
+                    &self.cairn_promote_form.budget_attempts,
+                ) {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
+                        self.notice = None;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                    }
+                }
                 Task::none()
             }
             Message::EgglogEdited(action) => {
@@ -922,6 +1781,10 @@ impl CockpitApp {
                 }
                 CockpitTab::Panes => {
                     format!("{active_attempts}/{}", self.snapshot.panes.len())
+                }
+                CockpitTab::Cairn => {
+                    let counts = summarize_cairn_stages(&self.snapshot.cairn_changes);
+                    format!("{}", counts.total_active)
                 }
                 CockpitTab::Egglog => "EGG".to_owned(),
             };
@@ -1044,7 +1907,7 @@ impl CockpitApp {
                         SIDEBAR_MUTED
                     }),
             ],
-            text("CTRL+1..5 · F · R · D · ESC")
+            text("CTRL+1..6 · F · R · D · ESC")
                 .font(FONT_MONO)
                 .size(9)
                 .color(SIDEBAR_MUTED),
@@ -1178,6 +2041,7 @@ impl CockpitApp {
             CockpitTab::Claims => self.view_claims(p),
             CockpitTab::Work => self.view_work(p),
             CockpitTab::Panes => self.view_panes(p),
+            CockpitTab::Cairn => self.view_cairn(p),
             CockpitTab::Egglog => self.view_egglog(p),
         };
 
@@ -1207,6 +2071,7 @@ impl CockpitApp {
             ),
             CockpitTab::Work => ("MERGE TRAIN · WORK QUEUE · PR GATES", "Merge & Work Queue"),
             CockpitTab::Panes => ("LIVE HERDR CORE (HC) · OSC 7501", "Active Attempts & Panes"),
+            CockpitTab::Cairn => ("CAIRN LIFECYCLE · DYNAMIC PROJECTS", "Cairn & Projects"),
             CockpitTab::Egglog => ("FORMAL VERIFICATION · E-GRAPHS", "Egglog Proof Runner"),
         };
 
@@ -2663,78 +3528,286 @@ impl CockpitApp {
             &self.snapshot.work_meta,
             &self.snapshot.work_summary,
         );
-        let summary_text = format!(
-            "{} QUEUED · {} FLEET · {} LATTICE · {} EXHAUSTED · {} BLOCKED",
-            counts.total, counts.fleet_ready, counts.lattice, counts.exhausted, counts.blocked,
+        let top_repos = summarize_work_repos(&self.snapshot.work);
+        let filtered_all = filter_and_sort_work(
+            &self.snapshot.work,
+            &self.snapshot.work_meta,
+            self.work_status_filter,
+            self.work_repo_filter.as_deref(),
+            &self.filter,
+            self.work_sort_mode,
         );
-        let mut summary_strip = row![
-            text(summary_text)
-                .font(FONT_MONO_BOLD)
-                .size(10)
-                .color(p.muted_foreground)
-                .wrapping(text::Wrapping::Word)
-                .width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let total_matching = filtered_all.len();
+        let display_limit = if self.work_show_all {
+            total_matching
+        } else {
+            WORK_PAGE_SIZE
+        };
+        let visible_rows: Vec<_> = filtered_all.into_iter().take(display_limit).collect();
+
+        // Action Bar row 1: Status filter pills + Sort toggle + Admit Work toggle.
+        let status_pills = [
+            (WorkStatusFilter::All, format!("ALL ({})", counts.total)),
+            (
+                WorkStatusFilter::FleetReady,
+                format!("FLEET ({})", counts.fleet_ready),
+            ),
+            (
+                WorkStatusFilter::Exhausted,
+                format!("EXHAUSTED ({})", counts.exhausted),
+            ),
+            (
+                WorkStatusFilter::Blocked,
+                format!("BLOCKED ({})", counts.blocked),
+            ),
+            (
+                WorkStatusFilter::Lattice,
+                format!("LATTICE ({})", counts.lattice),
+            ),
+        ];
+        let mut action_row = row![].spacing(6).align_y(Alignment::Center);
+        for (filter_kind, label) in status_pills {
+            let active = self.work_status_filter == filter_kind;
+            action_row = action_row.push(
+                button(text(label).font(FONT_MONO_BOLD).size(10))
+                    .style(theme::action_button_style(p, active))
+                    .padding([5, 9])
+                    .on_press(Message::SetWorkStatusFilter(filter_kind)),
+            );
+        }
         if counts.truncated {
-            summary_strip =
-                summary_strip.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+            action_row =
+                action_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+        }
+        action_row = action_row
+            .push(horizontal_space())
+            .push(
+                button(text("MANAGE PROJECTS").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::SelectTab(CockpitTab::Cairn)),
+            )
+            .push(
+                button(
+                    text(self.work_sort_mode.label())
+                        .font(FONT_MONO_BOLD)
+                        .size(10),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::CycleWorkSortMode),
+            )
+            .push(
+                button(
+                    text(if self.work_show_admit_form {
+                        "CLOSE ADMIT"
+                    } else {
+                        "+ ADMIT WORK"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+                )
+                .style(theme::action_button_style(p, !self.work_show_admit_form))
+                .padding([5, 11])
+                .on_press(Message::ToggleWorkAdmitForm),
+            );
+
+        // Action Bar row 2: Repo quick-filter chips (ALL REPOS + top 6).
+        let mut repo_chips = row![
+            button(
+                text(format!("ALL REPOS ({})", self.snapshot.work.len()))
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+            )
+            .style(theme::action_button_style(
+                p,
+                self.work_repo_filter.is_none()
+            ))
+            .padding([4, 8])
+            .on_press(Message::ToggleWorkRepoFilter(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for (repo, count) in top_repos.into_iter().take(MAX_TOP_WORK_REPOS) {
+            let active = self.work_repo_filter.as_deref() == Some(repo.as_str());
+            let short_repo = repo.rsplit('/').next().unwrap_or(&repo);
+            repo_chips = repo_chips.push(
+                button(
+                    text(format!("{short_repo} ({count})"))
+                        .font(FONT_MONO)
+                        .size(10),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([4, 8])
+                .on_press(Message::ToggleWorkRepoFilter(Some(repo))),
+            );
         }
 
-        let mut rows = column![
-            panel_header(p, "QUEUED WORK ITEMS", "PRIORITY · STATE · REPOSITORY"),
-            horizontal_rule(1).style(theme::hairline_rule_style(p)),
-            container(summary_strip)
-                .padding([7, 16])
-                .width(Length::Fill),
-            horizontal_rule(1).style(theme::hairline_rule_style(p)),
-            container(
-                row![
-                    text("PRIO")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .color(p.muted_foreground)
-                        .width(Length::Fixed(52.0)),
-                    text("STATE")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .color(p.muted_foreground)
-                        .width(Length::Fixed(64.0)),
-                    text("REPOSITORY")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .color(p.muted_foreground)
-                        .width(Length::FillPortion(2)),
-                    text("TITLE & DISPATCH")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .color(p.muted_foreground)
-                        .width(Length::FillPortion(5)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
+        let header_subtitle = if total_matching > visible_rows.len() {
+            format!(
+                "SHOWING {} OF {total_matching} MATCHING ({} TOTAL)",
+                visible_rows.len(),
+                counts.total
             )
-            .padding([6, 16])
-            .width(Length::Fill)
-            .style(theme::table_head_style(p)),
+        } else {
+            format!("{total_matching} MATCHING · PRIORITY · STATE · ACTIONS")
+        };
+
+        let mut rows = column![
+            panel_header(p, "QUEUED WORK ITEMS", header_subtitle),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(column![action_row, repo_chips].spacing(8))
+                .padding([9, 16])
+                .width(Length::Fill),
         ];
 
-        let mut count = 0usize;
-        for w in &self.snapshot.work {
-            let meta = self
-                .snapshot
-                .work_meta
-                .get(&work_meta_key(&w.repository, &w.title));
-            if !work_matches_filter(w, meta, &self.filter) {
-                continue;
-            }
-            if count > 0 {
+        if self.work_show_admit_form {
+            let form = &self.work_admit_form;
+            let admit_form_panel = container(
+                column![
+                    row![
+                        text("ADMIT OPERATOR WORK ITEM")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        horizontal_space(),
+                        text("POST /v1/work/admit")
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input("owner/repo", &form.repository)
+                            .style(theme::input_style(p))
+                            .on_input(Message::WorkAdmitRepoChanged)
+                            .padding([6, 9])
+                            .size(12)
+                            .width(Length::FillPortion(2)),
+                        text_input("Work title", &form.title)
+                            .style(theme::input_style(p))
+                            .on_input(Message::WorkAdmitTitleChanged)
+                            .padding([6, 9])
+                            .size(12)
+                            .width(Length::FillPortion(3)),
+                        text_input("Priority (1..255)", &form.priority)
+                            .style(theme::input_style(p))
+                            .on_input(Message::WorkAdmitPriorityChanged)
+                            .padding([6, 9])
+                            .size(12)
+                            .width(Length::Fixed(84.0)),
+                        text_input("Budget (1..10)", &form.budget_attempts)
+                            .style(theme::input_style(p))
+                            .on_input(Message::WorkAdmitBudgetChanged)
+                            .padding([6, 9])
+                            .size(12)
+                            .width(Length::Fixed(80.0)),
+                        button(
+                            text(if form.interactive { "FLEET" } else { "LATTICE" })
+                                .font(FONT_MONO_BOLD)
+                                .size(10),
+                        )
+                        .style(theme::action_button_style(p, form.interactive))
+                        .padding([6, 10])
+                        .on_press(Message::ToggleWorkAdmitInteractive),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input(
+                            "Requested outcome / prompt for agent…",
+                            &form.requested_outcome
+                        )
+                        .style(theme::input_style(p))
+                        .on_input(Message::WorkAdmitOutcomeChanged)
+                        .padding([6, 9])
+                        .size(12)
+                        .width(Length::FillPortion(3)),
+                        text_input(
+                            "Permitted paths (comma-separated, optional)",
+                            &form.permitted_paths
+                        )
+                        .style(theme::input_style(p))
+                        .on_input(Message::WorkAdmitPathsChanged)
+                        .padding([6, 9])
+                        .size(12)
+                        .width(Length::FillPortion(2)),
+                        button(text("ADMIT").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::primary_button_style(p))
+                            .padding([6, 14])
+                            .on_press(Message::SubmitWorkAdmit),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8),
+            )
+            .padding([10, 16])
+            .width(Length::Fill)
+            .style(theme::table_head_style(p));
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(admit_form_panel);
+        }
+
+        rows = rows
+            .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+            .push(
+                container(
+                    row![
+                        text("PRIO")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .width(Length::Fixed(48.0)),
+                        text("STATE")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .width(Length::Fixed(58.0)),
+                        text("REPOSITORY")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .width(Length::FillPortion(2)),
+                        text("TITLE & DISPATCH")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .width(Length::FillPortion(4)),
+                        text("ACTIONS")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .width(Length::Fixed(276.0)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .padding([6, 16])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
+            )
+            .push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+
+        for (idx, w) in visible_rows.iter().enumerate() {
+            if idx > 0 {
                 rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
             }
-            count += 1;
+            let item_key = work_meta_key(&w.repository, &w.title);
+            let meta = self.snapshot.work_meta.get(&item_key);
+            let work_id = meta
+                .map(|m| {
+                    if m.work_id.is_empty() {
+                        m.identity.clone()
+                    } else {
+                        m.work_id.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let has_id = !work_id.is_empty();
+            let is_inspected = self.work_inspected_key.as_deref() == Some(item_key.as_str());
 
             let (status, tone) = classify_work_badge(w, meta);
             let mut title_col = column![
@@ -2746,7 +3819,7 @@ impl CockpitApp {
                     .width(Length::Fill),
             ]
             .spacing(2)
-            .width(Length::FillPortion(5));
+            .width(Length::FillPortion(4));
             if let Some(secondary) = format_work_secondary_meta(w, meta) {
                 title_col = title_col.push(
                     text(secondary)
@@ -2758,13 +3831,79 @@ impl CockpitApp {
                 );
             }
 
+            let mut quick_actions = row![
+                button(
+                    text(if is_inspected { "CLOSE" } else { "INSPECT" })
+                        .font(FONT_MONO_BOLD)
+                        .size(10),
+                )
+                .style(theme::action_button_style(p, is_inspected))
+                .padding([4, 8])
+                .on_press(Message::ToggleInspectWork(item_key.clone())),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .width(Length::Fixed(276.0));
+
+            if has_id {
+                if status == "LAT" {
+                    quick_actions = quick_actions.push(
+                        button(text("→ FLEET").font(FONT_MONO_BOLD).size(10))
+                            .style(theme::secondary_button_style(p))
+                            .padding([4, 8])
+                            .on_press(Message::RequestMutation(
+                                PendingMutation::PromoteWorkFleet {
+                                    work_id: work_id.clone(),
+                                    title: w.title.clone(),
+                                    interactive: true,
+                                },
+                            )),
+                    );
+                } else if status == "EXH" {
+                    quick_actions = quick_actions.push(
+                        button(text("+2 RETRY").font(FONT_MONO_BOLD).size(10))
+                            .style(theme::secondary_button_style(p))
+                            .padding([4, 8])
+                            .on_press(Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                                work_id: work_id.clone(),
+                                title: w.title.clone(),
+                                add_attempts: 2,
+                            })),
+                    );
+                }
+                if w.priority < 90 {
+                    quick_actions = quick_actions.push(
+                        button(text("BOOST").font(FONT_MONO_BOLD).size(10))
+                            .style(theme::secondary_button_style(p))
+                            .padding([4, 8])
+                            .on_press(Message::RequestMutation(
+                                PendingMutation::ReprioritizeWork {
+                                    work_id: work_id.clone(),
+                                    title: w.title.clone(),
+                                    priority: 90,
+                                },
+                            )),
+                    );
+                }
+                quick_actions = quick_actions.push(
+                    button(text("CANCEL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::danger_button_style(p))
+                        .padding([4, 8])
+                        .on_press(Message::RequestMutation(PendingMutation::CancelWork {
+                            work_id: work_id.clone(),
+                            title: w.title.clone(),
+                            reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                        })),
+                );
+            }
+
             let item_row = row![
                 text(format!("P{:<3}", w.priority))
                     .font(FONT_MONO_BOLD)
                     .size(12)
                     .color(p.foreground)
-                    .width(Length::Fixed(52.0)),
-                container(signal_badge(p, tone, status.to_owned())).width(Length::Fixed(64.0)),
+                    .width(Length::Fixed(48.0)),
+                container(signal_badge(p, tone, status.to_owned())).width(Length::Fixed(58.0)),
                 text(abbreviate_id(&w.repository, 48))
                     .font(FONT_MONO)
                     .size(12)
@@ -2772,15 +3911,21 @@ impl CockpitApp {
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .width(Length::FillPortion(2)),
                 title_col,
+                quick_actions,
             ]
             .spacing(10)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
             rows = rows.push(container(item_row).padding([9, 16]).width(Length::Fill));
+
+            if is_inspected {
+                rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+                rows = rows.push(self.view_work_inspector_drawer(p, w, meta, &work_id));
+            }
         }
 
-        if count == 0 {
+        if visible_rows.is_empty() {
             rows = rows.push(
                 container(
                     text("No matching queued work.")
@@ -2790,6 +3935,43 @@ impl CockpitApp {
                 )
                 .padding(16),
             );
+        }
+
+        if total_matching > WORK_PAGE_SIZE {
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(
+                        row![
+                            text(format!(
+                                "Showing {} of {} matching items",
+                                visible_rows.len(),
+                                total_matching
+                            ))
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                            horizontal_space(),
+                            button(
+                                text(if self.work_show_all {
+                                    format!("SHOW TOP {WORK_PAGE_SIZE}")
+                                } else {
+                                    format!("SHOW ALL ({total_matching})")
+                                })
+                                .font(FONT_MONO_BOLD)
+                                .size(10),
+                            )
+                            .style(theme::secondary_button_style(p))
+                            .padding([5, 10])
+                            .on_press(Message::ToggleWorkShowAll),
+                        ]
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                    )
+                    .padding([8, 16])
+                    .width(Length::Fill)
+                    .style(theme::table_head_style(p)),
+                );
         }
 
         let work_panel = container(rows)
@@ -2803,6 +3985,176 @@ impl CockpitApp {
         ]
         .spacing(12)
         .into()
+    }
+
+    fn view_work_inspector_drawer<'a>(
+        &self,
+        p: KilnPalette,
+        w: &'a crate::core::WorkRow,
+        meta: Option<&'a crate::core::WorkItemMeta>,
+        work_id: &str,
+    ) -> Element<'a, Message> {
+        let rev_label = meta
+            .and_then(|m| m.revision)
+            .map_or_else(|| "n/a".to_owned(), |r| r.to_string());
+        let attempts_label = match meta {
+            Some(m) => match m.budget_attempts {
+                Some(budget) => format!("{}/{budget}", m.attempt_count),
+                None => format!("{}", m.attempt_count),
+            },
+            None => "0".to_owned(),
+        };
+        let target_label = meta
+            .map(|m| m.dispatch_target.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if w.blocked {
+                "blocked"
+            } else if w.interactive {
+                "fleet"
+            } else {
+                "lattice"
+            });
+        let deferral_label = meta
+            .and_then(|m| m.deferral_reason.as_deref())
+            .unwrap_or("none");
+        let paths_label = meta
+            .map(|m| &m.permitted_paths)
+            .filter(|paths| !paths.is_empty())
+            .map_or_else(
+                || "unrestricted / none".to_owned(),
+                |paths| paths.join(", "),
+            );
+        let sources_label = meta
+            .map(|m| &m.sources)
+            .filter(|srcs| !srcs.is_empty())
+            .map_or_else(|| "n/a".to_owned(), |srcs| srcs.join("  ·  "));
+        let outcome_label = meta
+            .and_then(|m| m.requested_outcome.as_deref())
+            .unwrap_or("(no requested_outcome in /v1/work summary)");
+
+        let mut drawer = column![
+            row![
+                text(format!(
+                    "WORK ID: {}",
+                    if work_id.is_empty() {
+                        "(unavailable)"
+                    } else {
+                        work_id
+                    }
+                ))
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.foreground),
+                horizontal_space(),
+                text(format!(
+                    "REV: {rev_label}  ·  ATTEMPTS: {attempts_label}  ·  TARGET: {target_label}"
+                ))
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground),
+            ]
+            .align_y(Alignment::Center),
+            text(format!("DEFERRAL: {deferral_label}"))
+                .font(FONT_MONO)
+                .size(11)
+                .color(p.muted_foreground),
+            text(format!("PERMITTED PATHS: {paths_label}"))
+                .font(FONT_MONO)
+                .size(11)
+                .color(p.muted_foreground),
+            text(format!("SOURCES: {sources_label}"))
+                .font(FONT_MONO)
+                .size(11)
+                .color(p.muted_foreground),
+            text(format!("OUTCOME: {outcome_label}"))
+                .font(FONT_SANS)
+                .size(12)
+                .color(p.foreground)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(4);
+
+        if !work_id.is_empty() {
+            let p_minus_10 = w.priority.saturating_sub(10).max(1);
+            let p_plus_10 = w.priority.saturating_add(10).min(MAX_WORK_PRIORITY);
+            let next_interactive = !w.interactive;
+            let controls = row![
+                button(text("P-10").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 9])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::ReprioritizeWork {
+                            work_id: work_id.to_owned(),
+                            title: w.title.clone(),
+                            priority: p_minus_10,
+                        }
+                    )),
+                button(text("P+10").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 9])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::ReprioritizeWork {
+                            work_id: work_id.to_owned(),
+                            title: w.title.clone(),
+                            priority: p_plus_10,
+                        }
+                    )),
+                button(text("BOOST P90").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 9])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::ReprioritizeWork {
+                            work_id: work_id.to_owned(),
+                            title: w.title.clone(),
+                            priority: 90,
+                        }
+                    )),
+                button(text("+2 RETRY").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 9])
+                    .on_press(Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        add_attempts: 2,
+                    })),
+                button(
+                    text(if next_interactive {
+                        "→ FLEET"
+                    } else {
+                        "→ LATTICE"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 9])
+                .on_press(Message::RequestMutation(
+                    PendingMutation::PromoteWorkFleet {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        interactive: next_interactive,
+                    }
+                )),
+                horizontal_space(),
+                button(text("CANCEL WORK").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::danger_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(PendingMutation::CancelWork {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                    })),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            drawer = drawer.push(Space::with_height(4)).push(controls);
+        }
+
+        container(drawer)
+            .padding([10, 22])
+            .width(Length::Fill)
+            .style(theme::table_head_style(p))
+            .into()
     }
 
     fn view_pr_approvals_panel(&self, p: KilnPalette) -> Element<'_, Message> {
@@ -3068,9 +4420,9 @@ impl CockpitApp {
                     meta.is_none_or(|m| m.seen),
                 );
                 let is_viewing = self
-                    .pane_capture
+                    .rio_session
                     .as_ref()
-                    .is_some_and(|cap| cap.machine == pane.machine && cap.pane_id == pane.pane_id);
+                    .is_some_and(|s| s.machine == pane.machine && s.pane_id == pane.pane_id);
                 let is_capturing = self
                     .capture_in_flight
                     .as_ref()
@@ -3182,11 +4534,11 @@ impl CockpitApp {
                 }
 
                 let capture_label = if is_capturing {
-                    "CAPTURING…"
+                    "OPENING…"
                 } else if is_viewing {
                     "VIEWING"
                 } else {
-                    "CAPTURE"
+                    "OPEN RIO"
                 };
                 let capture_highlighted = is_viewing || is_capturing;
 
@@ -3194,7 +4546,7 @@ impl CockpitApp {
                     button(text(capture_label).font(FONT_MONO_BOLD).size(11))
                         .style(theme::action_button_style(p, capture_highlighted))
                         .padding([5, 10])
-                        .on_press(Message::CapturePane(
+                        .on_press(Message::OpenRioPane(
                             pane.machine.clone(),
                             pane.pane_id.clone(),
                         )),
@@ -3306,130 +4658,166 @@ impl CockpitApp {
         ]
         .spacing(12);
 
-        if let Some(cap) = &self.pane_capture {
+        if let Some(session) = &self.rio_session {
+            let transport_tone = match session.transport {
+                HcTransportKind::LivePty => SignalTone::Success,
+                HcTransportKind::HttpSnapshot => SignalTone::Info,
+            };
             let mut header_row = row![
-                text(format!("TERMINAL CAPTURE · {}", cap.label))
+                text(format!(
+                    "RIO · {}:{}  {}×{}",
+                    session.machine, session.pane_id, session.grid.columns, session.grid.rows
+                ))
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(EDITOR_FG),
+                signal_badge(
+                    p,
+                    transport_tone,
+                    session.transport.badge_label().to_owned(),
+                ),
+                button(
+                    text(if self.rio_interactive {
+                        "INTERACTIVE"
+                    } else {
+                        "OBSERVE"
+                    })
                     .font(FONT_MONO_BOLD)
-                    .size(11)
-                    .color(EDITOR_FG),
+                    .size(10),
+                )
+                .style(theme::action_button_style(p, self.rio_interactive))
+                .padding([3, 8])
+                .on_press(Message::ToggleRioMode),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
 
-            if let (Some(cols), Some(rows)) = (cap.columns, cap.rows) {
+            if session.osc_summary.is_some() {
+                header_row =
+                    header_row.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
+            }
+            if session.http_truncated {
+                header_row =
+                    header_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+            }
+            if let Some(fmt) = &session.http_format
+                && session.transport == HcTransportKind::HttpSnapshot
+            {
                 header_row = header_row.push(
-                    text(format!("{cols}×{rows}"))
+                    text(fmt.to_uppercase())
                         .font(FONT_MONO)
                         .size(10)
                         .color(EDITOR_MUTED),
                 );
             }
 
-            header_row = header_row.push(
-                text(cap.format.to_uppercase())
-                    .font(FONT_MONO)
-                    .size(10)
-                    .color(EDITOR_MUTED),
-            );
-
-            if cap.truncated {
+            if self.rio_interactive && self.rio_focused {
                 header_row =
-                    header_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+                    header_row.push(signal_badge(p, SignalTone::Success, "FOCUSED".to_owned()));
             }
 
             header_row = header_row.push(horizontal_space());
 
-            if cap.osc_summary.is_some() {
-                header_row =
-                    header_row.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
+            if session.transport == HcTransportKind::HttpSnapshot {
+                header_row = header_row
+                    .push(signal_badge(
+                        p,
+                        if self.pane_capture_live {
+                            SignalTone::Success
+                        } else {
+                            SignalTone::Queued
+                        },
+                        if self.pane_capture_live {
+                            "POLL 3S".to_owned()
+                        } else {
+                            "PAUSED".to_owned()
+                        },
+                    ))
+                    .push(
+                        button(
+                            text(if self.pane_capture_live {
+                                "PAUSE"
+                            } else {
+                                "RESUME"
+                            })
+                            .font(FONT_MONO_BOLD)
+                            .size(10),
+                        )
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press(Message::TogglePaneCaptureLive),
+                    );
             }
 
             header_row = header_row
-                .push(signal_badge(
-                    p,
-                    if self.pane_capture_live {
-                        SignalTone::Success
-                    } else {
-                        SignalTone::Queued
-                    },
-                    if self.pane_capture_live {
-                        "LIVE · 3s".to_owned()
-                    } else {
-                        "PAUSED".to_owned()
-                    },
-                ))
                 .push(
-                    button(
-                        text(if self.pane_capture_live {
-                            "PAUSE"
-                        } else {
-                            "RESUME"
-                        })
-                        .font(FONT_MONO_BOLD)
-                        .size(10),
-                    )
-                    .style(theme::sidebar_control_button_style())
-                    .padding([3, 8])
-                    .on_press(Message::TogglePaneCaptureLive),
-                )
-                .push(
-                    button(text("CLOSE").font(FONT_MONO_BOLD).size(10))
+                    button(text("CTRL+C").font(FONT_MONO_BOLD).size(10))
                         .style(theme::sidebar_control_button_style())
                         .padding([3, 8])
-                        .on_press(Message::ClearPaneCapture),
+                        .on_press(Message::RioSendCtrlC),
+                )
+                .push(
+                    button(text("ESC").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press(Message::RioSendEsc),
+                )
+                .push(
+                    button(text("INTERRUPT").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::danger_button_style(p))
+                        .padding([3, 8])
+                        .on_press(Message::RioInterruptPane),
+                )
+                .push(
+                    button(text("DETACH").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press(Message::DetachRio),
                 );
 
             let mut preview = column![
                 header_row,
                 horizontal_rule(1).style(theme::sidebar_rule_style()),
             ]
-            .spacing(6);
+            .spacing(8);
 
-            if let Some(osc) = &cap.osc_summary {
+            if let Some(osc) = &session.osc_summary {
                 preview = preview.push(text(osc).font(FONT_MONO_BOLD).size(11).color(BRAND_RED));
             }
-
-            let styled_lines = parse_ansi_styled_lines(&cap.text, TERMINAL_CAPTURE_VIEW_LINES);
-            let mut terminal_col = column![].spacing(1).width(Length::Fill);
-            if styled_lines.is_empty() {
-                terminal_col = terminal_col.push(
-                    text("(empty pane capture)")
-                        .font(FONT_MONO)
-                        .size(11)
-                        .color(EDITOR_MUTED),
-                );
-            } else {
-                for line in styled_lines {
-                    if line.is_empty() {
-                        terminal_col =
-                            terminal_col.push(text(" ").font(FONT_MONO).size(11).color(EDITOR_FG));
-                    } else {
-                        let spans: Vec<iced::widget::text::Span<'_, Message, Font>> = line
-                            .into_iter()
-                            .map(|seg| {
-                                let fg = ansi_rgb_to_color(
-                                    seg.fg.unwrap_or(CATPPUCCIN_MOCHA_TEXT),
-                                    seg.dim,
-                                );
-                                let font = match (seg.bold, seg.italic) {
-                                    (true, true) => FONT_MONO_BOLD_ITALIC,
-                                    (true, false) => FONT_MONO_BOLD,
-                                    (false, true) => FONT_MONO_ITALIC,
-                                    (false, false) => FONT_MONO,
-                                };
-                                let mut sp = span(seg.text).color(fg).font(font);
-                                if let Some(bg) = seg.bg {
-                                    sp = sp.background(ansi_rgb_to_color(bg, false));
-                                }
-                                sp
-                            })
-                            .collect();
-                        terminal_col = terminal_col.push(rich_text(spans).font(FONT_MONO).size(11));
-                    }
-                }
+            if let Some(err) = &session.last_error {
+                preview = preview.push(text(err).font(FONT_MONO).size(10).color(EDITOR_MUTED));
             }
 
-            preview = preview.push(scrollable(terminal_col).height(Length::Fixed(300.0)));
+            let rio_canvas = canvas(RioTerminalCanvas {
+                grid: &session.grid,
+                interactive: self.rio_interactive,
+                focused: self.rio_focused,
+                font_normal: FONT_MONO,
+                font_bold: FONT_MONO_BOLD,
+                font_italic: FONT_MONO_ITALIC,
+                font_bold_italic: FONT_MONO_BOLD_ITALIC,
+                on_action: Message::RioAction,
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(RIO_VIEWPORT_HEIGHT));
+
+            let quick_send_bar = row![
+                text_input("Send text to terminal…", &self.rio_quick_send)
+                    .style(theme::input_style(p))
+                    .on_input(Message::RioQuickSendChanged)
+                    .on_submit(Message::RioQuickSendSubmit)
+                    .padding([6, 10])
+                    .size(12)
+                    .width(Length::Fill),
+                button(text("SEND").font(FONT_MONO_BOLD).size(11))
+                    .style(theme::primary_button_style(p))
+                    .padding([6, 12])
+                    .on_press(Message::RioQuickSendSubmit),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            preview = preview.push(rio_canvas).push(quick_send_bar);
 
             col = col.push(
                 container(preview)
@@ -3440,6 +4828,984 @@ impl CockpitApp {
         }
 
         col.into()
+    }
+
+    fn view_cairn(&self, p: KilnPalette) -> Element<'_, Message> {
+        let mut col = column![
+            self.view_cairn_projects_panel(p),
+            self.view_cairn_lifecycle_panel(p),
+        ]
+        .spacing(12);
+
+        if let Some((repo, change_id, _)) = &self.cairn_inspected {
+            col = col.push(self.view_cairn_inspector(p, repo, change_id));
+        }
+
+        col.into()
+    }
+
+    fn view_cairn_projects_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let total_projects = self.snapshot.projects.len();
+        let dispatchable_count = self
+            .snapshot
+            .projects
+            .iter()
+            .filter(|proj| proj.mode.eq_ignore_ascii_case("dispatchable"))
+            .count();
+        let observed_count = total_projects.saturating_sub(dispatchable_count);
+        let filtered_projects: Vec<_> = self
+            .snapshot
+            .projects
+            .iter()
+            .filter(|proj| project_matches_filter(proj, &self.filter))
+            .collect();
+
+        let subtitle = format!(
+            "{total_projects} ENROLLED · {dispatchable_count} DISPATCHABLE · {observed_count} OBSERVED"
+        );
+        let mut rows = column![
+            panel_header(p, "DYNAMIC PROJECTS", subtitle),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(
+                row![
+                    text(format!(
+                        "SHOWING {} OF {total_projects} PROJECTS",
+                        filtered_projects.len()
+                    ))
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+                    horizontal_space(),
+                    button(
+                        text(if self.project_show_enroll_form {
+                            "CLOSE ENROLL"
+                        } else {
+                            "+ ENROLL PROJECT"
+                        })
+                        .font(FONT_MONO_BOLD)
+                        .size(10),
+                    )
+                    .style(theme::action_button_style(
+                        p,
+                        !self.project_show_enroll_form
+                    ))
+                    .padding([5, 11])
+                    .on_press(Message::ToggleProjectEnrollForm),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding([9, 16])
+            .width(Length::Fill),
+        ];
+
+        if self.project_show_enroll_form {
+            let form = &self.project_enroll_form;
+            let enroll_form = container(
+                column![
+                    row![
+                        text("ENROLL DYNAMIC PROJECT")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        horizontal_space(),
+                        text("POST /v1/projects/enroll")
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input("Repository owner/repo", &form.repository)
+                            .style(theme::input_style(p))
+                            .on_input(Message::ProjectEnrollRepoChanged)
+                            .padding([6, 9])
+                            .size(12)
+                            .width(Length::FillPortion(2)),
+                        text_input("Project slug", &form.project)
+                            .style(theme::input_style(p))
+                            .on_input(Message::ProjectEnrollSlugChanged)
+                            .padding([6, 9])
+                            .size(12)
+                            .width(Length::FillPortion(1)),
+                        text_input("Checkout path (optional /abs/path)", &form.checkout)
+                            .style(theme::input_style(p))
+                            .on_input(Message::ProjectEnrollCheckoutChanged)
+                            .padding([6, 9])
+                            .size(12)
+                            .width(Length::FillPortion(3)),
+                        button(
+                            text(if form.dispatchable {
+                                "DISPATCHABLE"
+                            } else {
+                                "OBSERVED"
+                            })
+                            .font(FONT_MONO_BOLD)
+                            .size(10),
+                        )
+                        .style(theme::action_button_style(p, form.dispatchable))
+                        .padding([6, 10])
+                        .on_press(Message::ToggleProjectEnrollMode),
+                        button(text("ENROLL").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::primary_button_style(p))
+                            .padding([6, 14])
+                            .on_press(Message::SubmitProjectEnroll),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8),
+            )
+            .padding([10, 16])
+            .width(Length::Fill)
+            .style(theme::table_head_style(p));
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(enroll_form);
+        }
+
+        if filtered_projects.is_empty() {
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(
+                        text("No matching enrolled projects.")
+                            .font(FONT_MONO)
+                            .size(12)
+                            .color(p.muted_foreground),
+                    )
+                    .padding(14),
+                );
+        } else {
+            for proj in filtered_projects {
+                let is_dispatchable = proj.mode.eq_ignore_ascii_case("dispatchable");
+                let mode_tone = if is_dispatchable {
+                    SignalTone::Success
+                } else {
+                    SignalTone::Info
+                };
+                let mode_label = if is_dispatchable {
+                    "DISPATCHABLE"
+                } else {
+                    "OBSERVED"
+                };
+                let source_label = if proj.source.eq_ignore_ascii_case("static") {
+                    "STATIC"
+                } else {
+                    "DYNAMIC"
+                };
+                let checkout_label = proj
+                    .checkout
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(no local checkout)");
+
+                let mut badges = row![
+                    signal_badge(p, mode_tone, mode_label.to_owned()),
+                    signal_badge(p, SignalTone::Queued, source_label.to_owned()),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if proj.cairn_detected {
+                    badges =
+                        badges.push(signal_badge(p, SignalTone::Success, "CAIRN ✓".to_owned()));
+                }
+                if !proj.enabled {
+                    badges =
+                        badges.push(signal_badge(p, SignalTone::Warning, "DISABLED".to_owned()));
+                }
+
+                let proj_row = row![
+                    column![
+                        row![
+                            text(abbreviate_id(&proj.repository, 48))
+                                .font(FONT_MONO_BOLD)
+                                .size(12)
+                                .color(p.foreground),
+                            text(format!("({})", proj.project))
+                                .font(FONT_MONO)
+                                .size(11)
+                                .color(p.muted_foreground),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(abbreviate_id(checkout_label, 84))
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    badges,
+                    button(text("REMOVE").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::danger_button_style(p))
+                        .padding([4, 9])
+                        .on_press(Message::RequestMutation(PendingMutation::RemoveProject {
+                            repository: proj.repository.clone(),
+                            cancel_queued_work: false,
+                        })),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+
+                rows = rows
+                    .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                    .push(container(proj_row).padding([9, 16]).width(Length::Fill));
+            }
+        }
+
+        container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn view_cairn_lifecycle_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let counts = summarize_cairn_stages(&self.snapshot.cairn_changes);
+        let top_repos = summarize_cairn_repos(&self.snapshot.cairn_changes);
+        let filtered = filter_cairn_changes(
+            &self.snapshot.cairn_changes,
+            self.cairn_stage_filter,
+            self.cairn_repo_filter.as_deref(),
+            &self.filter,
+        );
+
+        let stage_pills = [
+            (CairnStageFilter::All, format!("ALL ({})", counts.total)),
+            (
+                CairnStageFilter::Proposal,
+                format!("PROPOSAL ({})", counts.proposal),
+            ),
+            (
+                CairnStageFilter::Design,
+                format!("DESIGN ({})", counts.design),
+            ),
+            (CairnStageFilter::Tasks, format!("TASKS ({})", counts.tasks)),
+            (CairnStageFilter::Ready, format!("READY ({})", counts.ready)),
+            (
+                CairnStageFilter::Archived,
+                format!("ARCHIVED ({})", counts.archived),
+            ),
+        ];
+
+        let mut action_row = row![].spacing(6).align_y(Alignment::Center);
+        for (stage_kind, label) in stage_pills {
+            let active = self.cairn_stage_filter == stage_kind;
+            action_row = action_row.push(
+                button(text(label).font(FONT_MONO_BOLD).size(10))
+                    .style(theme::action_button_style(p, active))
+                    .padding([5, 9])
+                    .on_press(Message::SetCairnStageFilter(stage_kind)),
+            );
+        }
+        action_row = action_row.push(horizontal_space()).push(
+            button(
+                text(if self.cairn_show_create_form {
+                    "CLOSE NEW CHANGE"
+                } else {
+                    "+ NEW CAIRN CHANGE"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10),
+            )
+            .style(theme::action_button_style(p, !self.cairn_show_create_form))
+            .padding([5, 11])
+            .on_press(Message::ToggleCairnCreateForm),
+        );
+
+        let mut repo_chips = row![
+            button(
+                text(format!("ALL REPOS ({})", self.snapshot.cairn_changes.len()))
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+            )
+            .style(theme::action_button_style(
+                p,
+                self.cairn_repo_filter.is_none()
+            ))
+            .padding([4, 8])
+            .on_press(Message::ToggleCairnRepoFilter(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for (repo, count) in top_repos.into_iter().take(MAX_TOP_CAIRN_REPOS) {
+            let active = self.cairn_repo_filter.as_deref() == Some(repo.as_str());
+            let short_repo = repo.rsplit('/').next().unwrap_or(&repo);
+            repo_chips = repo_chips.push(
+                button(
+                    text(format!("{short_repo} ({count})"))
+                        .font(FONT_MONO)
+                        .size(10),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([4, 8])
+                .on_press(Message::ToggleCairnRepoFilter(Some(repo))),
+            );
+        }
+
+        let subtitle = format!(
+            "{} MATCHING · {} ACTIVE · {} READY · {} ARCHIVED",
+            filtered.len(),
+            counts.total_active,
+            counts.ready,
+            counts.archived,
+        );
+        let mut rows = column![
+            panel_header(p, "CAIRN LIFECYCLE", subtitle),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(column![action_row, repo_chips].spacing(8))
+                .padding([9, 16])
+                .width(Length::Fill),
+        ];
+
+        if self.cairn_show_create_form {
+            let form = &self.cairn_create_form;
+            let mut create_col = column![
+                row![
+                    text("SCAFFOLD NEW CAIRN CHANGE")
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .color(p.foreground),
+                    horizontal_space(),
+                    text("POST /v1/cairn/create")
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Repository owner/repo", &form.repository)
+                        .style(theme::input_style(p))
+                        .on_input(Message::CairnCreateRepoChanged)
+                        .padding([6, 9])
+                        .size(12)
+                        .width(Length::FillPortion(2)),
+                    text_input("Change ID (kebab-case)", &form.change_id)
+                        .style(theme::input_style(p))
+                        .on_input(Message::CairnCreateIdChanged)
+                        .padding([6, 9])
+                        .size(12)
+                        .width(Length::FillPortion(2)),
+                    text_input("Domain (optional)", &form.domain)
+                        .style(theme::input_style(p))
+                        .on_input(Message::CairnCreateDomainChanged)
+                        .padding([6, 9])
+                        .size(12)
+                        .width(Length::FillPortion(1)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Problem / Request description…", &form.request)
+                        .style(theme::input_style(p))
+                        .on_input(Message::CairnCreateRequestChanged)
+                        .padding([6, 9])
+                        .size(12)
+                        .width(Length::Fill),
+                    button(text("SCAFFOLD CHANGE").font(FONT_MONO_BOLD).size(11))
+                        .style(theme::primary_button_style(p))
+                        .padding([6, 14])
+                        .on_press(Message::SubmitCairnCreate),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8);
+
+            if !self.snapshot.projects.is_empty() {
+                let mut quick_repos = row![
+                    text("REPOS:")
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                for proj in self.snapshot.projects.iter().take(MAX_TOP_CAIRN_REPOS) {
+                    quick_repos = quick_repos.push(
+                        button(text(proj.project.as_str()).font(FONT_MONO).size(10))
+                            .style(theme::ghost_button_style(p))
+                            .padding([3, 7])
+                            .on_press(Message::CairnCreateRepoChanged(proj.repository.clone())),
+                    );
+                }
+                create_col = create_col.push(quick_repos);
+            }
+
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(create_col)
+                        .padding([10, 16])
+                        .width(Length::Fill)
+                        .style(theme::table_head_style(p)),
+                );
+        }
+
+        if filtered.is_empty() {
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(
+                        text("No matching Cairn lifecycle changes.")
+                            .font(FONT_MONO)
+                            .size(12)
+                            .color(p.muted_foreground),
+                    )
+                    .padding(16),
+                );
+        } else {
+            for change in filtered {
+                let is_inspected = self
+                    .cairn_inspected
+                    .as_ref()
+                    .is_some_and(|(r, c, _)| r == &change.repository && c == &change.change_id);
+                let stage_tone = classify_cairn_stage_tone(&change.stage, change.archived);
+                let stage_label = if change.archived {
+                    "ARCHIVED".to_owned()
+                } else {
+                    change.stage.to_uppercase()
+                };
+
+                // Visual lifecycle stepper: PROPOSAL -> DESIGN -> TASKS X/Y -> READY
+                let proposal_tone = if change.has_proposal {
+                    SignalTone::Success
+                } else {
+                    SignalTone::Queued
+                };
+                let design_tone = if change.has_design {
+                    SignalTone::Success
+                } else if change.has_proposal {
+                    SignalTone::Warning
+                } else {
+                    SignalTone::Queued
+                };
+                let tasks_tone = if change.has_tasks
+                    && change.task_total > 0
+                    && change.task_done >= change.task_total
+                {
+                    SignalTone::Success
+                } else if change.has_tasks {
+                    SignalTone::Info
+                } else {
+                    SignalTone::Queued
+                };
+                let ready_tone = if !change.archived && change.stage.eq_ignore_ascii_case("ready") {
+                    SignalTone::Success
+                } else {
+                    SignalTone::Queued
+                };
+
+                let mut stepper = row![
+                    signal_badge(p, proposal_tone, "PROPOSAL".to_owned()),
+                    text("->")
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground),
+                    signal_badge(p, design_tone, "DESIGN".to_owned()),
+                    text("->")
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground),
+                    signal_badge(
+                        p,
+                        tasks_tone,
+                        format!("TASKS {}/{}", change.task_done, change.task_total),
+                    ),
+                    text("->")
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground),
+                    signal_badge(p, ready_tone, "READY".to_owned()),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center);
+
+                if !change.depends_on.is_empty() {
+                    stepper = stepper.push(Space::with_width(8));
+                    for dep in change.depends_on.iter().take(4) {
+                        stepper =
+                            stepper.push(signal_badge(p, SignalTone::Queued, format!("DEP:{dep}")));
+                    }
+                    if change.depends_on.len() > 4 {
+                        stepper = stepper.push(
+                            text(format!("+{}", change.depends_on.len().saturating_sub(4)))
+                                .font(FONT_MONO)
+                                .size(10)
+                                .color(p.muted_foreground),
+                        );
+                    }
+                }
+
+                let mut info_col = column![
+                    row![
+                        signal_badge(p, stage_tone, stage_label),
+                        text(&change.change_id)
+                            .font(FONT_MONO_BOLD)
+                            .size(13)
+                            .color(p.foreground),
+                        text(&change.repository)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    stepper,
+                ]
+                .spacing(6)
+                .width(Length::Fill);
+
+                if !change.summary.is_empty() {
+                    info_col = info_col.push(
+                        text(abbreviate_id(&change.summary, 140))
+                            .font(FONT_SANS)
+                            .size(12)
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+
+                let inspect_btn = button(
+                    text(if is_inspected { "CLOSE" } else { "INSPECT" })
+                        .font(FONT_MONO_BOLD)
+                        .size(10),
+                )
+                .style(theme::action_button_style(p, is_inspected))
+                .padding([5, 9])
+                .on_press(Message::InspectCairnChange(
+                    change.repository.clone(),
+                    change.change_id.clone(),
+                    change.archived,
+                ));
+
+                let validate_btn = button(text("VALIDATE").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 9])
+                    .on_press(Message::ValidateCairnNow(
+                        change.repository.clone(),
+                        change.change_id.clone(),
+                    ));
+
+                let promote_btn = button(text("PROMOTE").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 9])
+                    .on_press_maybe((!change.archived).then(|| {
+                        Message::RequestMutation(PendingMutation::CairnPromote {
+                            repository: change.repository.clone(),
+                            change_id: change.change_id.clone(),
+                            priority: DEFAULT_CAIRN_PROMOTE_PRIORITY,
+                            interactive: true,
+                            permitted_paths: Vec::new(),
+                            budget_attempts: DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
+                        })
+                    }));
+
+                let archive_btn = button(text("ARCHIVE").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::danger_button_style(p))
+                    .padding([5, 9])
+                    .on_press_maybe((!change.archived).then(|| {
+                        Message::RequestMutation(PendingMutation::CairnArchive {
+                            repository: change.repository.clone(),
+                            change_id: change.change_id.clone(),
+                            reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
+                        })
+                    }));
+
+                let card_row = row![
+                    info_col,
+                    row![inspect_btn, validate_btn, promote_btn, archive_btn]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+
+                rows = rows
+                    .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                    .push(container(card_row).padding([10, 16]).width(Length::Fill));
+            }
+        }
+
+        container(rows)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn view_cairn_inspector<'a>(
+        &'a self,
+        p: KilnPalette,
+        repository: &'a str,
+        change_id: &'a str,
+    ) -> Element<'a, Message> {
+        let mut body = column![
+            panel_header(
+                p,
+                "CAIRN INSPECTOR & ARTIFACT EDITOR",
+                format!("{repository} · {change_id}"),
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        if self.cairn_detail_loading && self.cairn_detail.is_none() {
+            body = body.push(
+                container(
+                    text("Loading Cairn artifacts and task checklist…")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
+            return container(body)
+                .width(Length::Fill)
+                .style(theme::framed_panel_style(p))
+                .into();
+        }
+
+        let Some(detail) = &self.cairn_detail else {
+            body = body.push(
+                container(
+                    row![
+                        text("Cairn change detail unavailable.")
+                            .font(FONT_MONO)
+                            .size(12)
+                            .color(p.muted_foreground)
+                            .width(Length::Fill),
+                        button(text("CLOSE").font(FONT_MONO_BOLD).size(10))
+                            .style(theme::secondary_button_style(p))
+                            .padding([4, 9])
+                            .on_press(Message::CloseCairnInspector),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding(16),
+            );
+            return container(body)
+                .width(Length::Fill)
+                .style(theme::framed_panel_style(p))
+                .into();
+        };
+
+        let stage_tone = classify_cairn_stage_tone(&detail.stage, detail.archived);
+        let stage_label = if detail.archived {
+            "ARCHIVED".to_owned()
+        } else {
+            detail.stage.to_uppercase()
+        };
+
+        // Top inspector bar: Artifact switcher tabs + stage badge + SAVE + CLOSE.
+        let artifact_tabs = [
+            CairnArtifactTab::Proposal,
+            CairnArtifactTab::Design,
+            CairnArtifactTab::Tasks,
+        ];
+        let mut tab_bar = row![
+            signal_badge(p, stage_tone, stage_label),
+            Space::with_width(6),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for tab_kind in artifact_tabs {
+            let active = self.cairn_artifact_tab == tab_kind;
+            tab_bar = tab_bar.push(
+                button(text(tab_kind.label()).font(FONT_MONO_BOLD).size(10))
+                    .style(theme::action_button_style(p, active))
+                    .padding([5, 10])
+                    .on_press(Message::SelectCairnArtifactTab(tab_kind)),
+            );
+        }
+        if !detail.specs.is_empty() {
+            tab_bar = tab_bar.push(
+                text(format!("SPECS: {}", detail.specs.join(", ")))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+            );
+        }
+        tab_bar = tab_bar
+            .push(horizontal_space())
+            .push(
+                button(text("SAVE ARTIFACT").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 12])
+                    .on_press_maybe((!detail.archived).then_some(Message::SaveCairnArtifact)),
+            )
+            .push(
+                button(text("CLOSE").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::CloseCairnInspector),
+            );
+
+        let editor = text_editor(&self.cairn_artifact_editor)
+            .on_action(Message::CairnArtifactEdited)
+            .style(theme::editor_style())
+            .font(FONT_MONO)
+            .height(Length::Fixed(240.0));
+
+        // Task progress checklist preview ([x] / [ ]).
+        let mut tasks_col = column![
+            text(format!(
+                "TASK PROGRESS CHECKLIST ({} ITEMS)",
+                detail.task_items.len()
+            ))
+            .font(FONT_MONO_BOLD)
+            .size(10)
+            .color(p.muted_foreground),
+        ]
+        .spacing(4);
+        if detail.task_items.is_empty() {
+            tasks_col = tasks_col.push(
+                text("No task checklist items parsed from tasks.md.")
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+            );
+        } else {
+            for item in &detail.task_items {
+                let mark = if item.done { "[x]" } else { "[ ]" };
+                let mark_color = if item.done {
+                    p.success
+                } else {
+                    p.muted_foreground
+                };
+                tasks_col = tasks_col.push(
+                    row![
+                        text(mark).font(FONT_MONO_BOLD).size(11).color(mark_color),
+                        text(&item.text)
+                            .font(FONT_SANS)
+                            .size(12)
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        // Dependencies row (depends_on) with + ADD DEP input/button and per-dep × remove button.
+        let mut deps_row = row![
+            text("DEPENDENCIES:")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if detail.depends_on.is_empty() {
+            deps_row = deps_row.push(
+                text("none")
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+            );
+        } else {
+            for dep in &detail.depends_on {
+                deps_row = deps_row.push(
+                    container(
+                        row![
+                            text(dep).font(FONT_MONO_BOLD).size(10).color(p.foreground),
+                            button(text("×").font(FONT_MONO_BOLD).size(10))
+                                .style(theme::ghost_button_style(p))
+                                .padding([1, 5])
+                                .on_press(Message::RequestMutation(PendingMutation::CairnDepend {
+                                    repository: detail.repository.clone(),
+                                    change_id: detail.change_id.clone(),
+                                    dependency: dep.clone(),
+                                    action: "remove".to_owned(),
+                                })),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([3, 7])
+                    .style(theme::table_head_style(p)),
+                );
+            }
+        }
+        deps_row = deps_row
+            .push(horizontal_space())
+            .push(
+                text_input("dep change-id", &self.cairn_depend_input)
+                    .style(theme::input_style(p))
+                    .on_input(Message::CairnDependInputChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(180.0)),
+            )
+            .push(
+                button(text("+ ADD DEP").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::AddCairnDependency),
+            );
+
+        // Live Gate Validation box.
+        let mut validation_col = column![
+            row![
+                text("GATE VALIDATION")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground),
+                horizontal_space(),
+                button(text("VALIDATE GATES").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 11])
+                    .on_press(Message::ValidateCairnNow(
+                        detail.repository.clone(),
+                        detail.change_id.clone(),
+                    )),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        if let Some(val) = self
+            .cairn_validation
+            .as_ref()
+            .filter(|v| v.repository == detail.repository && v.change_id == detail.change_id)
+        {
+            let (tone, badge) = if val.passed {
+                (SignalTone::Success, "GATES PASSED")
+            } else {
+                (SignalTone::Danger, "GATES FAILED")
+            };
+            validation_col = validation_col.push(
+                row![
+                    signal_badge(p, tone, badge.to_owned()),
+                    text(format!(
+                        "STAGE: {}  ·  TASKS: {}/{}",
+                        val.stage.to_uppercase(),
+                        val.task_done,
+                        val.task_total,
+                    ))
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.foreground),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            for err in &val.errors {
+                validation_col = validation_col.push(
+                    text(format!("ERR   {err}"))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.danger),
+                );
+            }
+            for warn in &val.warnings {
+                validation_col = validation_col.push(
+                    text(format!("WARN  {warn}"))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.warning),
+                );
+            }
+        } else {
+            validation_col = validation_col.push(
+                text("Click VALIDATE GATES to verify proposal, design, tasks, and spec deltas.")
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+            );
+        }
+
+        // Promote controls + Archive button.
+        let pform = &self.cairn_promote_form;
+        let promote_row = row![
+            text("PRIORITY")
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground),
+            text_input("1..255", &pform.priority)
+                .style(theme::input_style(p))
+                .on_input(Message::CairnPromotePriorityChanged)
+                .padding([5, 8])
+                .size(11)
+                .width(Length::Fixed(64.0)),
+            text("BUDGET")
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground),
+            text_input("1..10", &pform.budget_attempts)
+                .style(theme::input_style(p))
+                .on_input(Message::CairnPromoteBudgetChanged)
+                .padding([5, 8])
+                .size(11)
+                .width(Length::Fixed(56.0)),
+            text_input(
+                "Permitted paths (comma-sep, optional)",
+                &pform.permitted_paths
+            )
+            .style(theme::input_style(p))
+            .on_input(Message::CairnPromotePathsChanged)
+            .padding([5, 8])
+            .size(11)
+            .width(Length::Fill),
+            button(
+                text(if pform.interactive {
+                    "FLEET"
+                } else {
+                    "LATTICE"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10),
+            )
+            .style(theme::action_button_style(p, pform.interactive))
+            .padding([5, 10])
+            .on_press(Message::ToggleCairnPromoteInteractive),
+            button(text("PROMOTE TO WORK QUEUE").font(FONT_MONO_BOLD).size(10),)
+                .style(theme::primary_button_style(p))
+                .padding([5, 12])
+                .on_press_maybe((!detail.archived).then_some(Message::SubmitCairnPromote)),
+            button(text("ARCHIVE CHANGE").font(FONT_MONO_BOLD).size(10))
+                .style(theme::danger_button_style(p))
+                .padding([5, 11])
+                .on_press_maybe((!detail.archived).then(|| {
+                    Message::RequestMutation(PendingMutation::CairnArchive {
+                        repository: detail.repository.clone(),
+                        change_id: detail.change_id.clone(),
+                        reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
+                    })
+                })),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        body = body.push(
+            container(
+                column![
+                    tab_bar,
+                    editor,
+                    horizontal_rule(1).style(theme::hairline_rule_style(p)),
+                    tasks_col,
+                    horizontal_rule(1).style(theme::hairline_rule_style(p)),
+                    deps_row,
+                    horizontal_rule(1).style(theme::hairline_rule_style(p)),
+                    container(validation_col)
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(theme::table_head_style(p)),
+                    horizontal_rule(1).style(theme::hairline_rule_style(p)),
+                    promote_row,
+                ]
+                .spacing(10),
+            )
+            .padding(14)
+            .width(Length::Fill),
+        );
+
+        container(body)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
     }
 
     fn view_egglog(&self, p: KilnPalette) -> Element<'_, Message> {

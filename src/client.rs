@@ -8,18 +8,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::core::{
-    ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CockpitSnapshot, ComputeScaleInput,
+    ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CairnChangeDetailView,
+    CairnChangeSummaryView, CairnValidationResultView, CockpitSnapshot, ComputeScaleInput,
     DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL,
     HerdrPaneMeta, LivePolicyView, MergeTrainStatusView, PendingMutation, PrApprovalView,
-    ReconcilePlanSummary, RemediationPreview, WatchPollBatch, WorkloadIdentityView, api_prefix,
-    build_attempt_prompt_payload, build_compute_scale_payload, build_force_clear_request,
-    build_pane_capture_ansi_subpath, build_pane_capture_subpath, enrich_work_meta_with_fallbacks,
-    pane_meta_key, parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json,
-    parse_claims_json, parse_live_policy_json, parse_machines_json, parse_merge_train_status_json,
-    parse_reconcile_plan_json, parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json,
-    parse_watch_poll_batch, parse_windows_json, parse_windows_meta_json, parse_work_json,
-    parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
-    sanitize_bearer_token, summarize_pane_osc7501,
+    ProjectRecordView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch,
+    WorkloadIdentityView, api_prefix, build_admit_work_payload, build_attempt_prompt_payload,
+    build_cairn_archive_payload, build_cairn_artifact_payload, build_cairn_create_payload,
+    build_cairn_depend_payload, build_cairn_detail_subpath, build_cairn_promote_payload,
+    build_cairn_validate_payload, build_cancel_work_request, build_compute_scale_payload,
+    build_enroll_project_payload, build_force_clear_request, build_pane_capture_ansi_subpath,
+    build_pane_capture_subpath, build_promote_work_fleet_request, build_remove_project_payload,
+    build_reprioritize_work_request, build_reset_work_budget_request,
+    build_window_interrupt_request, build_window_keys_request, build_window_send_request,
+    enrich_work_meta_with_fallbacks, pane_meta_key, parse_approvals_json, parse_attempts_json,
+    parse_autoscale_decision_json, parse_cairn_changes_json, parse_cairn_detail_json,
+    parse_cairn_validation_json, parse_claims_json, parse_live_policy_json, parse_machines_json,
+    parse_merge_train_status_json, parse_projects_json, parse_reconcile_plan_json,
+    parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
+    parse_windows_json, parse_windows_meta_json, parse_work_json, parse_work_meta_and_summary,
+    parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
+    summarize_pane_osc7501,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -272,6 +281,44 @@ fn fetch_workload_identity(client: &ureq::Agent, base_url: &str) -> Option<Workl
     parse_workload_identity_json(&discovery, &jwks)
 }
 
+fn fetch_projects(
+    client: &ureq::Agent,
+    base_url: &str,
+    prefix: &str,
+) -> Option<Vec<ProjectRecordView>> {
+    fetch_json(client, &format!("{base_url}{prefix}/projects"))
+        .ok()
+        .map(|val| parse_projects_json(&val))
+}
+
+fn fetch_cairn_changes(
+    client: &ureq::Agent,
+    base_url: &str,
+    prefix: &str,
+) -> Option<Vec<CairnChangeSummaryView>> {
+    fetch_json(
+        client,
+        &format!("{base_url}{prefix}/cairn/changes?include_archived=true"),
+    )
+    .ok()
+    .map(|val| parse_cairn_changes_json(&val))
+}
+
+/// Fetch full Cairn change artifacts and task checklist from `GET {prefix}/cairn/detail`.
+pub fn fetch_cairn_detail(
+    base_url: &str,
+    repository: &str,
+    change_id: &str,
+    archived: bool,
+) -> Result<CairnChangeDetailView, String> {
+    let subpath = build_cairn_detail_subpath(repository, change_id, archived)?;
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}{subpath}");
+    let val = fetch_json(agent(), &url)?;
+    parse_cairn_detail_json(&val)
+        .ok_or_else(|| format!("decode {url}: unexpected Cairn detail payload"))
+}
+
 /// Poll `GET /v1/watch?since=<rv>` (or `/api/fleet/watch?since=<rv>`),
 /// surfacing `410 Gone` (and `400` stale/ahead cursor) as `WatchPollBatch { resync_required: true, .. }`.
 pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchPollBatch, String> {
@@ -350,6 +397,8 @@ fn fetch_legacy_snapshot(
     let approvals = fetch_approvals(client, base_url, prefix).unwrap_or_default();
     let merge_train = fetch_merge_train_status(client, base_url, prefix);
     let workload_identity = fetch_workload_identity(client, base_url);
+    let projects = fetch_projects(client, base_url, prefix).unwrap_or_default();
+    let cairn_changes = fetch_cairn_changes(client, base_url, prefix).unwrap_or_default();
 
     match machines_res {
         Ok(machines_val) => {
@@ -394,6 +443,8 @@ fn fetch_legacy_snapshot(
                 approvals,
                 merge_train,
                 workload_identity,
+                projects,
+                cairn_changes,
             }
         }
         Err(err) => CockpitSnapshot {
@@ -439,6 +490,12 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                     snap.merge_train = Some(merge_train);
                 }
                 snap.workload_identity = fetch_workload_identity(client, base_url);
+                if let Some(projects) = fetch_projects(client, base_url, prefix) {
+                    snap.projects = projects;
+                }
+                if let Some(cairn_changes) = fetch_cairn_changes(client, base_url, prefix) {
+                    snap.cairn_changes = cairn_changes;
+                }
                 snap
             } else {
                 fetch_legacy_snapshot(client, base_url, prefix, now_ms)
@@ -520,6 +577,7 @@ pub struct MutationOutcome {
     pub message: String,
     pub live_policy: Option<LivePolicyView>,
     pub autoscale_decision: Option<AutoscaleDecisionView>,
+    pub cairn_validation: Option<CairnValidationResultView>,
 }
 
 impl MutationOutcome {
@@ -528,6 +586,7 @@ impl MutationOutcome {
             message,
             live_policy: None,
             autoscale_decision: None,
+            cairn_validation: None,
         }
     }
 }
@@ -696,6 +755,7 @@ pub fn execute_mutation(
                 message,
                 live_policy,
                 autoscale_decision: None,
+                cairn_validation: None,
             });
         }
         PendingMutation::ApplyRemediation {
@@ -800,6 +860,7 @@ pub fn execute_mutation(
                 message,
                 live_policy: None,
                 autoscale_decision,
+                cairn_validation: None,
             });
         }
         PendingMutation::MergeTrainPause { pause } => {
@@ -830,6 +891,231 @@ pub fn execute_mutation(
             }),
             format!("Dequeued PR #{pr_number} from merge train."),
         ),
+        PendingMutation::AdmitWork {
+            repository,
+            title,
+            requested_outcome,
+            priority,
+            permitted_paths,
+            interactive,
+            budget_attempts,
+        } => {
+            let body = build_admit_work_payload(
+                repository,
+                title,
+                requested_outcome,
+                *priority,
+                permitted_paths,
+                *interactive,
+                *budget_attempts,
+            )?;
+            (
+                "/work/admit".to_owned(),
+                body,
+                format!("Admitted work '{title}' on {repository} (P{priority})."),
+            )
+        }
+        PendingMutation::ReprioritizeWork {
+            work_id,
+            title,
+            priority,
+        } => {
+            let (path, body) = build_reprioritize_work_request(work_id, *priority)?;
+            (
+                path,
+                body,
+                format!("Reprioritized '{title}' to P{priority}."),
+            )
+        }
+        PendingMutation::ResetWorkBudget {
+            work_id,
+            title,
+            add_attempts,
+        } => {
+            let (path, body) = build_reset_work_budget_request(work_id, *add_attempts)?;
+            (
+                path,
+                body,
+                format!("Added +{add_attempts} attempts to '{title}' budget."),
+            )
+        }
+        PendingMutation::PromoteWorkFleet {
+            work_id,
+            title,
+            interactive,
+        } => {
+            let (path, body) = build_promote_work_fleet_request(work_id, *interactive)?;
+            let label = if *interactive {
+                format!("Promoted '{title}' to Fleet interactive dispatch.")
+            } else {
+                format!("Moved '{title}' to Lattice batch dispatch.")
+            };
+            (path, body, label)
+        }
+        PendingMutation::CancelWork {
+            work_id,
+            title,
+            reason,
+        } => {
+            let (path, body) = build_cancel_work_request(work_id, reason)?;
+            (path, body, format!("Cancelled work '{title}'."))
+        }
+        PendingMutation::SendWindowText {
+            machine,
+            pane_id,
+            text,
+        } => {
+            let (path, body) = build_window_send_request(machine, pane_id, text)?;
+            (path, body, format!("Sent text to {machine}:{pane_id}."))
+        }
+        PendingMutation::SendWindowKeys {
+            machine,
+            pane_id,
+            keys,
+        } => {
+            let (path, body) = build_window_keys_request(machine, pane_id, keys)?;
+            (
+                path,
+                body,
+                format!("Sent keys [{}] to {machine}:{pane_id}.", keys.join(" ")),
+            )
+        }
+        PendingMutation::InterruptWindow { machine, pane_id } => {
+            let (path, body) = build_window_interrupt_request(machine, pane_id)?;
+            (path, body, format!("Interrupted {machine}:{pane_id}."))
+        }
+        PendingMutation::EnrollProject {
+            repository,
+            project,
+            checkout,
+            mode,
+        } => {
+            let body =
+                build_enroll_project_payload(repository, project, checkout.as_deref(), mode)?;
+            (
+                "/projects/enroll".to_owned(),
+                body,
+                format!("Enrolled project '{project}' ({repository}, {mode})."),
+            )
+        }
+        PendingMutation::RemoveProject {
+            repository,
+            cancel_queued_work,
+        } => {
+            let body = build_remove_project_payload(repository, *cancel_queued_work)?;
+            (
+                "/projects/remove".to_owned(),
+                body,
+                format!("Removed dynamic project '{repository}'."),
+            )
+        }
+        PendingMutation::CairnCreate {
+            repository,
+            change_id,
+            request,
+            domain,
+        } => {
+            let body =
+                build_cairn_create_payload(repository, change_id, request, domain.as_deref())?;
+            (
+                "/cairn/create".to_owned(),
+                body,
+                format!("Scaffolded Cairn change '{change_id}' on {repository}."),
+            )
+        }
+        PendingMutation::CairnUpdateArtifact {
+            repository,
+            change_id,
+            artifact,
+            content,
+        } => {
+            let body = build_cairn_artifact_payload(repository, change_id, artifact, content)?;
+            (
+                "/cairn/artifact".to_owned(),
+                body,
+                format!("Saved Cairn '{artifact}.md' on {repository} ({change_id})."),
+            )
+        }
+        PendingMutation::CairnValidate {
+            repository,
+            change_id,
+        } => {
+            let body = build_cairn_validate_payload(repository, change_id)?;
+            let url = format!("{base_url}{prefix}/cairn/validate");
+            let val = post_json_value(client, base_url, &url, body)?;
+            let validation = parse_cairn_validation_json(&val);
+            let message = match &validation {
+                Some(res) if res.passed => format!(
+                    "Cairn gates PASSED for '{}' ({}, {}/{} tasks).",
+                    res.change_id, res.stage, res.task_done, res.task_total
+                ),
+                Some(res) => format!(
+                    "Cairn gates FAILED for '{}': {} error(s), {} warning(s).",
+                    res.change_id,
+                    res.errors.len(),
+                    res.warnings.len()
+                ),
+                None => format!("Validated Cairn change '{change_id}' on {repository}."),
+            };
+            return Ok(MutationOutcome {
+                message,
+                live_policy: None,
+                autoscale_decision: None,
+                cairn_validation: validation,
+            });
+        }
+        PendingMutation::CairnDepend {
+            repository,
+            change_id,
+            dependency,
+            action,
+        } => {
+            let body = build_cairn_depend_payload(repository, change_id, dependency, action)?;
+            (
+                "/cairn/depend".to_owned(),
+                body,
+                format!(
+                    "{} dependency '{dependency}' on {repository} ({change_id}).",
+                    if action == "add" { "Added" } else { "Removed" }
+                ),
+            )
+        }
+        PendingMutation::CairnPromote {
+            repository,
+            change_id,
+            priority,
+            interactive,
+            permitted_paths,
+            budget_attempts,
+        } => {
+            let body = build_cairn_promote_payload(
+                repository,
+                change_id,
+                *priority,
+                *interactive,
+                permitted_paths,
+                *budget_attempts,
+            )?;
+            (
+                "/cairn/promote".to_owned(),
+                body,
+                format!(
+                    "Promoted Cairn change '{change_id}' on {repository} to work queue (P{priority})."
+                ),
+            )
+        }
+        PendingMutation::CairnArchive {
+            repository,
+            change_id,
+            reason,
+        } => {
+            let body = build_cairn_archive_payload(repository, change_id, reason.as_deref())?;
+            (
+                "/cairn/archive".to_owned(),
+                body,
+                format!("Archived Cairn change '{change_id}' on {repository}."),
+            )
+        }
     };
     let url = format!("{base_url}{prefix}{subpath}");
     post_json(client, base_url, &url, payload)?;

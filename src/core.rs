@@ -13,8 +13,8 @@ use serde_json::Value;
 
 pub use kiln_ui_core::DEFAULT_NUDGE_TEMPLATE;
 pub use kiln_ui_core::fleet_snapshot::{
-    ClaimSnapshot as ClaimRow, CockpitSection as CockpitTab, FinalizerSnapshot as FinalizerRow,
-    PaneSnapshot as PaneRow, WorkSnapshot as WorkRow,
+    ClaimSnapshot as ClaimRow, FinalizerSnapshot as FinalizerRow, PaneSnapshot as PaneRow,
+    WorkSnapshot as WorkRow,
 };
 pub use kiln_ui_core::identity::SignalTone;
 /// Kiln's authoritative 30-second snapshot freshness window for state mutations.
@@ -68,6 +68,105 @@ pub const DEFAULT_AUTOSCALE_PRESSURE_PERMILLE: u16 = 500;
 pub const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:8095";
 /// Default tailnet/production Kiln Factory console endpoint.
 pub const DEFAULT_REMOTE_URL: &str = "https://kiln.blr.dev";
+/// Number of queued work items shown per page in View 3 by default.
+pub const WORK_PAGE_SIZE: usize = 50;
+/// Maximum number of top repository filter chips rendered in View 3.
+pub const MAX_TOP_WORK_REPOS: usize = 6;
+/// Default priority pre-filled in the View 3 `+ ADMIT WORK` form.
+pub const DEFAULT_WORK_PRIORITY: u64 = 80;
+/// Maximum priority accepted for `/v1/work/admit` and `/v1/work/{id}/priority`.
+pub const MAX_WORK_PRIORITY: u64 = 255;
+/// Default attempt budget pre-filled in the View 3 `+ ADMIT WORK` form.
+pub const DEFAULT_WORK_BUDGET_ATTEMPTS: u32 = 3;
+/// Maximum attempt budget accepted for `/v1/work/admit` and budget resets.
+pub const MAX_WORK_BUDGET_ATTEMPTS: u32 = 10;
+/// Maximum permitted paths attached to a single admitted work item.
+pub const MAX_WORK_PERMITTED_PATHS: usize = 32;
+/// Maximum UTF-8 byte length for a work cancellation reason.
+pub const MAX_WORK_CANCEL_REASON_BYTES: usize = 256;
+/// Default cancellation reason sent on `POST /v1/work/{id}/cancel`.
+pub const DEFAULT_WORK_CANCEL_REASON: &str = "cancelled via kiln-cockpit-gui";
+/// Maximum UTF-8 byte length for `POST /v1/machines/{host}/windows/{pane}/send`.
+pub const MAX_WINDOW_SEND_BYTES: usize = 4_096;
+/// Maximum number of key tokens sent in one `POST /v1/machines/{host}/windows/{pane}/keys` call.
+pub const MAX_WINDOW_KEYS: usize = 32;
+/// Default priority pre-filled for Cairn promote-to-work-queue actions.
+pub const DEFAULT_CAIRN_PROMOTE_PRIORITY: u8 = 80;
+/// Default attempt budget pre-filled for Cairn promote-to-work-queue actions.
+pub const DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS: u32 = 3;
+/// Maximum character length for a Cairn kebab-case `change_id`.
+pub const MAX_CAIRN_CHANGE_ID_CHARS: usize = 64;
+/// Maximum UTF-8 byte length for a Cairn create problem/request description.
+pub const MAX_CAIRN_REQUEST_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length for a Cairn artifact markdown save (`proposal`, `design`, `tasks`).
+pub const MAX_CAIRN_ARTIFACT_BYTES: usize = 262_144;
+/// Maximum UTF-8 byte length for a Cairn archive reason.
+pub const MAX_CAIRN_ARCHIVE_REASON_BYTES: usize = 256;
+/// Default archive reason sent on `POST /v1/cairn/archive`.
+pub const DEFAULT_CAIRN_ARCHIVE_REASON: &str = "archived via kiln-cockpit-gui";
+/// Maximum character length for a dynamic project slug.
+pub const MAX_PROJECT_SLUG_CHARS: usize = 64;
+/// Maximum UTF-8 byte length for a dynamic project checkout path.
+pub const MAX_PROJECT_CHECKOUT_BYTES: usize = 512;
+/// Maximum number of top repository filter chips rendered in View 5 Cairn Lifecycle.
+pub const MAX_TOP_CAIRN_REPOS: usize = 6;
+
+/// Active section / view inside the Kiln Steering Cockpit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CockpitTab {
+    Machines,
+    Claims,
+    Work,
+    Panes,
+    Cairn,
+    Egglog,
+}
+
+impl CockpitTab {
+    /// Canonical lowercase CLI/wire identifier for this section.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machines => "machines",
+            Self::Claims => "claims",
+            Self::Work => "work",
+            Self::Panes => "panes",
+            Self::Cairn => "cairn",
+            Self::Egglog => "egglog",
+        }
+    }
+
+    /// Parse a CLI or query view name into a [`CockpitTab`].
+    #[cfg(test)]
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "machines" => Ok(Self::Machines),
+            "claims" => Ok(Self::Claims),
+            "work" => Ok(Self::Work),
+            "panes" => Ok(Self::Panes),
+            "cairn" => Ok(Self::Cairn),
+            "egglog" => Ok(Self::Egglog),
+            other => Err(format!(
+                "unknown view '{other}' (expected machines, claims, work, panes, cairn, or egglog)"
+            )),
+        }
+    }
+
+    /// Advance to the next section in tab order.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Machines => Self::Claims,
+            Self::Claims => Self::Work,
+            Self::Work => Self::Panes,
+            Self::Panes => Self::Cairn,
+            Self::Cairn => Self::Egglog,
+            Self::Egglog => Self::Machines,
+        }
+    }
+}
 
 /// Sample Egglog workflow-equivalence request pre-loaded into the Verifier tab.
 pub const SAMPLE_EGGLOG_WORKFLOW: &str = r#"{
@@ -94,11 +193,12 @@ pub const SAMPLE_EGGLOG_MERGE: &str = r#"{
 }"#;
 
 /// Ordered cockpit tabs paired with their desktop UI labels.
-pub const COCKPIT_TABS: [(CockpitTab, &str); 5] = [
+pub const COCKPIT_TABS: [(CockpitTab, &str); 6] = [
     (CockpitTab::Machines, "Machines"),
     (CockpitTab::Claims, "Claims"),
     (CockpitTab::Work, "Work Queue"),
     (CockpitTab::Panes, "Live Panes"),
+    (CockpitTab::Cairn, "Cairn & Projects"),
     (CockpitTab::Egglog, "Egglog Verifier"),
 ];
 
@@ -386,6 +486,14 @@ pub struct WorkItemMeta {
     #[serde(default)]
     pub identity: String,
     #[serde(default)]
+    pub work_id: String,
+    #[serde(default)]
+    pub requested_outcome: Option<String>,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
     pub exhausted: bool,
     #[serde(default)]
     pub attempt_count: u32,
@@ -403,6 +511,72 @@ pub struct WorkItemMeta {
     pub blocked_reasons: Vec<String>,
     #[serde(default)]
     pub has_server_budget: bool,
+}
+
+/// View 3 Work Queue status filter pill selection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkStatusFilter {
+    #[default]
+    All,
+    FleetReady,
+    Exhausted,
+    Blocked,
+    Lattice,
+}
+
+/// View 3 Work Queue sort ordering mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkSortMode {
+    #[default]
+    Priority,
+    Repository,
+    State,
+}
+
+impl WorkSortMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Priority => "SORT: PRIO",
+            Self::Repository => "SORT: REPO",
+            Self::State => "SORT: STATE",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Priority => Self::Repository,
+            Self::Repository => Self::State,
+            Self::State => Self::Priority,
+        }
+    }
+}
+
+/// Editable View 3 `+ ADMIT WORK` form state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkAdmitForm {
+    pub repository: String,
+    pub title: String,
+    pub requested_outcome: String,
+    pub permitted_paths: String,
+    pub priority: String,
+    pub interactive: bool,
+    pub budget_attempts: String,
+}
+
+impl Default for WorkAdmitForm {
+    fn default() -> Self {
+        Self {
+            repository: String::new(),
+            title: String::new(),
+            requested_outcome: String::new(),
+            permitted_paths: String::new(),
+            priority: DEFAULT_WORK_PRIORITY.to_string(),
+            interactive: true,
+            budget_attempts: DEFAULT_WORK_BUDGET_ATTEMPTS.to_string(),
+        }
+    }
 }
 
 /// Queue-level summary counters returned by `/v1/work` and `/v1/snapshot`.
@@ -435,6 +609,181 @@ pub fn work_meta_key(repository: &str, title: &str) -> String {
     format!("{repository}\0{title}")
 }
 
+/// Enrolled project record returned by `GET {prefix}/projects`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectRecordView {
+    pub repository: String,
+    pub project: String,
+    pub checkout: Option<String>,
+    pub mode: String,
+    pub source: String,
+    pub enabled: bool,
+    pub cairn_detected: bool,
+    pub added_at_ms: u64,
+}
+
+/// Summary row for one Cairn lifecycle change returned by `GET {prefix}/cairn/changes`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CairnChangeSummaryView {
+    pub repository: String,
+    pub change_id: String,
+    pub stage: String,
+    pub archived: bool,
+    pub has_proposal: bool,
+    pub has_design: bool,
+    pub has_tasks: bool,
+    pub task_done: u32,
+    pub task_total: u32,
+    pub depends_on: Vec<String>,
+    pub summary: String,
+    pub updated_ms: u64,
+}
+
+/// Single task checklist entry inside a Cairn change detail view.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CairnTaskItemView {
+    pub index: usize,
+    pub done: bool,
+    pub text: String,
+}
+
+/// Full Cairn change artifacts and task checklist returned by `GET {prefix}/cairn/detail`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CairnChangeDetailView {
+    pub repository: String,
+    pub change_id: String,
+    pub stage: String,
+    pub archived: bool,
+    pub proposal: String,
+    pub design: String,
+    pub tasks: String,
+    pub task_items: Vec<CairnTaskItemView>,
+    pub depends_on: Vec<String>,
+    pub specs: Vec<String>,
+}
+
+/// Gate validation result returned by `POST {prefix}/cairn/validate`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CairnValidationResultView {
+    pub repository: String,
+    pub change_id: String,
+    pub passed: bool,
+    pub stage: String,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub task_done: u32,
+    pub task_total: u32,
+}
+
+/// View 5 stage filter pill selection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CairnStageFilter {
+    #[default]
+    All,
+    Proposal,
+    Design,
+    Tasks,
+    Ready,
+    Archived,
+}
+
+/// Active artifact editor tab inside the View 5 Cairn Inspector.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CairnArtifactTab {
+    #[default]
+    Proposal,
+    Design,
+    Tasks,
+}
+
+impl CairnArtifactTab {
+    /// Wire artifact identifier expected by `POST {prefix}/cairn/artifact`.
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Proposal => "proposal",
+            Self::Design => "design",
+            Self::Tasks => "tasks",
+        }
+    }
+
+    /// Uppercase markdown tab label rendered in the inspector header.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Proposal => "PROPOSAL.MD",
+            Self::Design => "DESIGN.MD",
+            Self::Tasks => "TASKS.MD",
+        }
+    }
+}
+
+/// Aggregated stage counts across listed Cairn changes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CairnStageCounts {
+    pub total: usize,
+    pub total_active: usize,
+    pub proposal: usize,
+    pub design: usize,
+    pub tasks: usize,
+    pub ready: usize,
+    pub archived: usize,
+}
+
+/// Editable View 5 `+ ENROLL PROJECT` form state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectEnrollForm {
+    pub repository: String,
+    pub project: String,
+    pub checkout: String,
+    pub dispatchable: bool,
+}
+
+impl Default for ProjectEnrollForm {
+    fn default() -> Self {
+        Self {
+            repository: String::new(),
+            project: String::new(),
+            checkout: String::new(),
+            dispatchable: true,
+        }
+    }
+}
+
+/// Editable View 5 `+ NEW CAIRN CHANGE` form state.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CairnCreateForm {
+    pub repository: String,
+    pub change_id: String,
+    pub request: String,
+    pub domain: String,
+}
+
+/// Editable View 5 Cairn promote-to-work-queue controls.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CairnPromoteForm {
+    pub priority: String,
+    pub interactive: bool,
+    pub permitted_paths: String,
+    pub budget_attempts: String,
+}
+
+impl Default for CairnPromoteForm {
+    fn default() -> Self {
+        Self {
+            priority: DEFAULT_CAIRN_PROMOTE_PRIORITY.to_string(),
+            interactive: true,
+            permitted_paths: String::new(),
+            budget_attempts: DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
@@ -464,6 +813,10 @@ pub struct CockpitSnapshot {
     pub merge_train: Option<MergeTrainStatusView>,
     #[serde(default)]
     pub workload_identity: Option<WorkloadIdentityView>,
+    #[serde(default)]
+    pub projects: Vec<ProjectRecordView>,
+    #[serde(default)]
+    pub cairn_changes: Vec<CairnChangeSummaryView>,
 }
 
 /// One typed watch delta frame parsed from `GET /v1/watch?since=<rv>`.
@@ -578,6 +931,94 @@ pub enum PendingMutation {
     },
     MergeTrainDequeue {
         pr_number: u64,
+    },
+    AdmitWork {
+        repository: String,
+        title: String,
+        requested_outcome: String,
+        priority: u64,
+        permitted_paths: Vec<String>,
+        interactive: bool,
+        budget_attempts: u32,
+    },
+    ReprioritizeWork {
+        work_id: String,
+        title: String,
+        priority: u64,
+    },
+    ResetWorkBudget {
+        work_id: String,
+        title: String,
+        add_attempts: u32,
+    },
+    PromoteWorkFleet {
+        work_id: String,
+        title: String,
+        interactive: bool,
+    },
+    CancelWork {
+        work_id: String,
+        title: String,
+        reason: String,
+    },
+    SendWindowText {
+        machine: String,
+        pane_id: String,
+        text: String,
+    },
+    SendWindowKeys {
+        machine: String,
+        pane_id: String,
+        keys: Vec<String>,
+    },
+    InterruptWindow {
+        machine: String,
+        pane_id: String,
+    },
+    EnrollProject {
+        repository: String,
+        project: String,
+        checkout: Option<String>,
+        mode: String,
+    },
+    RemoveProject {
+        repository: String,
+        cancel_queued_work: bool,
+    },
+    CairnCreate {
+        repository: String,
+        change_id: String,
+        request: String,
+        domain: Option<String>,
+    },
+    CairnUpdateArtifact {
+        repository: String,
+        change_id: String,
+        artifact: String,
+        content: String,
+    },
+    CairnValidate {
+        repository: String,
+        change_id: String,
+    },
+    CairnDepend {
+        repository: String,
+        change_id: String,
+        dependency: String,
+        action: String,
+    },
+    CairnPromote {
+        repository: String,
+        change_id: String,
+        priority: u8,
+        interactive: bool,
+        permitted_paths: Vec<String>,
+        budget_attempts: u32,
+    },
+    CairnArchive {
+        repository: String,
+        change_id: String,
+        reason: Option<String>,
     },
 }
 
@@ -712,6 +1153,131 @@ impl PendingMutation {
             }
             Self::MergeTrainDequeue { pr_number } => {
                 format!("DEQUEUE PR #{pr_number} from merge train?")
+            }
+            Self::AdmitWork {
+                repository,
+                title,
+                priority,
+                interactive,
+                budget_attempts,
+                ..
+            } => {
+                let target = if *interactive { "FLEET" } else { "LATTICE" };
+                format!(
+                    "ADMIT WORK '{title}' on '{repository}' (P{priority}, {target}, budget {budget_attempts})?"
+                )
+            }
+            Self::ReprioritizeWork {
+                title, priority, ..
+            } => {
+                format!("REPRIORITIZE work '{title}' to P{priority}?")
+            }
+            Self::ResetWorkBudget {
+                title,
+                add_attempts,
+                ..
+            } => {
+                format!("ADD +{add_attempts} attempts to work '{title}' budget?")
+            }
+            Self::PromoteWorkFleet {
+                title, interactive, ..
+            } => {
+                if *interactive {
+                    format!("PROMOTE work '{title}' to Fleet interactive dispatch?")
+                } else {
+                    format!("DEMOTE work '{title}' to Lattice batch dispatch?")
+                }
+            }
+            Self::CancelWork { title, reason, .. } => {
+                format!("CANCEL work '{title}' (reason: \"{reason}\")?")
+            }
+            Self::SendWindowText {
+                machine,
+                pane_id,
+                text,
+            } => {
+                let preview: String = text.chars().take(48).collect();
+                format!("SEND TEXT to {machine}:{pane_id}: \"{preview}\"?")
+            }
+            Self::SendWindowKeys {
+                machine,
+                pane_id,
+                keys,
+            } => {
+                format!("SEND KEYS [{}] to {machine}:{pane_id}?", keys.join(" "))
+            }
+            Self::InterruptWindow { machine, pane_id } => {
+                format!("INTERRUPT pane {machine}:{pane_id} (Ctrl-C)?")
+            }
+            Self::EnrollProject {
+                repository,
+                project,
+                mode,
+                ..
+            } => {
+                format!("ENROLL project '{project}' ({repository}, mode={mode})?")
+            }
+            Self::RemoveProject {
+                repository,
+                cancel_queued_work,
+            } => {
+                if *cancel_queued_work {
+                    format!("REMOVE project '{repository}' and cancel its queued work?")
+                } else {
+                    format!("REMOVE project '{repository}' from dynamic registry?")
+                }
+            }
+            Self::CairnCreate {
+                repository,
+                change_id,
+                ..
+            } => {
+                format!("CREATE Cairn change '{change_id}' on '{repository}'?")
+            }
+            Self::CairnUpdateArtifact {
+                repository,
+                change_id,
+                artifact,
+                ..
+            } => {
+                format!("SAVE Cairn '{artifact}.md' on '{repository}' ({change_id})?")
+            }
+            Self::CairnValidate {
+                repository,
+                change_id,
+            } => {
+                format!("VALIDATE Cairn gates for '{change_id}' on '{repository}'?")
+            }
+            Self::CairnDepend {
+                repository,
+                change_id,
+                dependency,
+                action,
+            } => {
+                format!(
+                    "{} Cairn dependency '{dependency}' on '{repository}' ({change_id})?",
+                    action.to_uppercase()
+                )
+            }
+            Self::CairnPromote {
+                repository,
+                change_id,
+                priority,
+                interactive,
+                budget_attempts,
+                ..
+            } => {
+                let target = if *interactive { "FLEET" } else { "LATTICE" };
+                format!(
+                    "PROMOTE Cairn change '{change_id}' on '{repository}' to work queue (P{priority}, {target}, budget {budget_attempts})?"
+                )
+            }
+            Self::CairnArchive {
+                repository,
+                change_id,
+                ..
+            } => {
+                format!("ARCHIVE Cairn change '{change_id}' on '{repository}'?")
             }
         }
     }
@@ -1513,6 +2079,7 @@ pub fn build_panes_view_model<'a>(
 }
 
 /// 24-bit sRGB color produced by the pure ANSI SGR parser.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AnsiRgb {
     pub r: u8,
@@ -1520,6 +2087,7 @@ pub struct AnsiRgb {
     pub b: u8,
 }
 
+#[cfg(test)]
 impl AnsiRgb {
     #[must_use]
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
@@ -1527,10 +2095,8 @@ impl AnsiRgb {
     }
 }
 
-/// Catppuccin Mocha default terminal foreground text color (`#cdd6f4`), matching Herdr.
-pub const CATPPUCCIN_MOCHA_TEXT: AnsiRgb = AnsiRgb::new(205, 214, 244);
-
 /// Catppuccin Mocha 16-color ANSI palette matching Herdr's dark terminal aesthetic.
+#[cfg(test)]
 const CATPPUCCIN_ANSI_16: [AnsiRgb; 16] = [
     AnsiRgb::new(69, 71, 90),    // 0: black (surface1)
     AnsiRgb::new(243, 139, 168), // 1: red
@@ -1550,11 +2116,15 @@ const CATPPUCCIN_ANSI_16: [AnsiRgb; 16] = [
     AnsiRgb::new(205, 214, 244), // 15: bright white (text)
 ];
 
+#[cfg(test)]
 const XTERM_CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+#[cfg(test)]
 const MAX_CSI_SEQUENCE_CHARS: usize = 256;
+#[cfg(test)]
 const MAX_OSC_SEQUENCE_CHARS: usize = 8_192;
 
 /// One styled run of visible text parsed from an ANSI terminal capture stream.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StyledSpan {
     pub text: String,
@@ -1565,6 +2135,7 @@ pub struct StyledSpan {
     pub italic: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct AnsiStyleState {
     fg: Option<AnsiRgb>,
@@ -1574,12 +2145,14 @@ struct AnsiStyleState {
     italic: bool,
 }
 
+#[cfg(test)]
 impl AnsiStyleState {
     fn reset(&mut self) {
         *self = Self::default();
     }
 }
 
+#[cfg(test)]
 #[must_use]
 fn ansi_color_256(index: u8) -> AnsiRgb {
     if let Some(base) = CATPPUCCIN_ANSI_16.get(usize::from(index)) {
@@ -1603,11 +2176,13 @@ fn ansi_color_256(index: u8) -> AnsiRgb {
     AnsiRgb::new(level, level, level)
 }
 
+#[cfg(test)]
 fn parse_u8_param(raw: Option<&str>) -> Option<u8> {
     raw.and_then(|s| s.parse::<u16>().ok())
         .map(|v| u8::try_from(v.min(255)).unwrap_or(255))
 }
 
+#[cfg(test)]
 fn apply_colon_extended_color(part: &str, style: &mut AnsiStyleState) {
     let mut sub = part.split(':');
     let Some(lead) = sub.next() else {
@@ -1655,6 +2230,7 @@ fn apply_colon_extended_color(part: &str, style: &mut AnsiStyleState) {
     }
 }
 
+#[cfg(test)]
 fn apply_sgr_params(params: &str, style: &mut AnsiStyleState) {
     if params.is_empty() {
         style.reset();
@@ -1729,6 +2305,7 @@ fn apply_sgr_params(params: &str, style: &mut AnsiStyleState) {
     }
 }
 
+#[cfg(test)]
 fn push_styled_char(line: &mut Vec<StyledSpan>, style: AnsiStyleState, ch: char) {
     if let Some(last) = line.last_mut()
         && last.fg == style.fg
@@ -1752,6 +2329,7 @@ fn push_styled_char(line: &mut Vec<StyledSpan>, style: AnsiStyleState, ch: char)
     });
 }
 
+#[cfg(test)]
 fn consume_osc_or_st_string<I: Iterator<Item = char>>(iter: &mut std::iter::Peekable<I>) {
     for _ in 0..MAX_OSC_SEQUENCE_CHARS {
         let Some(ch) = iter.next() else {
@@ -1771,6 +2349,7 @@ fn consume_osc_or_st_string<I: Iterator<Item = char>>(iter: &mut std::iter::Peek
 /// and 24-bit RGB escapes plus bold/dim/italic/reset to Herdr's Catppuccin dark
 /// terminal palette while safely stripping all non-SGR control and OSC sequences
 /// (including OSC 7501).
+#[cfg(test)]
 #[must_use]
 pub fn parse_ansi_styled_lines(raw: &str, max_lines: usize) -> Vec<Vec<StyledSpan>> {
     if max_lines == 0 {
@@ -1970,8 +2549,13 @@ pub fn work_matches_filter(w: &WorkRow, meta: Option<&WorkItemMeta>, filter: &st
         return true;
     }
     if let Some(m) = meta {
-        return matches_filter(filter, &m.dispatch_target)
+        return matches_filter(filter, &m.work_id)
+            || matches_filter(filter, &m.dispatch_target)
             || matches_filter(filter, &m.source_kind)
+            || m.requested_outcome
+                .as_deref()
+                .is_some_and(|outcome| matches_filter(filter, outcome))
+            || m.sources.iter().any(|src| matches_filter(filter, src))
             || m.deferral_reason
                 .as_deref()
                 .is_some_and(|reason| matches_filter(filter, reason))
@@ -1983,6 +2567,373 @@ pub fn work_matches_filter(w: &WorkRow, meta: Option<&WorkItemMeta>, filter: &st
                 .any(|reason| matches_filter(filter, reason));
     }
     false
+}
+
+/// Returns `true` when a work item matches the selected [`WorkStatusFilter`] pill.
+#[must_use]
+pub fn work_status_filter_matches(
+    w: &WorkRow,
+    meta: Option<&WorkItemMeta>,
+    status_filter: WorkStatusFilter,
+) -> bool {
+    match status_filter {
+        WorkStatusFilter::All => true,
+        WorkStatusFilter::FleetReady => classify_work_badge(w, meta).0 == "INT",
+        WorkStatusFilter::Exhausted => classify_work_badge(w, meta).0 == "EXH",
+        WorkStatusFilter::Blocked => classify_work_badge(w, meta).0 == "BLK",
+        WorkStatusFilter::Lattice => classify_work_badge(w, meta).0 == "LAT",
+    }
+}
+
+/// Summarize unique repositories across listed work items, ordered by count descending
+/// (then repository name ascending).
+#[must_use]
+pub fn summarize_work_repos(work: &[WorkRow]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for w in work {
+        let repo = w.repository.trim();
+        if repo.is_empty() {
+            continue;
+        }
+        *counts.entry(repo.to_owned()).or_insert(0) += 1;
+    }
+    let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn work_state_sort_rank(w: &WorkRow, meta: Option<&WorkItemMeta>) -> u8 {
+    match classify_work_badge(w, meta).0 {
+        "INT" => 0,
+        "EXH" => 1,
+        "BLK" => 2,
+        _ => 3,
+    }
+}
+
+/// Filter and sort queued work items using View 3 status pills, optional repository chip,
+/// global text filter, and sort mode.
+#[must_use]
+pub fn filter_and_sort_work<'a>(
+    work: &'a [WorkRow],
+    meta: &BTreeMap<String, WorkItemMeta>,
+    status_filter: WorkStatusFilter,
+    repo_filter: Option<&str>,
+    text_filter: &str,
+    sort_mode: WorkSortMode,
+) -> Vec<&'a WorkRow> {
+    let repo_chip = repo_filter.map(str::trim).filter(|r| !r.is_empty());
+    let mut filtered: Vec<&'a WorkRow> = work
+        .iter()
+        .filter(|w| {
+            if let Some(repo) = repo_chip
+                && w.repository != repo
+            {
+                return false;
+            }
+            let item_meta = meta.get(&work_meta_key(&w.repository, &w.title));
+            work_status_filter_matches(w, item_meta, status_filter)
+                && work_matches_filter(w, item_meta, text_filter)
+        })
+        .collect();
+
+    filtered.sort_by(|left, right| {
+        let left_meta = meta.get(&work_meta_key(&left.repository, &left.title));
+        let right_meta = meta.get(&work_meta_key(&right.repository, &right.title));
+        match sort_mode {
+            WorkSortMode::Priority => right
+                .priority
+                .cmp(&left.priority)
+                .then_with(|| left.repository.cmp(&right.repository))
+                .then_with(|| left.title.cmp(&right.title)),
+            WorkSortMode::Repository => left
+                .repository
+                .cmp(&right.repository)
+                .then_with(|| right.priority.cmp(&left.priority))
+                .then_with(|| left.title.cmp(&right.title)),
+            WorkSortMode::State => work_state_sort_rank(left, left_meta)
+                .cmp(&work_state_sort_rank(right, right_meta))
+                .then_with(|| right.priority.cmp(&left.priority))
+                .then_with(|| left.repository.cmp(&right.repository))
+                .then_with(|| left.title.cmp(&right.title)),
+        }
+    });
+    filtered
+}
+
+/// Validate the View 3 `+ ADMIT WORK` form and build a [`PendingMutation::AdmitWork`].
+pub fn validate_work_admit_form(form: &WorkAdmitForm) -> Result<PendingMutation, String> {
+    let repository = clean_inline_text(&form.repository);
+    if repository.is_empty() || !repository.contains('/') {
+        return Err("Repository must be in 'owner/repo' format.".to_owned());
+    }
+    let title = clean_inline_text(&form.title);
+    if title.is_empty() {
+        return Err("Work title must not be empty.".to_owned());
+    }
+    let requested_outcome = form
+        .requested_outcome
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if requested_outcome.is_empty() {
+        return Err("Requested outcome / prompt must not be empty.".to_owned());
+    }
+    let priority: u64 = form
+        .priority
+        .trim()
+        .parse()
+        .map_err(|_| format!("Priority must be an integer (1..={MAX_WORK_PRIORITY})."))?;
+    if priority == 0 || priority > MAX_WORK_PRIORITY {
+        return Err(format!(
+            "Priority must be between 1 and {MAX_WORK_PRIORITY}."
+        ));
+    }
+    let budget_attempts: u32 = form
+        .budget_attempts
+        .trim()
+        .parse()
+        .map_err(|_| "Budget attempts must be a positive integer.".to_owned())?;
+    if budget_attempts == 0 || budget_attempts > MAX_WORK_BUDGET_ATTEMPTS {
+        return Err(format!(
+            "Budget attempts must be between 1 and {MAX_WORK_BUDGET_ATTEMPTS}."
+        ));
+    }
+    let permitted_paths: Vec<String> = form
+        .permitted_paths
+        .split(',')
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if permitted_paths.len() > MAX_WORK_PERMITTED_PATHS {
+        return Err(format!(
+            "At most {MAX_WORK_PERMITTED_PATHS} permitted paths are allowed."
+        ));
+    }
+    Ok(PendingMutation::AdmitWork {
+        repository,
+        title,
+        requested_outcome,
+        priority,
+        permitted_paths,
+        interactive: form.interactive,
+        budget_attempts,
+    })
+}
+
+fn validate_work_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return Err("invalid work_id for work mutation".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Build the JSON payload for `POST /v1/work/admit`.
+pub fn build_admit_work_payload(
+    repository: &str,
+    title: &str,
+    requested_outcome: &str,
+    priority: u64,
+    permitted_paths: &[String],
+    interactive: bool,
+    budget_attempts: u32,
+) -> Result<Value, String> {
+    let form = WorkAdmitForm {
+        repository: repository.to_owned(),
+        title: title.to_owned(),
+        requested_outcome: requested_outcome.to_owned(),
+        permitted_paths: permitted_paths.join(", "),
+        priority: priority.to_string(),
+        interactive,
+        budget_attempts: budget_attempts.to_string(),
+    };
+    let PendingMutation::AdmitWork {
+        repository,
+        title,
+        requested_outcome,
+        priority,
+        permitted_paths,
+        interactive,
+        budget_attempts,
+    } = validate_work_admit_form(&form)?
+    else {
+        return Err("unexpected validation result".to_owned());
+    };
+    Ok(serde_json::json!({
+        "repository": repository,
+        "title": title,
+        "requested_outcome": requested_outcome,
+        "priority": priority,
+        "permitted_paths": permitted_paths,
+        "interactive": interactive,
+        "budget_attempts": budget_attempts,
+    }))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/work/{work_id}/priority`.
+pub fn build_reprioritize_work_request(
+    work_id: &str,
+    priority: u64,
+) -> Result<(String, Value), String> {
+    let id = validate_work_id(work_id)?;
+    if priority == 0 || priority > MAX_WORK_PRIORITY {
+        return Err(format!(
+            "priority must be between 1 and {MAX_WORK_PRIORITY}"
+        ));
+    }
+    Ok((
+        format!("/work/{id}/priority"),
+        serde_json::json!({ "priority": priority }),
+    ))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/work/{work_id}/reset-budget`.
+pub fn build_reset_work_budget_request(
+    work_id: &str,
+    add_attempts: u32,
+) -> Result<(String, Value), String> {
+    let id = validate_work_id(work_id)?;
+    if add_attempts == 0 || add_attempts > MAX_WORK_BUDGET_ATTEMPTS {
+        return Err(format!(
+            "add_attempts must be between 1 and {MAX_WORK_BUDGET_ATTEMPTS}"
+        ));
+    }
+    Ok((
+        format!("/work/{id}/reset-budget"),
+        serde_json::json!({ "add_attempts": add_attempts }),
+    ))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/work/{work_id}/promote-fleet`.
+pub fn build_promote_work_fleet_request(
+    work_id: &str,
+    interactive: bool,
+) -> Result<(String, Value), String> {
+    let id = validate_work_id(work_id)?;
+    Ok((
+        format!("/work/{id}/promote-fleet"),
+        serde_json::json!({ "interactive": interactive }),
+    ))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/work/{work_id}/cancel`.
+pub fn build_cancel_work_request(work_id: &str, reason: &str) -> Result<(String, Value), String> {
+    let id = validate_work_id(work_id)?;
+    if reason.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err("cancel reason contains disallowed control characters".to_owned());
+    }
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err("cancel reason must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_WORK_CANCEL_REASON_BYTES {
+        return Err(format!(
+            "cancel reason exceeds {MAX_WORK_CANCEL_REASON_BYTES} bytes"
+        ));
+    }
+    Ok((
+        format!("/work/{id}/cancel"),
+        serde_json::json!({ "reason": trimmed }),
+    ))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/send`.
+pub fn build_window_send_request(
+    machine: &str,
+    pane_id: &str,
+    text: &str,
+) -> Result<(String, Value), String> {
+    let (m, p, _) = validate_pane_capture_args(machine, pane_id, 1)?;
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err("window send text contains disallowed control characters".to_owned());
+    }
+    if text.trim().is_empty() {
+        return Err("window send text must not be empty".to_owned());
+    }
+    if text.len() > MAX_WINDOW_SEND_BYTES {
+        return Err(format!(
+            "window send text exceeds {MAX_WINDOW_SEND_BYTES} bytes"
+        ));
+    }
+    Ok((
+        format!("/machines/{m}/windows/{p}/send"),
+        serde_json::json!({ "text": text }),
+    ))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/keys`.
+pub fn build_window_keys_request(
+    machine: &str,
+    pane_id: &str,
+    keys: &[String],
+) -> Result<(String, Value), String> {
+    let (m, p, _) = validate_pane_capture_args(machine, pane_id, 1)?;
+    if keys.is_empty() || keys.len() > MAX_WINDOW_KEYS {
+        return Err(format!("keys must contain 1..={MAX_WINDOW_KEYS} entries"));
+    }
+    let mut cleaned = Vec::with_capacity(keys.len());
+    for key in keys {
+        let k = clean_inline_text(key);
+        if k.is_empty() {
+            return Err("window key entry must not be empty".to_owned());
+        }
+        cleaned.push(k);
+    }
+    Ok((
+        format!("/machines/{m}/windows/{p}/keys"),
+        serde_json::json!({ "keys": cleaned }),
+    ))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/interrupt`.
+pub fn build_window_interrupt_request(
+    machine: &str,
+    pane_id: &str,
+) -> Result<(String, Value), String> {
+    let (m, p, _) = validate_pane_capture_args(machine, pane_id, 1)?;
+    Ok((
+        format!("/machines/{m}/windows/{p}/interrupt"),
+        serde_json::json!({}),
+    ))
+}
+
+/// Resolve the target address passed to `hc attach [--observe] --history 500 <addr>`:
+/// 1. Explicit non-empty `meta.terminal_id` if present
+/// 2. Bare `pane_id` if `local_hostname == Some(machine)`
+/// 3. `"{machine}/{pane_id}"` otherwise
+#[must_use]
+pub fn resolve_hc_target_address(
+    machine: &str,
+    local_hostname: Option<&str>,
+    pane_id: &str,
+    terminal_id: Option<&str>,
+) -> String {
+    if let Some(tid) = terminal_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return tid.to_owned();
+    }
+    let m = machine.trim();
+    let p = pane_id.trim();
+    if let Some(local) = local_hostname.map(str::trim).filter(|s| !s.is_empty())
+        && (local == m || local.split('.').next() == m.split('.').next())
+    {
+        return p.to_owned();
+    }
+    if m.is_empty() {
+        p.to_owned()
+    } else {
+        format!("{m}/{p}")
+    }
 }
 
 /// Classify an Egglog verification receipt or error text into a semantic [`SignalTone`] and badge label.
@@ -2480,6 +3431,29 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         .get("merge_train")
         .and_then(parse_merge_train_status_json);
 
+    let projects = value
+        .get("projects")
+        .map(|raw_projects| {
+            if raw_projects.is_array() {
+                parse_projects_json(&serde_json::json!({ "projects": raw_projects }))
+            } else {
+                parse_projects_json(raw_projects)
+            }
+        })
+        .unwrap_or_default();
+
+    let cairn_changes = value
+        .get("cairn_changes")
+        .or_else(|| value.get("cairn"))
+        .map(|raw_changes| {
+            if raw_changes.is_array() {
+                parse_cairn_changes_json(&serde_json::json!({ "changes": raw_changes }))
+            } else {
+                parse_cairn_changes_json(raw_changes)
+            }
+        })
+        .unwrap_or_default();
+
     Some(CockpitSnapshot {
         machines,
         claims: base.claims,
@@ -2500,6 +3474,8 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         approvals,
         merge_train,
         workload_identity: None,
+        projects,
+        cairn_changes,
     })
 }
 
@@ -3479,6 +4455,46 @@ pub fn parse_work_json(value: &Value) -> Vec<WorkRow> {
     fleet_snapshot::parse_work_json(&value.to_string())
 }
 
+fn parse_work_sources(value: Option<&Value>) -> Vec<String> {
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for src in arr {
+        if let Some(raw) = src.as_str() {
+            let cleaned = clean_inline_text(raw);
+            if !cleaned.is_empty() {
+                out.push(cleaned);
+            }
+            continue;
+        }
+        let Some(obj) = src.as_object() else {
+            continue;
+        };
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .unwrap_or_default();
+        let native_id = obj
+            .get("native_id")
+            .or_else(|| obj.get("slug"))
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("source").and_then(|s| s.get("id")))
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .unwrap_or_default();
+        let formatted = match (kind.is_empty(), native_id.is_empty()) {
+            (false, false) => format!("{kind}: {native_id}"),
+            (false, true) => kind,
+            (true, false) => native_id,
+            (true, true) => continue,
+        };
+        out.push(formatted);
+    }
+    out
+}
+
 /// Extract per-item [`WorkItemMeta`] and [`WorkQueueSummary`] from raw `/v1/work` JSON
 /// (or the `"work"` object inside `/v1/snapshot`).
 #[must_use]
@@ -3535,9 +4551,24 @@ pub fn parse_work_meta_and_summary(
                 .unwrap_or("(untitled)");
             let identity = w
                 .get("identity")
+                .or_else(|| w.get("work_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let work_id = identity.clone();
+            let requested_outcome = w
+                .get("requested_outcome")
+                .and_then(Value::as_str)
+                .map(|raw| {
+                    raw.chars()
+                        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .filter(|s| !s.is_empty());
+            let revision = w.get("revision").and_then(Value::as_u64);
+            let sources = parse_work_sources(w.get("sources"));
             let has_server_budget = w.get("exhausted").and_then(Value::as_bool).is_some();
             let exhausted = w.get("exhausted").and_then(Value::as_bool).unwrap_or(false);
             let attempt_count = w
@@ -3597,6 +4628,10 @@ pub fn parse_work_meta_and_summary(
             meta.entry(work_meta_key(repository, title))
                 .or_insert(WorkItemMeta {
                     identity,
+                    work_id,
+                    requested_outcome,
+                    revision,
+                    sources,
                     exhausted,
                     attempt_count,
                     budget_attempts,
@@ -4120,6 +5155,848 @@ pub fn summarize_pane_osc7501(stream: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join(" | ");
     Some(format!("OSC 7501: {summary}"))
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn clean_string_list(arr: Option<&Vec<Value>>) -> Vec<String> {
+    arr.map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(clean_inline_text)
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Parse `GET {prefix}/projects` JSON into typed [`ProjectRecordView`] rows.
+/// Returns an empty list on missing/unexpected payloads.
+#[must_use]
+pub fn parse_projects_json(value: &Value) -> Vec<ProjectRecordView> {
+    let items = value
+        .get("projects")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let repository = obj
+                .get("repository")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())?;
+            let project = obj
+                .get("project")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    repository
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&repository)
+                        .to_owned()
+                });
+            let checkout = obj
+                .get("checkout")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty());
+            let mode = obj
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "observed".to_owned())
+                .to_ascii_lowercase();
+            let source = obj
+                .get("source")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "dynamic".to_owned())
+                .to_ascii_lowercase();
+            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let cairn_detected = obj
+                .get("cairn_detected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let added_at_ms = obj.get("added_at_ms").and_then(Value::as_u64).unwrap_or(0);
+            Some(ProjectRecordView {
+                repository,
+                project,
+                checkout,
+                mode,
+                source,
+                enabled,
+                cairn_detected,
+                added_at_ms,
+            })
+        })
+        .collect()
+}
+
+/// Parse `GET {prefix}/cairn/changes` JSON into typed [`CairnChangeSummaryView`] rows.
+/// Returns an empty list on missing/unexpected payloads.
+#[must_use]
+pub fn parse_cairn_changes_json(value: &Value) -> Vec<CairnChangeSummaryView> {
+    let items = value
+        .get("changes")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let repository = obj
+                .get("repository")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())?;
+            let change_id = obj
+                .get("change_id")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())?;
+            let archived = obj
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let stage = obj
+                .get("stage")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| {
+                    if archived {
+                        "archived".to_owned()
+                    } else {
+                        "proposal".to_owned()
+                    }
+                });
+            let has_proposal = obj
+                .get("has_proposal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_design = obj
+                .get("has_design")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_tasks = obj
+                .get("has_tasks")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let task_done = obj
+                .get("task_done")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let task_total = obj
+                .get("task_total")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let depends_on = clean_string_list(obj.get("depends_on").and_then(Value::as_array));
+            let summary = obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .unwrap_or_default();
+            let updated_ms = obj.get("updated_ms").and_then(Value::as_u64).unwrap_or(0);
+            let archived = archived || stage == "archived";
+            Some(CairnChangeSummaryView {
+                repository,
+                change_id,
+                stage,
+                archived,
+                has_proposal,
+                has_design,
+                has_tasks,
+                task_done,
+                task_total,
+                depends_on,
+                summary,
+                updated_ms,
+            })
+        })
+        .collect()
+}
+
+/// Parse `GET {prefix}/cairn/detail` JSON into a [`CairnChangeDetailView`].
+#[must_use]
+pub fn parse_cairn_detail_json(value: &Value) -> Option<CairnChangeDetailView> {
+    let obj = value.as_object()?;
+    let repository = obj
+        .get("repository")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())?;
+    let change_id = obj
+        .get("change_id")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())?;
+    let archived = obj
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stage = obj
+        .get("stage")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if archived {
+                "archived".to_owned()
+            } else {
+                "proposal".to_owned()
+            }
+        });
+    let proposal = obj
+        .get("proposal")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let design = obj
+        .get("design")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let tasks = obj
+        .get("tasks")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let task_items = obj
+        .get("task_items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(fallback_idx, item)| {
+                    let row = item.as_object()?;
+                    let text = row
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())?;
+                    let done = row.get("done").and_then(Value::as_bool).unwrap_or(false);
+                    let index = row
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(fallback_idx);
+                    Some(CairnTaskItemView { index, done, text })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let depends_on = clean_string_list(obj.get("depends_on").and_then(Value::as_array));
+    let specs = clean_string_list(obj.get("specs").and_then(Value::as_array));
+    let archived = archived || stage == "archived";
+    Some(CairnChangeDetailView {
+        repository,
+        change_id,
+        stage,
+        archived,
+        proposal,
+        design,
+        tasks,
+        task_items,
+        depends_on,
+        specs,
+    })
+}
+
+/// Parse `POST {prefix}/cairn/validate` JSON into a [`CairnValidationResultView`].
+#[must_use]
+pub fn parse_cairn_validation_json(value: &Value) -> Option<CairnValidationResultView> {
+    let obj = value.as_object()?;
+    let repository = obj
+        .get("repository")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())?;
+    let change_id = obj
+        .get("change_id")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())?;
+    let passed = obj.get("passed").and_then(Value::as_bool)?;
+    let stage = obj
+        .get("stage")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "proposal".to_owned());
+    let errors = clean_string_list(obj.get("errors").and_then(Value::as_array));
+    let warnings = clean_string_list(obj.get("warnings").and_then(Value::as_array));
+    let task_done = obj
+        .get("task_done")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let task_total = obj
+        .get("task_total")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    Some(CairnValidationResultView {
+        repository,
+        change_id,
+        passed,
+        stage,
+        errors,
+        warnings,
+        task_done,
+        task_total,
+    })
+}
+
+/// Classify a Cairn change's lifecycle stage into a semantic [`SignalTone`].
+#[must_use]
+pub fn classify_cairn_stage_tone(stage: &str, archived: bool) -> SignalTone {
+    if archived || stage.eq_ignore_ascii_case("archived") {
+        return SignalTone::Queued;
+    }
+    match stage.to_ascii_lowercase().as_str() {
+        "ready" => SignalTone::Success,
+        "tasks" => SignalTone::Info,
+        "design" => SignalTone::Warning,
+        _ => SignalTone::Queued,
+    }
+}
+
+/// Summarize Cairn changes by lifecycle stage (`proposal`, `design`, `tasks`, `ready`, `archived`).
+#[must_use]
+pub fn summarize_cairn_stages(changes: &[CairnChangeSummaryView]) -> CairnStageCounts {
+    let mut counts = CairnStageCounts {
+        total: changes.len(),
+        ..CairnStageCounts::default()
+    };
+    for c in changes {
+        if c.archived || c.stage.eq_ignore_ascii_case("archived") {
+            counts.archived = counts.archived.saturating_add(1);
+            continue;
+        }
+        counts.total_active = counts.total_active.saturating_add(1);
+        match c.stage.to_ascii_lowercase().as_str() {
+            "ready" => counts.ready = counts.ready.saturating_add(1),
+            "tasks" => counts.tasks = counts.tasks.saturating_add(1),
+            "design" => counts.design = counts.design.saturating_add(1),
+            _ => counts.proposal = counts.proposal.saturating_add(1),
+        }
+    }
+    counts
+}
+
+/// Summarize unique repositories across Cairn changes, ordered by count descending
+/// then repository name ascending.
+#[must_use]
+pub fn summarize_cairn_repos(changes: &[CairnChangeSummaryView]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for c in changes {
+        let repo = c.repository.trim();
+        if repo.is_empty() {
+            continue;
+        }
+        *counts.entry(repo.to_owned()).or_insert(0) += 1;
+    }
+    let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Returns `true` when `filter` matches a project's repository, slug, checkout path, mode, or source.
+#[must_use]
+pub fn project_matches_filter(project: &ProjectRecordView, filter: &str) -> bool {
+    matches_filter(filter, &project.repository)
+        || matches_filter(filter, &project.project)
+        || matches_filter(filter, &project.mode)
+        || matches_filter(filter, &project.source)
+        || project
+            .checkout
+            .as_deref()
+            .is_some_and(|path| matches_filter(filter, path))
+}
+
+/// Filter and deterministically sort Cairn changes by stage pill, repository chip, and text filter.
+#[must_use]
+pub fn filter_cairn_changes<'a>(
+    changes: &'a [CairnChangeSummaryView],
+    stage: CairnStageFilter,
+    repo_filter: Option<&str>,
+    text_filter: &str,
+) -> Vec<&'a CairnChangeSummaryView> {
+    let repo_chip = repo_filter.map(str::trim).filter(|r| !r.is_empty());
+    let mut out: Vec<&'a CairnChangeSummaryView> = changes
+        .iter()
+        .filter(|c| {
+            if let Some(repo) = repo_chip
+                && c.repository != repo
+            {
+                return false;
+            }
+            let is_archived = c.archived || c.stage.eq_ignore_ascii_case("archived");
+            let stage_ok = match stage {
+                CairnStageFilter::All => true,
+                CairnStageFilter::Archived => is_archived,
+                CairnStageFilter::Proposal => {
+                    !is_archived && c.stage.eq_ignore_ascii_case("proposal")
+                }
+                CairnStageFilter::Design => !is_archived && c.stage.eq_ignore_ascii_case("design"),
+                CairnStageFilter::Tasks => !is_archived && c.stage.eq_ignore_ascii_case("tasks"),
+                CairnStageFilter::Ready => !is_archived && c.stage.eq_ignore_ascii_case("ready"),
+            };
+            if !stage_ok {
+                return false;
+            }
+            matches_filter(text_filter, &c.repository)
+                || matches_filter(text_filter, &c.change_id)
+                || matches_filter(text_filter, &c.stage)
+                || matches_filter(text_filter, &c.summary)
+                || c.depends_on.iter().any(|d| matches_filter(text_filter, d))
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let a_arch = a.archived || a.stage.eq_ignore_ascii_case("archived");
+        let b_arch = b.archived || b.stage.eq_ignore_ascii_case("archived");
+        a_arch
+            .cmp(&b_arch)
+            .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+            .then_with(|| a.repository.cmp(&b.repository))
+            .then_with(|| a.change_id.cmp(&b.change_id))
+    });
+    out
+}
+
+fn validate_repo_slug(raw: &str) -> Result<String, String> {
+    let cleaned = clean_inline_text(raw);
+    let mut parts = cleaned.split('/');
+    let Some(owner) = parts.next() else {
+        return Err("Repository must be in 'owner/repo' format.".to_owned());
+    };
+    let Some(repo) = parts.next() else {
+        return Err("Repository must be in 'owner/repo' format.".to_owned());
+    };
+    if parts.next().is_some()
+        || owner.is_empty()
+        || repo.is_empty()
+        || owner.contains("..")
+        || repo.contains("..")
+        || !owner
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        || !repo
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err("Repository must be in 'owner/repo' format.".to_owned());
+    }
+    Ok(cleaned)
+}
+
+fn validate_project_slug(raw: &str) -> Result<String, String> {
+    let cleaned = clean_inline_text(raw);
+    if cleaned.is_empty()
+        || cleaned.len() > MAX_PROJECT_SLUG_CHARS
+        || cleaned.contains("..")
+        || !cleaned
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "Project slug must be 1..={MAX_PROJECT_SLUG_CHARS} safe slug characters."
+        ));
+    }
+    Ok(cleaned)
+}
+
+fn validate_project_checkout(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    if raw_str.chars().any(char::is_control) {
+        return Err("Checkout path contains disallowed control characters.".to_owned());
+    }
+    let cleaned = raw_str.trim();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    if cleaned.len() > MAX_PROJECT_CHECKOUT_BYTES {
+        return Err(format!(
+            "Checkout path exceeds {MAX_PROJECT_CHECKOUT_BYTES} bytes."
+        ));
+    }
+    if !cleaned.starts_with('/') || cleaned.split('/').any(|seg| seg == "..") {
+        return Err("Checkout path must be an absolute path without '..' segments.".to_owned());
+    }
+    Ok(Some(cleaned.to_owned()))
+}
+
+fn validate_cairn_change_id(raw: &str) -> Result<String, String> {
+    let cleaned = clean_inline_text(raw);
+    if cleaned.is_empty() || cleaned.len() > MAX_CAIRN_CHANGE_ID_CHARS {
+        return Err(format!(
+            "Change ID must be 1..={MAX_CAIRN_CHANGE_ID_CHARS} kebab-case characters."
+        ));
+    }
+    let bytes = cleaned.as_bytes();
+    let starts_ok = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let ends_ok = bytes
+        .last()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !starts_ok
+        || !ends_ok
+        || cleaned.contains("--")
+        || !cleaned
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    {
+        return Err("Change ID must be kebab-case (lowercase a-z, 0-9, single '-').".to_owned());
+    }
+    Ok(cleaned)
+}
+
+/// Build the relative API subpath for `GET {prefix}/cairn/detail`.
+pub fn build_cairn_detail_subpath(
+    repository: &str,
+    change_id: &str,
+    archived: bool,
+) -> Result<String, String> {
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    Ok(format!(
+        "/cairn/detail?repository={}&change={}&archived={archived}",
+        percent_encode_query_component(&repo),
+        percent_encode_query_component(&cid),
+    ))
+}
+
+/// Validate the View 5 `+ ENROLL PROJECT` form and build [`PendingMutation::EnrollProject`].
+pub fn validate_project_enroll_form(form: &ProjectEnrollForm) -> Result<PendingMutation, String> {
+    let repository = validate_repo_slug(&form.repository)?;
+    let project = validate_project_slug(&form.project)?;
+    let checkout = validate_project_checkout(Some(&form.checkout))?;
+    let mode = if form.dispatchable {
+        "dispatchable".to_owned()
+    } else {
+        "observed".to_owned()
+    };
+    Ok(PendingMutation::EnrollProject {
+        repository,
+        project,
+        checkout,
+        mode,
+    })
+}
+
+/// Validate the View 5 `+ NEW CAIRN CHANGE` form and build [`PendingMutation::CairnCreate`].
+pub fn validate_cairn_create_form(form: &CairnCreateForm) -> Result<PendingMutation, String> {
+    let repository = validate_repo_slug(&form.repository)?;
+    let change_id = validate_cairn_change_id(&form.change_id)?;
+    if form
+        .request
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err("Problem / request contains disallowed control characters.".to_owned());
+    }
+    let request = form.request.trim().to_owned();
+    if request.is_empty() {
+        return Err("Problem / request must not be empty.".to_owned());
+    }
+    if request.len() > MAX_CAIRN_REQUEST_BYTES {
+        return Err(format!(
+            "Problem / request exceeds {MAX_CAIRN_REQUEST_BYTES} bytes."
+        ));
+    }
+    let domain = clean_inline_text(&form.domain);
+    let domain_opt = if domain.is_empty() {
+        None
+    } else {
+        Some(domain)
+    };
+    Ok(PendingMutation::CairnCreate {
+        repository,
+        change_id,
+        request,
+        domain: domain_opt,
+    })
+}
+
+/// Validate View 5 Cairn promote-to-work-queue inputs and build [`PendingMutation::CairnPromote`].
+pub fn validate_cairn_promote_inputs(
+    repository: &str,
+    change_id: &str,
+    priority_raw: &str,
+    interactive: bool,
+    permitted_paths_raw: &str,
+    budget_attempts_raw: &str,
+) -> Result<PendingMutation, String> {
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    let prio_u64: u64 = priority_raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("Priority must be an integer (1..={MAX_WORK_PRIORITY})."))?;
+    if prio_u64 == 0 || prio_u64 > MAX_WORK_PRIORITY {
+        return Err(format!(
+            "Priority must be between 1 and {MAX_WORK_PRIORITY}."
+        ));
+    }
+    let priority = u8::try_from(prio_u64)
+        .map_err(|_| format!("Priority must be between 1 and {MAX_WORK_PRIORITY}."))?;
+    let budget_attempts: u32 = budget_attempts_raw
+        .trim()
+        .parse()
+        .map_err(|_| "Budget attempts must be a positive integer.".to_owned())?;
+    if budget_attempts == 0 || budget_attempts > MAX_WORK_BUDGET_ATTEMPTS {
+        return Err(format!(
+            "Budget attempts must be between 1 and {MAX_WORK_BUDGET_ATTEMPTS}."
+        ));
+    }
+    let permitted_paths: Vec<String> = permitted_paths_raw
+        .split(',')
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if permitted_paths.len() > MAX_WORK_PERMITTED_PATHS {
+        return Err(format!(
+            "At most {MAX_WORK_PERMITTED_PATHS} permitted paths are allowed."
+        ));
+    }
+    Ok(PendingMutation::CairnPromote {
+        repository: repo,
+        change_id: cid,
+        priority,
+        interactive,
+        permitted_paths,
+        budget_attempts,
+    })
+}
+
+/// Build validated JSON payload for `POST {prefix}/projects/enroll`.
+pub fn build_enroll_project_payload(
+    repository: &str,
+    project: &str,
+    checkout: Option<&str>,
+    mode: &str,
+) -> Result<Value, String> {
+    let repo = validate_repo_slug(repository)?;
+    let slug = validate_project_slug(project)?;
+    let checkout_val = validate_project_checkout(checkout)?;
+    let mode_norm = clean_inline_text(mode).to_ascii_lowercase();
+    if !matches!(mode_norm.as_str(), "observed" | "dispatchable") {
+        return Err("Project mode must be 'observed' or 'dispatchable'.".to_owned());
+    }
+    Ok(serde_json::json!({
+        "repository": repo,
+        "project": slug,
+        "checkout": checkout_val,
+        "mode": mode_norm,
+    }))
+}
+
+/// Build validated JSON payload for `POST {prefix}/projects/remove`.
+pub fn build_remove_project_payload(
+    repository: &str,
+    cancel_queued_work: bool,
+) -> Result<Value, String> {
+    let repo = validate_repo_slug(repository)?;
+    Ok(serde_json::json!({
+        "repository": repo,
+        "cancel_queued_work": cancel_queued_work,
+    }))
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/create`.
+pub fn build_cairn_create_payload(
+    repository: &str,
+    change_id: &str,
+    request: &str,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    let form = CairnCreateForm {
+        repository: repository.to_owned(),
+        change_id: change_id.to_owned(),
+        request: request.to_owned(),
+        domain: domain.unwrap_or_default().to_owned(),
+    };
+    let PendingMutation::CairnCreate {
+        repository,
+        change_id,
+        request,
+        domain,
+    } = validate_cairn_create_form(&form)?
+    else {
+        return Err("unexpected validation result".to_owned());
+    };
+    Ok(serde_json::json!({
+        "repository": repository,
+        "change_id": change_id,
+        "request": request,
+        "domain": domain,
+    }))
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/artifact`.
+pub fn build_cairn_artifact_payload(
+    repository: &str,
+    change_id: &str,
+    artifact: &str,
+    content: &str,
+) -> Result<Value, String> {
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    let art = clean_inline_text(artifact).to_ascii_lowercase();
+    if !matches!(art.as_str(), "proposal" | "design" | "tasks") {
+        return Err("Artifact must be 'proposal', 'design', or 'tasks'.".to_owned());
+    }
+    if content.contains('\0') {
+        return Err("Artifact content must not contain NUL bytes.".to_owned());
+    }
+    if content.trim().is_empty() {
+        return Err("Artifact content must not be empty.".to_owned());
+    }
+    if content.len() > MAX_CAIRN_ARTIFACT_BYTES {
+        return Err(format!(
+            "Artifact content exceeds {MAX_CAIRN_ARTIFACT_BYTES} bytes."
+        ));
+    }
+    Ok(serde_json::json!({
+        "repository": repo,
+        "change_id": cid,
+        "artifact": art,
+        "content": content,
+    }))
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/validate`.
+pub fn build_cairn_validate_payload(repository: &str, change_id: &str) -> Result<Value, String> {
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    Ok(serde_json::json!({
+        "repository": repo,
+        "change_id": cid,
+    }))
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/depend`.
+pub fn build_cairn_depend_payload(
+    repository: &str,
+    change_id: &str,
+    dependency: &str,
+    action: &str,
+) -> Result<Value, String> {
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    let dep = validate_cairn_change_id(dependency)?;
+    if cid == dep {
+        return Err("A Cairn change cannot depend on itself.".to_owned());
+    }
+    let act = clean_inline_text(action).to_ascii_lowercase();
+    if !matches!(act.as_str(), "add" | "remove") {
+        return Err("Dependency action must be 'add' or 'remove'.".to_owned());
+    }
+    Ok(serde_json::json!({
+        "repository": repo,
+        "change_id": cid,
+        "dependency": dep,
+        "action": act,
+    }))
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/promote`.
+pub fn build_cairn_promote_payload(
+    repository: &str,
+    change_id: &str,
+    priority: u8,
+    interactive: bool,
+    permitted_paths: &[String],
+    budget_attempts: u32,
+) -> Result<Value, String> {
+    let PendingMutation::CairnPromote {
+        repository,
+        change_id,
+        priority,
+        interactive,
+        permitted_paths,
+        budget_attempts,
+    } = validate_cairn_promote_inputs(
+        repository,
+        change_id,
+        &priority.to_string(),
+        interactive,
+        &permitted_paths.join(", "),
+        &budget_attempts.to_string(),
+    )?
+    else {
+        return Err("unexpected validation result".to_owned());
+    };
+    Ok(serde_json::json!({
+        "repository": repository,
+        "change_id": change_id,
+        "priority": priority,
+        "interactive": interactive,
+        "permitted_paths": permitted_paths,
+        "budget_attempts": budget_attempts,
+    }))
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/archive`.
+pub fn build_cairn_archive_payload(
+    repository: &str,
+    change_id: &str,
+    reason: Option<&str>,
+) -> Result<Value, String> {
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    let reason_val = match reason {
+        None => None,
+        Some(raw) => {
+            if raw.chars().any(|ch| ch.is_control() && ch != '\t') {
+                return Err("Archive reason contains disallowed control characters.".to_owned());
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > MAX_CAIRN_ARCHIVE_REASON_BYTES {
+                return Err(format!(
+                    "Archive reason exceeds {MAX_CAIRN_ARCHIVE_REASON_BYTES} bytes."
+                ));
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+    };
+    Ok(serde_json::json!({
+        "repository": repo,
+        "change_id": cid,
+        "reason": reason_val,
+    }))
 }
 
 #[cfg(test)]
@@ -6599,5 +8476,664 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn parses_extended_work_meta_filters_repos_sorts_and_validates_admit_form() {
+        let work_json = serde_json::json!({
+            "ready_unclaimed": 2,
+            "total_ranked": 3,
+            "total_blocked": 1,
+            "ranked": [
+                {
+                    "identity": "abcd1234abcd1234",
+                    "priority": 40,
+                    "repository": "onixresearch/kiln",
+                    "title": "low-fleet",
+                    "interactive": true,
+                    "exhausted": false,
+                    "attempt_count": 0,
+                    "budget_attempts": 3,
+                    "revision": 7,
+                    "requested_outcome": "Fix the widget layout",
+                    "permitted_paths": ["src/main.rs"],
+                    "sources": [{ "kind": "cairn_task", "native_id": "greet-by-name/task-1" }]
+                },
+                {
+                    "identity": "efgh5678efgh5678",
+                    "priority": 90,
+                    "repository": "onixresearch/aspen",
+                    "title": "high-exh",
+                    "interactive": true,
+                    "exhausted": true,
+                    "attempt_count": 2,
+                    "budget_attempts": 2,
+                    "sources": [{ "kind": "github_issue", "native_id": "onixresearch/aspen#12" }]
+                },
+                {
+                    "identity": "ijkl9012ijkl9012",
+                    "priority": 70,
+                    "repository": "onixresearch/kiln",
+                    "title": "mid-lattice",
+                    "interactive": false,
+                    "exhausted": false,
+                    "attempt_count": 0
+                }
+            ],
+            "blocked": [
+                {
+                    "identity": "mnop3456mnop3456",
+                    "repository": "onixresearch/lattice",
+                    "title": "blk-item",
+                    "reasons": ["waiting on upstream"]
+                }
+            ]
+        });
+
+        let work_rows = parse_work_json(&work_json);
+        let (meta_map, _) = parse_work_meta_and_summary(&work_json);
+        let low_meta = meta_map
+            .get(&work_meta_key("onixresearch/kiln", "low-fleet"))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(low_meta.work_id, "abcd1234abcd1234");
+        assert_eq!(low_meta.revision, Some(7));
+        assert_eq!(
+            low_meta.requested_outcome.as_deref(),
+            Some("Fix the widget layout")
+        );
+        assert_eq!(
+            low_meta.sources,
+            vec!["cairn_task: greet-by-name/task-1".to_owned()]
+        );
+
+        let repo_summary = summarize_work_repos(&work_rows);
+        assert_eq!(
+            repo_summary,
+            vec![
+                ("onixresearch/kiln".to_owned(), 2),
+                ("onixresearch/aspen".to_owned(), 1),
+                ("onixresearch/lattice".to_owned(), 1),
+            ]
+        );
+
+        // Priority sort puts P90 first.
+        let by_prio = filter_and_sort_work(
+            &work_rows,
+            &meta_map,
+            WorkStatusFilter::All,
+            None,
+            "",
+            WorkSortMode::Priority,
+        );
+        assert_eq!(
+            by_prio.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(),
+            vec!["high-exh", "mid-lattice", "low-fleet", "blk-item"]
+        );
+
+        // State sort puts INT -> EXH -> BLK -> LAT.
+        let by_state = filter_and_sort_work(
+            &work_rows,
+            &meta_map,
+            WorkStatusFilter::All,
+            None,
+            "",
+            WorkSortMode::State,
+        );
+        assert_eq!(
+            by_state
+                .iter()
+                .map(|w| w.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low-fleet", "high-exh", "blk-item", "mid-lattice"]
+        );
+
+        // Repo sort orders alphabetically by repo, then descending priority.
+        let by_repo = filter_and_sort_work(
+            &work_rows,
+            &meta_map,
+            WorkStatusFilter::All,
+            None,
+            "",
+            WorkSortMode::Repository,
+        );
+        assert_eq!(
+            by_repo.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(),
+            vec!["high-exh", "mid-lattice", "low-fleet", "blk-item"]
+        );
+
+        // Status filter & repo chip filter combine cleanly.
+        let exh_only = filter_and_sort_work(
+            &work_rows,
+            &meta_map,
+            WorkStatusFilter::Exhausted,
+            None,
+            "",
+            WorkSortMode::Priority,
+        );
+        assert_eq!(exh_only.len(), 1);
+        assert_eq!(exh_only.first().map(|w| w.title.as_str()), Some("high-exh"));
+
+        let kiln_lat = filter_and_sort_work(
+            &work_rows,
+            &meta_map,
+            WorkStatusFilter::Lattice,
+            Some("onixresearch/kiln"),
+            "",
+            WorkSortMode::Priority,
+        );
+        assert_eq!(kiln_lat.len(), 1);
+        assert_eq!(
+            kiln_lat.first().map(|w| w.title.as_str()),
+            Some("mid-lattice")
+        );
+
+        // WorkAdmitForm positive + negative validation.
+        let valid_form = WorkAdmitForm {
+            repository: "onixresearch/kiln".to_owned(),
+            title: "new-task".to_owned(),
+            requested_outcome: "Implement feature X".to_owned(),
+            permitted_paths: "crates/kiln-fleet/src, src/main.rs".to_owned(),
+            priority: "85".to_owned(),
+            interactive: true,
+            budget_attempts: "3".to_owned(),
+        };
+        assert_eq!(
+            validate_work_admit_form(&valid_form),
+            Ok(PendingMutation::AdmitWork {
+                repository: "onixresearch/kiln".to_owned(),
+                title: "new-task".to_owned(),
+                requested_outcome: "Implement feature X".to_owned(),
+                priority: 85,
+                permitted_paths: vec!["crates/kiln-fleet/src".to_owned(), "src/main.rs".to_owned(),],
+                interactive: true,
+                budget_attempts: 3,
+            })
+        );
+
+        let bad_repo = WorkAdmitForm {
+            repository: "noslash".to_owned(),
+            ..valid_form.clone()
+        };
+        assert!(validate_work_admit_form(&bad_repo).is_err());
+
+        let bad_prio = WorkAdmitForm {
+            priority: "256".to_owned(),
+            ..valid_form.clone()
+        };
+        assert!(validate_work_admit_form(&bad_prio).is_err());
+
+        let bad_budget = WorkAdmitForm {
+            budget_attempts: "0".to_owned(),
+            ..valid_form
+        };
+        assert!(validate_work_admit_form(&bad_budget).is_err());
+    }
+
+    #[test]
+    fn builds_work_and_window_mutation_payloads_and_resolves_hc_addresses() {
+        // Positive payload builders.
+        let admit = build_admit_work_payload(
+            "onixresearch/kiln",
+            "fix-bug",
+            "Resolve crash",
+            90,
+            &["src/".to_owned()],
+            true,
+            4,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(admit.get("priority"), Some(&serde_json::json!(90)));
+        assert_eq!(admit.get("interactive"), Some(&serde_json::json!(true)));
+
+        let (prio_path, prio_body) =
+            build_reprioritize_work_request("work-123", 90).unwrap_or_else(|_| unreachable!());
+        assert_eq!(prio_path, "/work/work-123/priority");
+        assert_eq!(prio_body, serde_json::json!({ "priority": 90 }));
+
+        let (reset_path, reset_body) =
+            build_reset_work_budget_request("work-123", 2).unwrap_or_else(|_| unreachable!());
+        assert_eq!(reset_path, "/work/work-123/reset-budget");
+        assert_eq!(reset_body, serde_json::json!({ "add_attempts": 2 }));
+
+        let (promote_path, promote_body) =
+            build_promote_work_fleet_request("work-123", true).unwrap_or_else(|_| unreachable!());
+        assert_eq!(promote_path, "/work/work-123/promote-fleet");
+        assert_eq!(promote_body, serde_json::json!({ "interactive": true }));
+
+        let (cancel_path, cancel_body) =
+            build_cancel_work_request("work-123", "superseded").unwrap_or_else(|_| unreachable!());
+        assert_eq!(cancel_path, "/work/work-123/cancel");
+        assert_eq!(cancel_body, serde_json::json!({ "reason": "superseded" }));
+
+        let (send_path, send_body) = build_window_send_request("britton-desktop", "pane-1", "ls\n")
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(send_path, "/machines/britton-desktop/windows/pane-1/send");
+        assert_eq!(send_body, serde_json::json!({ "text": "ls\n" }));
+
+        let (keys_path, keys_body) =
+            build_window_keys_request("aspen3", "pane-2", &["Escape".to_owned()])
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(keys_path, "/machines/aspen3/windows/pane-2/keys");
+        assert_eq!(keys_body, serde_json::json!({ "keys": ["Escape"] }));
+
+        let (int_path, int_body) =
+            build_window_interrupt_request("aspen3", "pane-2").unwrap_or_else(|_| unreachable!());
+        assert_eq!(int_path, "/machines/aspen3/windows/pane-2/interrupt");
+        assert_eq!(int_body, serde_json::json!({}));
+
+        // PendingMutation summaries for all new work & window mutations.
+        assert!(
+            PendingMutation::AdmitWork {
+                repository: "onixresearch/kiln".to_owned(),
+                title: "fix-bug".to_owned(),
+                requested_outcome: "Resolve crash".to_owned(),
+                priority: 90,
+                permitted_paths: vec![],
+                interactive: true,
+                budget_attempts: 3,
+            }
+            .summary()
+            .contains("ADMIT WORK")
+        );
+        assert!(
+            PendingMutation::ReprioritizeWork {
+                work_id: "w1".to_owned(),
+                title: "t".to_owned(),
+                priority: 90,
+            }
+            .summary()
+            .contains("P90")
+        );
+        assert!(
+            PendingMutation::ResetWorkBudget {
+                work_id: "w1".to_owned(),
+                title: "t".to_owned(),
+                add_attempts: 2,
+            }
+            .summary()
+            .contains("+2")
+        );
+        assert!(
+            PendingMutation::PromoteWorkFleet {
+                work_id: "w1".to_owned(),
+                title: "t".to_owned(),
+                interactive: true,
+            }
+            .summary()
+            .contains("PROMOTE")
+        );
+        assert!(
+            PendingMutation::CancelWork {
+                work_id: "w1".to_owned(),
+                title: "t".to_owned(),
+                reason: "done".to_owned(),
+            }
+            .summary()
+            .contains("CANCEL")
+        );
+        assert!(
+            PendingMutation::SendWindowText {
+                machine: "aspen3".to_owned(),
+                pane_id: "p1".to_owned(),
+                text: "ls".to_owned(),
+            }
+            .summary()
+            .contains("SEND TEXT")
+        );
+        assert!(
+            PendingMutation::SendWindowKeys {
+                machine: "aspen3".to_owned(),
+                pane_id: "p1".to_owned(),
+                keys: vec!["Escape".to_owned()],
+            }
+            .summary()
+            .contains("SEND KEYS")
+        );
+        assert!(
+            PendingMutation::InterruptWindow {
+                machine: "aspen3".to_owned(),
+                pane_id: "p1".to_owned(),
+            }
+            .summary()
+            .contains("INTERRUPT")
+        );
+
+        // Negative cases fail closed.
+        assert!(build_reprioritize_work_request("../bad", 50).is_err());
+        assert!(build_reprioritize_work_request("work-1", 0).is_err());
+        assert!(build_reset_work_budget_request("work-1", 0).is_err());
+        assert!(build_cancel_work_request("work-1", "   ").is_err());
+        assert!(build_window_send_request("bad host", "pane-1", "hi").is_err());
+        assert!(build_window_send_request("host", "pane-1", "   ").is_err());
+        assert!(build_window_keys_request("host", "pane-1", &[]).is_err());
+
+        // hc target address resolution.
+        assert_eq!(
+            resolve_hc_target_address(
+                "aspen3",
+                Some("britton-desktop"),
+                "pane-9",
+                Some("hc://aspen3/term-1")
+            ),
+            "hc://aspen3/term-1"
+        );
+        assert_eq!(
+            resolve_hc_target_address("britton-desktop", Some("britton-desktop"), "pane-1", None),
+            "pane-1"
+        );
+        assert_eq!(
+            resolve_hc_target_address("aspen3", Some("britton-desktop"), "pane-2", None),
+            "aspen3/pane-2"
+        );
+        assert_eq!(
+            resolve_hc_target_address("aspen3", None, "pane-2", Some("  ")),
+            "aspen3/pane-2"
+        );
+    }
+
+    #[test]
+    fn parses_projects_and_cairn_changes_detail_validation_positive_and_negative() {
+        let proj_val = serde_json::json!({
+            "projects": [
+                {
+                    "repository": "onixresearch/kiln",
+                    "project": "kiln",
+                    "checkout": "/home/brittonr/git/OnixResearch/kiln",
+                    "mode": "dispatchable",
+                    "source": "static",
+                    "enabled": true,
+                    "cairn_detected": true,
+                    "added_at_ms": 1700
+                },
+                {
+                    "repository": "onixresearch/noble-lang",
+                    "checkout": null
+                },
+                {
+                    "repository": "",
+                    "project": "bad"
+                },
+                "malformed-entry"
+            ]
+        });
+        let projects = parse_projects_json(&proj_val);
+        assert_eq!(projects.len(), 2);
+        let first = projects.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(first.repository, "onixresearch/kiln");
+        assert_eq!(first.mode, "dispatchable");
+        assert!(first.cairn_detected);
+        let second = projects.get(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(second.project, "noble-lang");
+        assert_eq!(second.mode, "observed");
+        assert_eq!(second.source, "dynamic");
+
+        // Negative project payloads gracefully yield empty list.
+        assert!(parse_projects_json(&serde_json::json!({})).is_empty());
+        assert!(parse_projects_json(&Value::Null).is_empty());
+
+        let changes_val = serde_json::json!({
+            "changes": [
+                {
+                    "repository": "onixresearch/kiln",
+                    "change_id": "add-cairn-ui",
+                    "stage": "ready",
+                    "archived": false,
+                    "has_proposal": true,
+                    "has_design": true,
+                    "has_tasks": true,
+                    "task_done": 3,
+                    "task_total": 3,
+                    "depends_on": ["base-api"],
+                    "summary": "Full Cairn UI",
+                    "updated_ms": 200
+                },
+                {
+                    "repository": "onixresearch/kiln",
+                    "change_id": "draft-design",
+                    "stage": "design",
+                    "archived": false,
+                    "has_proposal": true,
+                    "has_design": true,
+                    "has_tasks": false,
+                    "task_done": 0,
+                    "task_total": 0,
+                    "depends_on": [],
+                    "summary": "Design phase",
+                    "updated_ms": 150
+                },
+                {
+                    "repository": "onixresearch/noble-lang",
+                    "change_id": "old-change",
+                    "stage": "archived",
+                    "archived": true,
+                    "updated_ms": 100
+                },
+                {
+                    "repository": "onixresearch/kiln"
+                }
+            ]
+        });
+        let changes = parse_cairn_changes_json(&changes_val);
+        assert_eq!(changes.len(), 3);
+        let counts = summarize_cairn_stages(&changes);
+        assert_eq!(counts.total, 3);
+        assert_eq!(counts.total_active, 2);
+        assert_eq!(counts.ready, 1);
+        assert_eq!(counts.design, 1);
+        assert_eq!(counts.archived, 1);
+
+        assert_eq!(
+            classify_cairn_stage_tone("ready", false),
+            SignalTone::Success
+        );
+        assert_eq!(classify_cairn_stage_tone("tasks", false), SignalTone::Info);
+        assert_eq!(
+            classify_cairn_stage_tone("design", false),
+            SignalTone::Warning
+        );
+        assert_eq!(classify_cairn_stage_tone("ready", true), SignalTone::Queued);
+
+        let ready_only = filter_cairn_changes(
+            &changes,
+            CairnStageFilter::Ready,
+            Some("onixresearch/kiln"),
+            "cairn",
+        );
+        assert_eq!(ready_only.len(), 1);
+        assert_eq!(
+            ready_only.first().map(|c| c.change_id.as_str()),
+            Some("add-cairn-ui")
+        );
+
+        let archived_only = filter_cairn_changes(&changes, CairnStageFilter::Archived, None, "");
+        assert_eq!(archived_only.len(), 1);
+        assert_eq!(
+            archived_only.first().map(|c| c.change_id.as_str()),
+            Some("old-change")
+        );
+
+        let detail_val = serde_json::json!({
+            "repository": "onixresearch/kiln",
+            "change_id": "add-cairn-ui",
+            "stage": "tasks",
+            "archived": false,
+            "proposal": "# Proposal\nWhy",
+            "design": "# Design\nHow",
+            "tasks": "- [x] Core\n- [ ] UI",
+            "task_items": [
+                {"index": 0, "done": true, "text": "Core"},
+                {"index": 1, "done": false, "text": "UI"}
+            ],
+            "depends_on": ["base-api"],
+            "specs": ["cairn-ui"]
+        });
+        let detail = parse_cairn_detail_json(&detail_val).unwrap_or_else(|| unreachable!());
+        assert_eq!(detail.task_items.len(), 2);
+        assert_eq!(detail.depends_on, vec!["base-api".to_owned()]);
+        assert_eq!(detail.specs, vec!["cairn-ui".to_owned()]);
+        assert!(parse_cairn_detail_json(&serde_json::json!({"repository": "a/b"})).is_none());
+
+        let validation_val = serde_json::json!({
+            "repository": "onixresearch/kiln",
+            "change_id": "add-cairn-ui",
+            "passed": false,
+            "stage": "tasks",
+            "errors": ["Missing tasks checklist item"],
+            "warnings": ["No design risks section"],
+            "task_done": 1,
+            "task_total": 2
+        });
+        let validation =
+            parse_cairn_validation_json(&validation_val).unwrap_or_else(|| unreachable!());
+        assert!(!validation.passed);
+        assert_eq!(validation.errors.len(), 1);
+        assert_eq!(validation.warnings.len(), 1);
+        assert!(
+            parse_cairn_validation_json(
+                &serde_json::json!({"repository": "a/b", "change_id": "x"})
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn validates_project_and_cairn_forms_and_builds_mutation_payloads() {
+        let tab = CockpitTab::parse("cairn").unwrap_or_else(|_| unreachable!());
+        assert_eq!(tab, CockpitTab::Cairn);
+        assert_eq!(CockpitTab::Panes.next(), CockpitTab::Cairn);
+        assert_eq!(CockpitTab::Cairn.next(), CockpitTab::Egglog);
+        assert!(CockpitTab::parse("nonexistent").is_err());
+
+        let enroll_ok = validate_project_enroll_form(&ProjectEnrollForm {
+            repository: "onixresearch/kiln".to_owned(),
+            project: "kiln".to_owned(),
+            checkout: "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+            dispatchable: true,
+        })
+        .unwrap_or_else(|_| unreachable!());
+        assert!(enroll_ok.summary().contains("ENROLL"));
+
+        let enroll_payload = build_enroll_project_payload(
+            "onixresearch/kiln",
+            "kiln",
+            Some("/home/brittonr/git/OnixResearch/kiln"),
+            "dispatchable",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            enroll_payload.get("mode").and_then(Value::as_str),
+            Some("dispatchable")
+        );
+        assert_eq!(
+            build_remove_project_payload("onixresearch/kiln", true)
+                .unwrap_or_else(|_| unreachable!())
+                .get("cancel_queued_work")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let create_ok = validate_cairn_create_form(&CairnCreateForm {
+            repository: "onixresearch/kiln".to_owned(),
+            change_id: "add-cairn-ui".to_owned(),
+            request: "Build full Cairn management tab".to_owned(),
+            domain: "cockpit".to_owned(),
+        })
+        .unwrap_or_else(|_| unreachable!());
+        assert!(create_ok.summary().contains("CREATE Cairn"));
+
+        assert_eq!(
+            build_cairn_detail_subpath("onixresearch/kiln", "add-cairn-ui", false)
+                .unwrap_or_else(|_| unreachable!()),
+            "/cairn/detail?repository=onixresearch%2Fkiln&change=add-cairn-ui&archived=false"
+        );
+        assert_eq!(
+            build_cairn_artifact_payload(
+                "onixresearch/kiln",
+                "add-cairn-ui",
+                "proposal",
+                "# Proposal"
+            )
+            .unwrap_or_else(|_| unreachable!())
+            .get("artifact")
+            .and_then(Value::as_str),
+            Some("proposal")
+        );
+        assert_eq!(
+            build_cairn_validate_payload("onixresearch/kiln", "add-cairn-ui")
+                .unwrap_or_else(|_| unreachable!())
+                .get("change_id")
+                .and_then(Value::as_str),
+            Some("add-cairn-ui")
+        );
+        assert_eq!(
+            build_cairn_depend_payload("onixresearch/kiln", "add-cairn-ui", "base-api", "add")
+                .unwrap_or_else(|_| unreachable!())
+                .get("action")
+                .and_then(Value::as_str),
+            Some("add")
+        );
+        assert_eq!(
+            build_cairn_promote_payload(
+                "onixresearch/kiln",
+                "add-cairn-ui",
+                90,
+                true,
+                &["src/main.rs".to_owned()],
+                3
+            )
+            .unwrap_or_else(|_| unreachable!())
+            .get("priority")
+            .and_then(Value::as_u64),
+            Some(90)
+        );
+        assert_eq!(
+            build_cairn_archive_payload("onixresearch/kiln", "add-cairn-ui", Some("shipped"))
+                .unwrap_or_else(|_| unreachable!())
+                .get("reason")
+                .and_then(Value::as_str),
+            Some("shipped")
+        );
+
+        // Negative validation cases fail closed.
+        assert!(
+            validate_project_enroll_form(&ProjectEnrollForm {
+                repository: "invalid-no-slash".to_owned(),
+                project: "kiln".to_owned(),
+                checkout: String::new(),
+                dispatchable: false,
+            })
+            .is_err()
+        );
+        assert!(
+            build_enroll_project_payload("a/b", "slug", Some("relative/path"), "observed").is_err()
+        );
+        assert!(
+            build_enroll_project_payload("a/b", "slug", Some("/tmp/../etc"), "observed").is_err()
+        );
+        assert!(build_enroll_project_payload("a/b", "slug", None, "invalid").is_err());
+        assert!(
+            validate_cairn_create_form(&CairnCreateForm {
+                repository: "onixresearch/kiln".to_owned(),
+                change_id: "Bad_CamelCase".to_owned(),
+                request: "desc".to_owned(),
+                domain: String::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_cairn_create_form(&CairnCreateForm {
+                repository: "onixresearch/kiln".to_owned(),
+                change_id: "good-id".to_owned(),
+                request: "   ".to_owned(),
+                domain: String::new(),
+            })
+            .is_err()
+        );
+        assert!(build_cairn_artifact_payload("a/b", "good-id", "spec", "# x").is_err());
+        assert!(build_cairn_artifact_payload("a/b", "good-id", "proposal", "   ").is_err());
+        assert!(build_cairn_depend_payload("a/b", "same-id", "same-id", "add").is_err());
+        assert!(build_cairn_depend_payload("a/b", "same-id", "other-id", "replace").is_err());
+        assert!(build_cairn_promote_payload("a/b", "good-id", 0, true, &[], 3).is_err());
+        assert!(build_cairn_promote_payload("a/b", "good-id", 80, true, &[], 0).is_err());
     }
 }
