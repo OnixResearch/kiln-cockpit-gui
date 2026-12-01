@@ -147,6 +147,8 @@ pub struct AttemptRow {
     pub attempt_id: String,
     pub repository: String,
     pub phase: String,
+    #[serde(default)]
+    pub state: String,
     pub machine: String,
     pub agent_name: String,
     pub kind: String,
@@ -240,6 +242,61 @@ pub struct PrApprovalView {
     pub decided_by: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// Cumulative counters returned inside `GET /v1/merge-train/status`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainMetricsView {
+    pub enqueued_total: u64,
+    pub landed_total: u64,
+    pub auto_dequeued_sync_total: u64,
+    pub mechanical_autofix_total: u64,
+    pub logic_kickback_total: u64,
+    pub batch_ci_runs_total: u64,
+    pub bisect_ejected_total: u64,
+    pub interacting_pair_ejected_total: u64,
+    pub target_drift_invalidations_total: u64,
+    pub total_wait_ms: u64,
+    pub conflict_iterations_total: u64,
+}
+
+/// One queued pull request inside the merge train (`GET /v1/merge-train/status`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainEntryView {
+    pub position: usize,
+    pub pr_number: u64,
+    pub repository: String,
+    pub target_branch: String,
+    pub head_sha: String,
+    pub change_id: Option<String>,
+    pub author: String,
+    pub reviewed: bool,
+    pub status: String,
+    pub last_green_ms: u64,
+    pub enqueued_at_ms: u64,
+}
+
+/// Read-only merge train status view parsed from `GET /v1/merge-train/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainStatusView {
+    pub schema_version: u16,
+    pub repository: Option<String>,
+    pub target_branch: String,
+    pub target_base_sha: Option<String>,
+    pub paused: bool,
+    pub paused_by: Option<String>,
+    pub paused_reason: Option<String>,
+    pub paused_at_ms: Option<u64>,
+    pub active_batch_id: Option<String>,
+    pub active_batch_prs: Vec<u64>,
+    pub active_batch_is_bisect: bool,
+    pub bisect_phase: Option<String>,
+    pub bisect_root_batch_id: Option<String>,
+    pub queue: Vec<MergeTrainEntryView>,
+    pub metrics: MergeTrainMetricsView,
 }
 
 /// Public OIDC Workload Identity discovery + JWKS summary view.
@@ -404,6 +461,8 @@ pub struct CockpitSnapshot {
     #[serde(default)]
     pub approvals: Vec<PrApprovalView>,
     #[serde(default)]
+    pub merge_train: Option<MergeTrainStatusView>,
+    #[serde(default)]
     pub workload_identity: Option<WorkloadIdentityView>,
 }
 
@@ -513,6 +572,12 @@ pub enum PendingMutation {
         active_workers: u32,
         idle_workers: u32,
         pressure_permille: u16,
+    },
+    MergeTrainPause {
+        pause: bool,
+    },
+    MergeTrainDequeue {
+        pr_number: u64,
     },
 }
 
@@ -638,6 +703,16 @@ impl PendingMutation {
                 "APPLY COMPUTE SCALE on pool '{pool_id}' ({provider}, bounds {min_workers}..={max_workers}, queue={queue_depth}, active={active_workers}, idle={idle_workers}, pressure={}%)?",
                 (*pressure_permille).min(1_000) / 10,
             ),
+            Self::MergeTrainPause { pause } => {
+                if *pause {
+                    "PAUSE merge train (stops launching new merge batches)?".to_owned()
+                } else {
+                    "RESUME merge train (re-enables automatic merge batches)?".to_owned()
+                }
+            }
+            Self::MergeTrainDequeue { pr_number } => {
+                format!("DEQUEUE PR #{pr_number} from merge train?")
+            }
         }
     }
 }
@@ -866,6 +941,14 @@ pub fn build_pane_capture_ansi_subpath(
     ))
 }
 
+fn is_valid_pane_or_machine_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains("..")
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_' | '.'))
+}
+
 fn validate_pane_capture_args<'a>(
     machine: &'a str,
     pane_id: &'a str,
@@ -873,12 +956,10 @@ fn validate_pane_capture_args<'a>(
 ) -> Result<(&'a str, &'a str, u16), String> {
     let m = machine.trim();
     let p = pane_id.trim();
-    if m.is_empty() || m.contains('/') || m.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if !is_valid_pane_or_machine_id(m) {
         return Err("invalid machine name for pane capture".to_owned());
     }
-    if p.is_empty() || p.contains('/') || p.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if !is_valid_pane_or_machine_id(p) {
         return Err("invalid pane id for pane capture".to_owned());
     }
     Ok((m, p, lines.clamp(1, MAX_PANE_CAPTURE_LINES)))
@@ -1017,8 +1098,33 @@ pub fn shorten_display_path(raw: &str) -> String {
     format!("{lead}/{}", tail.join("/"))
 }
 
+/// Classify an attempt's lifecycle phase string into its semantic [`SignalTone`].
+#[must_use]
+pub fn classify_attempt_phase_tone(phase: &str) -> SignalTone {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "blocked" | "failed" | "error" => SignalTone::Danger,
+        "working" | "running" | "executing" => SignalTone::Warning,
+        "done" | "completed" | "succeeded" => SignalTone::Success,
+        _ => SignalTone::Info,
+    }
+}
+
+/// Returns `true` when an [`AttemptRow`] is still active (i.e. not `state == "terminal"`).
+/// Preserves backward compatibility when `state` is empty or omitted by older servers.
+#[must_use]
+pub fn is_attempt_active(attempt: &AttemptRow) -> bool {
+    !attempt.state.trim().eq_ignore_ascii_case("terminal")
+}
+
+/// Count active (non-terminal) attempts in a snapshot.
+#[must_use]
+pub fn active_attempt_count(attempts: &[AttemptRow]) -> usize {
+    attempts.iter().filter(|a| is_attempt_active(a)).count()
+}
+
 /// Format a rich Herdr pane subtitle combining `terminal_title_stripped` / `pane_label`,
-/// shortened `foreground_cwd` / `cwd`, `agent` kind, `FOCUSED`, and `↑N` scrollback indicator.
+/// shortened `foreground_cwd` / `cwd` (deduplicated against the title/label), `agent`
+/// kind, and `↑N` scrollback indicator.
 #[must_use]
 pub fn format_herdr_pane_subtitle(
     meta: Option<&HerdrPaneMeta>,
@@ -1064,13 +1170,14 @@ pub fn format_herdr_pane_subtitle(
 
     if let Some(cwd_raw) = m.foreground_cwd.as_deref().or(m.cwd.as_deref()) {
         let short = shorten_display_path(cwd_raw);
-        if !short.is_empty() {
+        let cleaned_raw = clean_inline_text(cwd_raw);
+        if !short.is_empty()
+            && !parts
+                .iter()
+                .any(|existing| existing == &short || existing == &cleaned_raw)
+        {
             parts.push(short);
         }
-    }
-
-    if m.focused {
-        parts.push("FOCUSED".to_owned());
     }
 
     if let Some(scroll) = &m.scroll
@@ -1230,7 +1337,8 @@ pub fn build_panes_view_model<'a>(
     filter: &str,
 ) -> PanesViewModel<'a> {
     let mut linked_attempt_for_pane: Vec<Option<usize>> = vec![None; panes.len()];
-    let mut attempt_claimed: Vec<bool> = vec![false; attempts.len()];
+    // Pre-mark terminal attempts as claimed so they neither link to panes nor show as unlinked active attempts.
+    let mut attempt_claimed: Vec<bool> = attempts.iter().map(|a| !is_attempt_active(a)).collect();
 
     // Pass 1: exact (machine, pane_id) match.
     for (p_idx, pane) in panes.iter().enumerate() {
@@ -2368,6 +2476,10 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         value.get("dispatch"),
     );
 
+    let merge_train = value
+        .get("merge_train")
+        .and_then(parse_merge_train_status_json);
+
     Some(CockpitSnapshot {
         machines,
         claims: base.claims,
@@ -2386,6 +2498,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         reconcile_plan: None,
         tokens,
         approvals,
+        merge_train,
         workload_identity: None,
     })
 }
@@ -2971,6 +3084,217 @@ pub fn parse_approvals_json(value: &Value) -> Vec<PrApprovalView> {
         .collect()
 }
 
+/// Classify a merge train entry status into its semantic [`SignalTone`].
+#[must_use]
+pub fn classify_merge_train_status_tone(status: &str) -> SignalTone {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "landed" | "merged" | "passed" | "ready" => SignalTone::Success,
+        "testing" | "running" | "in_flight" | "batch_ci" => SignalTone::Info,
+        "bisecting" | "paused" | "autofix" | "conflicted" => SignalTone::Warning,
+        "ejected" | "failed" | "kickback" | "error" => SignalTone::Danger,
+        _ => SignalTone::Queued,
+    }
+}
+
+/// Returns `true` when `filter` matches a merge train queue entry's PR number,
+/// repository, branch, head SHA, author, change ID, or status.
+#[must_use]
+pub fn merge_train_entry_matches_filter(entry: &MergeTrainEntryView, filter: &str) -> bool {
+    let pr_label = format!("pr #{}", entry.pr_number);
+    let pr_hash = format!("#{}", entry.pr_number);
+    matches_filter(filter, &pr_label)
+        || matches_filter(filter, &pr_hash)
+        || matches_filter(filter, &entry.repository)
+        || matches_filter(filter, &entry.target_branch)
+        || matches_filter(filter, &entry.head_sha)
+        || matches_filter(filter, &entry.author)
+        || matches_filter(filter, &entry.status)
+        || entry
+            .change_id
+            .as_deref()
+            .is_some_and(|cid| matches_filter(filter, cid))
+}
+
+fn metric_u64(obj: &serde_json::Map<String, Value>, key: &str) -> u64 {
+    obj.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Parse `GET /v1/merge-train/status` (or `/api/fleet/merge-train/status`) into a
+/// fail-closed [`MergeTrainStatusView`].
+#[must_use]
+pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusView> {
+    let obj = value.as_object()?;
+    let target_branch = non_empty_clean_str(value, "target_branch")?.to_owned();
+    let paused = obj.get("paused").and_then(Value::as_bool)?;
+    let schema_version = obj
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(1);
+    let repository = non_empty_clean_str(value, "repository").map(ToOwned::to_owned);
+    let target_base_sha = non_empty_clean_str(value, "target_base_sha").map(ToOwned::to_owned);
+    let paused_by = non_empty_clean_str(value, "paused_by").map(ToOwned::to_owned);
+    let paused_reason = non_empty_clean_str(value, "paused_reason").map(ToOwned::to_owned);
+    let paused_at_ms = obj.get("paused_at_ms").and_then(Value::as_u64);
+
+    let (active_batch_id, active_batch_prs, active_batch_is_bisect) = match obj.get("active_batch")
+    {
+        None | Some(Value::Null) => (None, Vec::new(), false),
+        Some(batch_val) => {
+            let batch = batch_val.as_object()?;
+            let bid = non_empty_clean_str(batch_val, "batch_id").map(ToOwned::to_owned);
+            let is_bisect = batch
+                .get("is_bisect_probe")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prs = batch
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.get("pr_number").and_then(Value::as_u64))
+                        .collect::<Vec<_>>()
+                })
+                .or_else(|| {
+                    batch
+                        .get("pr_numbers")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            (bid, prs, is_bisect)
+        }
+    };
+
+    let (bisect_phase, bisect_root_batch_id) = match obj.get("bisect") {
+        None | Some(Value::Null) => (None, None),
+        Some(bisect_val) => {
+            let bisect = bisect_val.as_object()?;
+            let root_id = non_empty_clean_str(bisect_val, "root_batch_id").map(ToOwned::to_owned);
+            let phase = bisect
+                .get("phase")
+                .and_then(|p| p.get("kind").and_then(Value::as_str).or_else(|| p.as_str()))
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty());
+            (phase, root_id)
+        }
+    };
+
+    let mut queue = Vec::new();
+    if let Some(raw_queue) = obj.get("queue") {
+        let rows = raw_queue.as_array()?;
+        for (idx, item) in rows.iter().enumerate() {
+            if !item.is_object() {
+                continue;
+            }
+            let inner = item.get("entry").filter(|v| v.is_object()).unwrap_or(item);
+            let Some(pr_number) = inner.get("pr_number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let position = item
+                .get("position")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(idx + 1);
+            let entry_repo = non_empty_clean_str(inner, "repository")
+                .or(repository.as_deref())
+                .unwrap_or("")
+                .to_owned();
+            let entry_branch = non_empty_clean_str(inner, "target_branch")
+                .unwrap_or(&target_branch)
+                .to_owned();
+            let head_sha = non_empty_clean_str(inner, "head_sha")
+                .or_else(|| non_empty_clean_str(inner, "sha"))
+                .unwrap_or("")
+                .to_owned();
+            let change_id = non_empty_clean_str(inner, "change_id").map(ToOwned::to_owned);
+            let author = non_empty_clean_str(inner, "author")
+                .unwrap_or("")
+                .to_owned();
+            let reviewed = inner
+                .get("reviewed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let last_green_ms = inner
+                .get("last_green_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let enqueued_at_ms = inner
+                .get("enqueued_at_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let status = non_empty_clean_str(item, "status")
+                .or_else(|| non_empty_clean_str(inner, "status"))
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if active_batch_prs.contains(&pr_number) {
+                        if active_batch_is_bisect {
+                            "bisecting".to_owned()
+                        } else {
+                            "testing".to_owned()
+                        }
+                    } else if paused {
+                        "paused".to_owned()
+                    } else {
+                        "queued".to_owned()
+                    }
+                });
+            queue.push(MergeTrainEntryView {
+                position,
+                pr_number,
+                repository: entry_repo,
+                target_branch: entry_branch,
+                head_sha,
+                change_id,
+                author,
+                reviewed,
+                status,
+                last_green_ms,
+                enqueued_at_ms,
+            });
+        }
+    }
+
+    let metrics = match obj.get("metrics") {
+        None | Some(Value::Null) => MergeTrainMetricsView::default(),
+        Some(raw_metrics) => {
+            let m = raw_metrics.as_object()?;
+            MergeTrainMetricsView {
+                enqueued_total: metric_u64(m, "enqueued_total"),
+                landed_total: metric_u64(m, "landed_total"),
+                auto_dequeued_sync_total: metric_u64(m, "auto_dequeued_sync_total"),
+                mechanical_autofix_total: metric_u64(m, "mechanical_autofix_total"),
+                logic_kickback_total: metric_u64(m, "logic_kickback_total"),
+                batch_ci_runs_total: metric_u64(m, "batch_ci_runs_total"),
+                bisect_ejected_total: metric_u64(m, "bisect_ejected_total"),
+                interacting_pair_ejected_total: metric_u64(m, "interacting_pair_ejected_total"),
+                target_drift_invalidations_total: metric_u64(m, "target_drift_invalidations_total"),
+                total_wait_ms: metric_u64(m, "total_wait_ms"),
+                conflict_iterations_total: metric_u64(m, "conflict_iterations_total"),
+            }
+        }
+    };
+
+    Some(MergeTrainStatusView {
+        schema_version,
+        repository,
+        target_branch,
+        target_base_sha,
+        paused,
+        paused_by,
+        paused_reason,
+        paused_at_ms,
+        active_batch_id,
+        active_batch_prs,
+        active_batch_is_bisect,
+        bisect_phase,
+        bisect_root_batch_id,
+        queue,
+        metrics,
+    })
+}
+
 /// Parse `/.well-known/openid-configuration` + `/.well-known/jwks.json` into a
 /// read-only [`WorkloadIdentityView`]. Fails closed on malformed discovery or JWKS.
 #[must_use]
@@ -3454,8 +3778,12 @@ pub fn parse_windows_meta_json(machine: &str, value: &Value) -> Vec<HerdrPaneMet
     rows.iter()
         .filter(|w| w.as_object().is_some())
         .map(|w| {
-            let pane_id = non_empty_json_string(w.get("pane_id").or_else(|| w.get("id")))
-                .unwrap_or_else(|| "pane".to_owned());
+            let pane_id = non_empty_json_string(
+                w.get("pane_id")
+                    .or_else(|| w.get("id"))
+                    .or_else(|| w.get("terminal_id")),
+            )
+            .unwrap_or_else(|| "pane".to_owned());
             let workspace_id =
                 non_empty_json_string(w.get("workspace_id").or_else(|| w.get("workspace")))
                     .unwrap_or_default();
@@ -3539,6 +3867,11 @@ pub fn parse_attempts_json(value: &Value) -> Vec<AttemptRow> {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
+            let state = a
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let fence = a.get("fence").and_then(Value::as_u64).unwrap_or(0);
             let machine = a
                 .pointer("/session/machine")
@@ -3571,6 +3904,7 @@ pub fn parse_attempts_json(value: &Value) -> Vec<AttemptRow> {
                 attempt_id,
                 repository,
                 phase,
+                state,
                 machine,
                 agent_name,
                 kind,
@@ -5596,7 +5930,7 @@ mod tests {
         assert!(subtitle.contains("cargo test -p kiln-fleet"));
         assert!(subtitle.contains("codex"));
         assert!(subtitle.contains("~/…/crates/kiln-fleet"));
-        assert!(subtitle.contains("FOCUSED"));
+        assert!(!subtitle.contains("FOCUSED"));
         assert!(subtitle.contains("↑18"));
 
         // Label alias + unseen idle => DONE.
@@ -5895,5 +6229,375 @@ mod tests {
                 .collect();
             assert_eq!(matched, vec![expected_pane], "filter query={query}");
         }
+    }
+
+    #[test]
+    fn filters_terminal_attempts_from_panes_and_active_counts_with_legacy_compat() {
+        let attempts = parse_attempts_json(&serde_json::json!({
+            "attempts": [
+                {
+                    "attempt": "att-active",
+                    "repository": "onixresearch/kiln",
+                    "phase": "executing",
+                    "state": "active",
+                    "fence": 20,
+                    "session": {
+                        "machine": "aspen3",
+                        "agent_name": "kiln-live",
+                        "kind": "codex",
+                        "workspace": { "pane": "t2p" }
+                    }
+                },
+                {
+                    "attempt": "att-dead-terminal",
+                    "repository": "onixresearch/kiln",
+                    "phase": "blocked",
+                    "state": "terminal",
+                    "fence": 21,
+                    "session": {
+                        "machine": "aspen3",
+                        "agent_name": "kiln-zombie",
+                        "kind": "claude"
+                    }
+                },
+                {
+                    "attempt": "att-dead-upper",
+                    "repository": "onixresearch/kiln",
+                    "phase": "failed",
+                    "state": "TERMINAL",
+                    "fence": 22,
+                    "session": {
+                        "machine": "aspen3",
+                        "agent_name": "kiln-zombie-2",
+                        "kind": "omp",
+                        "workspace": { "pane": "t2p" }
+                    }
+                },
+                {
+                    "attempt": "att-legacy-missing-state",
+                    "repository": "onixresearch/herdr",
+                    "phase": "running",
+                    "fence": 23,
+                    "session": {
+                        "machine": "aspen4",
+                        "agent_name": "kiln-legacy",
+                        "kind": "codex"
+                    }
+                }
+            ]
+        }));
+
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(active_attempt_count(&attempts), 2);
+        assert!(is_attempt_active(
+            attempts.first().unwrap_or_else(|| unreachable!())
+        ));
+        assert!(!is_attempt_active(
+            attempts.get(1).unwrap_or_else(|| unreachable!())
+        ));
+        assert!(!is_attempt_active(
+            attempts.get(2).unwrap_or_else(|| unreachable!())
+        ));
+        assert!(is_attempt_active(
+            attempts.get(3).unwrap_or_else(|| unreachable!())
+        ));
+
+        let panes = vec![PaneRow {
+            machine: "aspen3".to_owned(),
+            pane_id: "t2p".to_owned(),
+            title: "kiln".to_owned(),
+            command: "codex".to_owned(),
+        }];
+        let empty_meta = BTreeMap::new();
+        let model = build_panes_view_model(&attempts, &panes, &empty_meta, "");
+        assert_eq!(model.groups.len(), 1);
+        assert_eq!(
+            model
+                .groups
+                .first()
+                .and_then(|g| g.items.first())
+                .and_then(|i| i.attempt)
+                .map(|a| a.attempt_id.as_str()),
+            Some("att-active")
+        );
+        // Only the legacy missing-state attempt remains unlinked; terminal attempts are completely excluded.
+        let unlinked_ids: Vec<&str> = model
+            .unlinked_attempts
+            .iter()
+            .map(|a| a.attempt_id.as_str())
+            .collect();
+        assert_eq!(unlinked_ids, vec!["att-legacy-missing-state"]);
+    }
+
+    #[test]
+    fn deduplicates_pane_subtitle_and_omits_focused_text() {
+        let dup_home = HerdrPaneMeta {
+            machine: "aspen3".to_owned(),
+            pane_id: "t2p".to_owned(),
+            terminal_title_stripped: Some("~".to_owned()),
+            cwd: Some("/home/brittonr".to_owned()),
+            focused: true,
+            ..HerdrPaneMeta::default()
+        };
+        assert_eq!(format_herdr_pane_subtitle(Some(&dup_home), "", ""), "~");
+
+        let dup_raw_path = HerdrPaneMeta {
+            machine: "aspen3".to_owned(),
+            pane_id: "t3p".to_owned(),
+            pane_label: Some("/home/brittonr".to_owned()),
+            foreground_cwd: Some("/home/brittonr".to_owned()),
+            focused: true,
+            ..HerdrPaneMeta::default()
+        };
+        assert_eq!(
+            format_herdr_pane_subtitle(Some(&dup_raw_path), "", ""),
+            "/home/brittonr"
+        );
+
+        let distinct = HerdrPaneMeta {
+            machine: "aspen3".to_owned(),
+            pane_id: "t4p".to_owned(),
+            terminal_title_stripped: Some("cargo test".to_owned()),
+            agent: Some("codex".to_owned()),
+            cwd: Some("/home/brittonr/git/kiln".to_owned()),
+            focused: true,
+            ..HerdrPaneMeta::default()
+        };
+        let sub = format_herdr_pane_subtitle(Some(&distinct), "", "");
+        assert_eq!(sub, "cargo test  ·  codex  ·  ~/git/kiln");
+        assert!(!sub.contains("FOCUSED"));
+    }
+
+    #[test]
+    fn classifies_attempt_phase_tones_and_validates_hc_pane_ids() {
+        for phase in ["blocked", "FAILED", "Error", " blocked "] {
+            assert_eq!(classify_attempt_phase_tone(phase), SignalTone::Danger);
+        }
+        for phase in ["working", "RUNNING", "executing"] {
+            assert_eq!(classify_attempt_phase_tone(phase), SignalTone::Warning);
+        }
+        for phase in ["done", "Completed", "SUCCEEDED"] {
+            assert_eq!(classify_attempt_phase_tone(phase), SignalTone::Success);
+        }
+        for phase in ["starting", "claimed", "unknown", ""] {
+            assert_eq!(classify_attempt_phase_tone(phase), SignalTone::Info);
+        }
+
+        // Positive hc terminal IDs and legacy Herdr w1:p1 IDs.
+        assert_eq!(
+            build_pane_capture_subpath("britton-desktop", "t2p", 40),
+            Ok("/machines/britton-desktop/windows/t2p/capture?lines=40".to_owned())
+        );
+        assert_eq!(
+            build_pane_capture_ansi_subpath("aspen3", "t2p", DEFAULT_ANSI_CAPTURE_LINES),
+            Ok(
+                "/machines/aspen3/windows/t2p/capture?lines=500&format=ansi&source=visible"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            build_pane_capture_ansi_subpath("aspen3", "w1:p1", 120),
+            Ok(
+                "/machines/aspen3/windows/w1:p1/capture?lines=120&format=ansi&source=visible"
+                    .to_owned()
+            )
+        );
+
+        // Negative pane/machine IDs fail closed.
+        for bad in [
+            "",
+            "   ",
+            "../etc",
+            "a/b",
+            "t2p?foo=1",
+            "t2p#frag",
+            "bad\nid",
+        ] {
+            assert!(build_pane_capture_subpath("aspen3", bad, 40).is_err());
+            assert!(build_pane_capture_ansi_subpath("aspen3", bad, 40).is_err());
+            assert!(build_pane_capture_ansi_subpath(bad, "t2p", 40).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_merge_train_status_json_positive_and_negative_cases() {
+        // Exact wire payload with nested QueuedEntryView, active batch, bisect, and metrics.
+        let wire = serde_json::json!({
+            "schema_version": 1,
+            "repository": "onixresearch/kiln",
+            "target_branch": "dev",
+            "target_base_sha": "deadbeef12345678",
+            "paused": false,
+            "paused_by": null,
+            "paused_reason": null,
+            "paused_at_ms": null,
+            "active_batch": {
+                "batch_id": "batch-7",
+                "repository": "onixresearch/kiln",
+                "target_branch": "dev",
+                "base_sha": "deadbeef12345678",
+                "entries": [
+                    {
+                        "pr_number": 101,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "1111aaaa2222bbbb",
+                        "change_id": "chg-101",
+                        "author": "brittonr",
+                        "reviewed": true,
+                        "last_green_ms": 1000,
+                        "enqueued_at_ms": 1001
+                    }
+                ],
+                "planned_at_ms": 1002,
+                "is_bisect_probe": false,
+                "conflict_iterations": 0
+            },
+            "bisect": {
+                "root_batch_id": "batch-6",
+                "base_sha": "deadbeef12345678",
+                "phase": { "kind": "probing_left", "left": [], "right": [] },
+                "deferred": []
+            },
+            "queue": [
+                {
+                    "position": 1,
+                    "entry": {
+                        "pr_number": 102,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "abcdef0123456789",
+                        "change_id": "chg-102",
+                        "author": "brittonr",
+                        "reviewed": true,
+                        "last_green_ms": 2000,
+                        "enqueued_at_ms": 2001
+                    }
+                },
+                {
+                    "position": 2,
+                    "pr_number": 103,
+                    "head_sha": "fedcba9876543210",
+                    "author": "alice",
+                    "status": "testing"
+                }
+            ],
+            "metrics": {
+                "enqueued_total": 5,
+                "landed_total": 2,
+                "auto_dequeued_sync_total": 1,
+                "mechanical_autofix_total": 3,
+                "logic_kickback_total": 1,
+                "batch_ci_runs_total": 4,
+                "bisect_ejected_total": 1,
+                "interacting_pair_ejected_total": 0,
+                "target_drift_invalidations_total": 0,
+                "total_wait_ms": 9000,
+                "conflict_iterations_total": 2
+            }
+        });
+
+        let parsed = parse_merge_train_status_json(&wire).unwrap_or_else(|| unreachable!());
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.repository.as_deref(), Some("onixresearch/kiln"));
+        assert_eq!(parsed.target_branch, "dev");
+        assert_eq!(parsed.target_base_sha.as_deref(), Some("deadbeef12345678"));
+        assert!(!parsed.paused);
+        assert_eq!(parsed.active_batch_id.as_deref(), Some("batch-7"));
+        assert_eq!(parsed.active_batch_prs, vec![101]);
+        assert!(!parsed.active_batch_is_bisect);
+        assert_eq!(parsed.bisect_phase.as_deref(), Some("probing_left"));
+        assert_eq!(parsed.bisect_root_batch_id.as_deref(), Some("batch-6"));
+        assert_eq!(parsed.queue.len(), 2);
+        assert_eq!(parsed.metrics.enqueued_total, 5);
+        assert_eq!(parsed.metrics.landed_total, 2);
+        assert_eq!(parsed.metrics.mechanical_autofix_total, 3);
+        assert_eq!(parsed.metrics.bisect_ejected_total, 1);
+        assert_eq!(parsed.metrics.logic_kickback_total, 1);
+
+        let first = parsed.queue.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(first.position, 1);
+        assert_eq!(first.pr_number, 102);
+        assert_eq!(first.head_sha, "abcdef0123456789");
+        assert_eq!(first.status, "queued");
+        assert!(merge_train_entry_matches_filter(first, "#102"));
+        assert!(merge_train_entry_matches_filter(first, "abcdef01"));
+        assert!(merge_train_entry_matches_filter(first, "brittonr"));
+        assert!(!merge_train_entry_matches_filter(first, "alice"));
+
+        let second = parsed.queue.get(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(second.position, 2);
+        assert_eq!(second.pr_number, 103);
+        assert_eq!(second.status, "testing");
+        assert_eq!(
+            classify_merge_train_status_tone(&second.status),
+            SignalTone::Info
+        );
+        assert_eq!(
+            classify_merge_train_status_tone("landed"),
+            SignalTone::Success
+        );
+        assert_eq!(
+            classify_merge_train_status_tone("bisecting"),
+            SignalTone::Warning
+        );
+        assert_eq!(
+            classify_merge_train_status_tone("ejected"),
+            SignalTone::Danger
+        );
+        assert_eq!(
+            classify_merge_train_status_tone("queued"),
+            SignalTone::Queued
+        );
+
+        // Mutation summaries.
+        assert!(
+            PendingMutation::MergeTrainPause { pause: true }
+                .summary()
+                .contains("PAUSE")
+        );
+        assert!(
+            PendingMutation::MergeTrainPause { pause: false }
+                .summary()
+                .contains("RESUME")
+        );
+        assert!(
+            PendingMutation::MergeTrainDequeue { pr_number: 102 }
+                .summary()
+                .contains("PR #102")
+        );
+
+        // Negative cases fail closed.
+        assert_eq!(parse_merge_train_status_json(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_merge_train_status_json(&serde_json::json!({
+                "target_branch": "",
+                "paused": false
+            })),
+            None
+        );
+        assert_eq!(
+            parse_merge_train_status_json(&serde_json::json!({
+                "target_branch": "dev",
+                "paused": "nope"
+            })),
+            None
+        );
+        assert_eq!(
+            parse_merge_train_status_json(&serde_json::json!({
+                "target_branch": "dev",
+                "paused": false,
+                "queue": "not-an-array"
+            })),
+            None
+        );
+        assert_eq!(
+            parse_merge_train_status_json(&serde_json::json!({
+                "target_branch": "dev",
+                "paused": false,
+                "metrics": "not-an-object"
+            })),
+            None
+        );
     }
 }

@@ -10,16 +10,16 @@ use serde_json::Value;
 use crate::core::{
     ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CockpitSnapshot, ComputeScaleInput,
     DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL,
-    HerdrPaneMeta, LivePolicyView, PendingMutation, PrApprovalView, ReconcilePlanSummary,
-    RemediationPreview, WatchPollBatch, WorkloadIdentityView, api_prefix,
+    HerdrPaneMeta, LivePolicyView, MergeTrainStatusView, PendingMutation, PrApprovalView,
+    ReconcilePlanSummary, RemediationPreview, WatchPollBatch, WorkloadIdentityView, api_prefix,
     build_attempt_prompt_payload, build_compute_scale_payload, build_force_clear_request,
     build_pane_capture_ansi_subpath, build_pane_capture_subpath, enrich_work_meta_with_fallbacks,
     pane_meta_key, parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json,
-    parse_claims_json, parse_live_policy_json, parse_machines_json, parse_reconcile_plan_json,
-    parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
-    parse_windows_json, parse_windows_meta_json, parse_work_json, parse_work_meta_and_summary,
-    parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
-    summarize_pane_osc7501,
+    parse_claims_json, parse_live_policy_json, parse_machines_json, parse_merge_train_status_json,
+    parse_reconcile_plan_json, parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json,
+    parse_watch_poll_batch, parse_windows_json, parse_windows_meta_json, parse_work_json,
+    parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
+    sanitize_bearer_token, summarize_pane_osc7501,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -252,6 +252,16 @@ fn fetch_approvals(
         .map(|val| parse_approvals_json(&val))
 }
 
+fn fetch_merge_train_status(
+    client: &ureq::Agent,
+    base_url: &str,
+    prefix: &str,
+) -> Option<MergeTrainStatusView> {
+    fetch_json(client, &format!("{base_url}{prefix}/merge-train/status"))
+        .ok()
+        .and_then(|val| parse_merge_train_status_json(&val))
+}
+
 fn fetch_workload_identity(client: &ureq::Agent, base_url: &str) -> Option<WorkloadIdentityView> {
     let discovery = fetch_json(
         client,
@@ -338,6 +348,7 @@ fn fetch_legacy_snapshot(
     let reconcile_plan = fetch_reconcile_plan(base_url).ok();
     let tokens = fetch_tokens(client, base_url, prefix).unwrap_or_default();
     let approvals = fetch_approvals(client, base_url, prefix).unwrap_or_default();
+    let merge_train = fetch_merge_train_status(client, base_url, prefix);
     let workload_identity = fetch_workload_identity(client, base_url);
 
     match machines_res {
@@ -381,6 +392,7 @@ fn fetch_legacy_snapshot(
                 reconcile_plan,
                 tokens,
                 approvals,
+                merge_train,
                 workload_identity,
             }
         }
@@ -422,6 +434,9 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                 }
                 if let Some(approvals) = fetch_approvals(client, base_url, prefix) {
                     snap.approvals = approvals;
+                }
+                if let Some(merge_train) = fetch_merge_train_status(client, base_url, prefix) {
+                    snap.merge_train = Some(merge_train);
                 }
                 snap.workload_identity = fetch_workload_identity(client, base_url);
                 snap
@@ -787,6 +802,34 @@ pub fn execute_mutation(
                 autoscale_decision,
             });
         }
+        PendingMutation::MergeTrainPause { pause } => {
+            if *pause {
+                (
+                    "/merge-train/pause".to_owned(),
+                    serde_json::json!({
+                        "actor": "brittonr",
+                        "reason": "paused from kiln-cockpit-gui"
+                    }),
+                    "Merge train paused.".to_owned(),
+                )
+            } else {
+                (
+                    "/merge-train/resume".to_owned(),
+                    serde_json::json!({
+                        "actor": "brittonr"
+                    }),
+                    "Merge train resumed.".to_owned(),
+                )
+            }
+        }
+        PendingMutation::MergeTrainDequeue { pr_number } => (
+            "/merge-train/dequeue".to_owned(),
+            serde_json::json!({
+                "pr_number": pr_number,
+                "reason": "dequeued from kiln-cockpit-gui"
+            }),
+            format!("Dequeued PR #{pr_number} from merge train."),
+        ),
     };
     let url = format!("{base_url}{prefix}{subpath}");
     post_json(client, base_url, &url, payload)?;
