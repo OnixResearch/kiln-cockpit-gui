@@ -1,265 +1,78 @@
-//! Work queue, merge train, PR approvals, and work inspector view.
+//! Work queue, PR approvals, and work inspector view.
 
 use iced::widget::{
     Space, button, column, container, horizontal_rule, horizontal_space, row, text, text_input,
-    vertical_rule,
 };
 use iced::{Alignment, Element, Length};
 
 use crate::core::{
     CockpitTab, DEFAULT_WORK_CANCEL_REASON, MAX_TOP_WORK_REPOS, MAX_WORK_PRIORITY, PendingMutation,
-    WORK_PAGE_SIZE, WorkStatusFilter, abbreviate_id, classify_merge_train_status_tone,
-    classify_work_badge, filter_and_sort_work_scoped, format_work_secondary_meta, matches_filter,
-    merge_train_entry_matches_filter, summarize_fairness_strip, summarize_work_queue,
+    WORK_PAGE_SIZE, WorkStatusFilter, abbreviate_id, classify_work_badge,
+    filter_and_sort_work_scoped, format_work_secondary_meta, matches_filter,
+    merge_train_in_flight_count, summarize_fairness_strip, summarize_work_queue,
     summarize_work_repos, work_meta_key,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{
-    FONT_MONO, FONT_MONO_BOLD, FONT_SANS, FONT_SANS_SEMI, merge_train_metric_pill, panel_header,
-    signal_badge,
+    FONT_MONO, FONT_MONO_BOLD, FONT_SANS, FONT_SANS_SEMI, panel_header, signal_badge,
 };
 use crate::{CockpitApp, Message};
 
 impl CockpitApp {
     fn view_merge_train_panel(&self, p: KilnPalette) -> Element<'_, Message> {
-        let mut panel = column![
-            panel_header(
-                p,
-                "MERGE QUEUE (MERGE TRAIN)",
-                "GET /V1/MERGE-TRAIN/STATUS · FIFO BATCH & BISECT",
-            ),
-            horizontal_rule(1).style(theme::hairline_rule_style(p)),
-        ];
-
-        let Some(mt) = &self.snapshot.merge_train else {
-            panel = panel.push(
-                container(
-                    text("Merge train unavailable (older server or endpoint 404).")
-                        .font(FONT_MONO)
-                        .size(11)
-                        .color(p.muted_foreground),
-                )
-                .padding([8, 16])
-                .width(Length::Fill),
-            );
-            return container(panel)
-                .width(Length::Fill)
-                .style(theme::framed_panel_style(p))
-                .into();
-        };
-
-        let repo_label = mt.repository.as_deref().unwrap_or("unassigned");
-        let base_suffix = mt
-            .target_base_sha
-            .as_deref()
-            .map(|sha| format!("  ·  base {}", abbreviate_id(sha, 8)))
-            .unwrap_or_default();
-        let status_badge = if mt.paused {
-            signal_badge(p, SignalTone::Warning, "PAUSED".to_owned())
-        } else {
-            signal_badge(p, SignalTone::Success, "ACTIVE".to_owned())
-        };
-
-        let mut header_row = row![
-            text(format!("{repo_label} -> {}{base_suffix}", mt.target_branch))
-                .font(FONT_MONO_BOLD)
-                .size(12)
-                .color(p.foreground),
-            status_badge,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if let Some(batch_id) = &mt.active_batch_id {
-            let batch_prs = if mt.active_batch_prs.is_empty() {
-                String::new()
-            } else {
-                let list = mt
-                    .active_batch_prs
-                    .iter()
-                    .map(|pr| format!("#{pr}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!(" ({list})")
-            };
-            let (batch_tone, batch_prefix) = if mt.active_batch_is_bisect {
-                (SignalTone::Warning, "BISECT BATCH")
-            } else {
-                (SignalTone::Info, "BATCH")
-            };
-            header_row = header_row.push(signal_badge(
-                p,
-                batch_tone,
-                format!("{batch_prefix} {}{batch_prs}", abbreviate_id(batch_id, 12)),
-            ));
-        }
-
-        if let Some(phase) = &mt.bisect_phase {
-            header_row = header_row.push(signal_badge(
-                p,
-                SignalTone::Warning,
-                format!("BISECT: {}", phase.to_uppercase()),
-            ));
-        }
-
-        header_row = header_row.push(horizontal_space()).push(
-            button(
-                text(if mt.paused { "RESUME" } else { "PAUSE" })
-                    .font(FONT_MONO_BOLD)
-                    .size(11),
-            )
-            .style(theme::action_button_style(p, mt.paused))
-            .padding([5, 11])
-            .on_press(Message::RequestMutation(PendingMutation::MergeTrainPause {
-                pause: !mt.paused,
-            })),
-        );
-
-        let mut status_block = column![header_row].spacing(4);
-        if mt.paused && (mt.paused_by.is_some() || mt.paused_reason.is_some()) {
-            let by = mt.paused_by.as_deref().unwrap_or("operator");
-            let reason_suffix = mt
-                .paused_reason
+        let summary_row = if let Some(mt) = &self.snapshot.merge_train {
+            let sha_label = mt
+                .target_base_sha
                 .as_deref()
-                .map(|r| format!("  ·  {r}"))
-                .unwrap_or_default();
-            status_block = status_block.push(
-                text(format!("PAUSED BY {by}{reason_suffix}"))
-                    .font(FONT_MONO)
-                    .size(10)
-                    .color(p.warning),
-            );
-        }
-
-        let ejected_total = mt
-            .metrics
-            .bisect_ejected_total
-            .saturating_add(mt.metrics.logic_kickback_total);
-        let metrics_strip = row![
-            merge_train_metric_pill(p, "QUEUED", format!("{}", mt.queue.len()), p.foreground),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            merge_train_metric_pill(
-                p,
-                "LANDED",
-                format!("{}", mt.metrics.landed_total),
-                if mt.metrics.landed_total > 0 {
-                    p.success
-                } else {
-                    p.foreground
-                },
-            ),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            merge_train_metric_pill(
-                p,
-                "EJECTED",
-                format!("{ejected_total}"),
-                if ejected_total > 0 {
-                    p.danger
-                } else {
-                    p.foreground
-                },
-            ),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            merge_train_metric_pill(
-                p,
-                "AUTOFIX",
-                format!("{}", mt.metrics.mechanical_autofix_total),
-                if mt.metrics.mechanical_autofix_total > 0 {
-                    p.info
-                } else {
-                    p.foreground
-                },
-            ),
-        ]
-        .height(Length::Fixed(42.0))
-        .width(Length::Fill);
-
-        panel = panel
-            .push(
-                container(status_block)
-                    .padding([10, 16])
-                    .width(Length::Fill),
-            )
-            .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
-            .push(metrics_strip);
-
-        let mut matched_count = 0usize;
-        for entry in &mt.queue {
-            if !merge_train_entry_matches_filter(entry, &self.filter) {
-                continue;
-            }
-            panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
-            matched_count += 1;
-
-            let tone = classify_merge_train_status_tone(&entry.status);
-            let short_sha = if entry.head_sha.is_empty() {
-                "n/a".to_owned()
+                .map_or_else(|| "pending".to_owned(), |s| abbreviate_id(s, 8));
+            let in_flight = merge_train_in_flight_count(mt);
+            let queued = mt.queue.len();
+            let (status_label, status_tone) = if mt.paused {
+                ("PAUSED", SignalTone::Warning)
+            } else if mt.bisect.is_some() || mt.bisect_phase.is_some() || mt.active_batch_is_bisect
+            {
+                ("BISECT", SignalTone::Warning)
             } else {
-                entry.head_sha.chars().take(8).collect()
+                ("ACTIVE", SignalTone::Success)
             };
-            let mut meta_parts = vec![short_sha];
-            if !entry.author.is_empty() {
-                meta_parts.push(entry.author.clone());
-            }
-            if let Some(cid) = &entry.change_id {
-                meta_parts.push(abbreviate_id(cid, 12));
-            }
-            let pr_row = row![
-                text(format!("#{}", entry.position))
-                    .font(FONT_MONO_BOLD)
-                    .size(11)
-                    .color(p.muted_foreground)
-                    .width(Length::Fixed(36.0)),
-                text(format!("PR #{}", entry.pr_number))
-                    .font(FONT_MONO_BOLD)
-                    .size(12)
-                    .color(p.foreground)
-                    .width(Length::Fixed(76.0)),
-                container(signal_badge(p, tone, entry.status.to_uppercase()))
-                    .width(Length::Fixed(92.0)),
-                text(meta_parts.join("  ·  "))
-                    .font(FONT_MONO)
-                    .size(11)
-                    .color(p.muted_foreground)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill),
-                button(text("DEQUEUE").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::danger_button_style(p))
-                    .padding([4, 10])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::MergeTrainDequeue {
-                            pr_number: entry.pr_number,
-                        },
-                    )),
+
+            row![
+                text(format!(
+                    "MERGE TRAIN: {} @ {sha_label}  ·  {in_flight}+{queued}",
+                    mt.target_branch
+                ))
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.foreground),
+                signal_badge(p, status_tone, status_label.to_owned()),
+                horizontal_space(),
+                button(text("OPEN MERGE QUEUE ->").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 11])
+                    .on_press(Message::SelectTab(CockpitTab::MergeQueue)),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
-            .width(Length::Fill);
+            .width(Length::Fill)
+        } else {
+            row![
+                text("MERGE TRAIN: unavailable (older server or endpoint 404)")
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground),
+                horizontal_space(),
+                button(text("OPEN MERGE QUEUE ->").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 11])
+                    .on_press(Message::SelectTab(CockpitTab::MergeQueue)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+        };
 
-            panel = panel.push(container(pr_row).padding([8, 16]).width(Length::Fill));
-        }
-
-        if matched_count == 0 {
-            let empty_msg = if mt.queue.is_empty() {
-                "Merge queue is empty."
-            } else {
-                "No matching queued PRs."
-            };
-            panel = panel
-                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
-                .push(
-                    container(
-                        text(empty_msg)
-                            .font(FONT_MONO)
-                            .size(11)
-                            .color(p.muted_foreground),
-                    )
-                    .padding([8, 16])
-                    .width(Length::Fill),
-                );
-        }
-
-        container(panel)
+        container(summary_row)
+            .padding([8, 14])
             .width(Length::Fill)
             .style(theme::framed_panel_style(p))
             .into()

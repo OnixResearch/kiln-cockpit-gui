@@ -20,15 +20,18 @@ use kiln_fleet_core::wire_types::{
     CallerWhoamiDto, FairnessStatusDto, HC_CONNECTION_ALL_ID, HcConnectionId,
     HcConnectionProfileDto, HcConnectionRegisterRequest, HcConnectionRemoveRequest,
     HcConnectionScope, HcConnectionsListResponse, HexIdentity, MachineLabel,
-    MergeTrainDequeueRequest, MergeTrainMetricsDto, MergeTrainPauseRequest,
-    MergeTrainQueuedEntryDto, MergeTrainResumeRequest, MergeTrainStatusDto,
-    PaneControlAcquireRequest, PaneControlReleaseRequest, PaneControlStateDto, PaneHandle,
-    PresenceEntryDto, PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode,
-    ProjectRecordDto, ProjectRemoveRequest, ProjectSource, RenewSessionRequest,
-    RenewSessionResponse, RepoSlug, SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto,
-    SlurmSubmitRequest, WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane,
-    WorkAdmitRequest, WorkCancelRequest, WorkPriority, WorkPriorityRequest,
-    WorkPromoteFleetRequest, WorkResetBudgetRequest,
+    MergeTrainAllowlistRuleDto, MergeTrainConflictLocationDto, MergeTrainDequeueRequest,
+    MergeTrainEventDto, MergeTrainFlushRequest, MergeTrainMetricsDto,
+    MergeTrainNextBatchPreviewDto, MergeTrainPathMatchRuleDto, MergeTrainPauseRequest,
+    MergeTrainPolicySummaryDto, MergeTrainQueuedEntryDto, MergeTrainResumeRequest,
+    MergeTrainSkippedPrPreviewDto, MergeTrainStatusDto, PaneControlAcquireRequest,
+    PaneControlReleaseRequest, PaneControlStateDto, PaneHandle, PresenceEntryDto,
+    PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode, ProjectRecordDto,
+    ProjectRemoveRequest, ProjectSource, RenewSessionRequest, RenewSessionResponse, RepoSlug,
+    SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto, SlurmSubmitRequest,
+    WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane, WorkAdmitRequest,
+    WorkCancelRequest, WorkPriority, WorkPriorityRequest, WorkPromoteFleetRequest,
+    WorkResetBudgetRequest,
 };
 use kiln_ui_core::fleet_snapshot;
 use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
@@ -58,6 +61,20 @@ pub const DEFAULT_SLURM_MEM_MB: u64 = 8_192;
 pub const DEFAULT_SLURM_GPUS: u32 = 0;
 /// Default wall-clock time limit (minutes) pre-filled in the inline Slurm batch submit form.
 pub const DEFAULT_SLURM_TIME_MIN: u32 = 60;
+/// Default 8-hour CI green freshness window for merge-train entries (28,800,000 ms).
+pub const DEFAULT_MERGE_TRAIN_GREEN_WINDOW_MS: u64 = 8 * 60 * 60 * 1_000;
+/// Default 30-minute partial-batch auto-flush wait window (1,800,000 ms).
+pub const DEFAULT_MERGE_TRAIN_BATCH_WAIT_MS: u64 = 30 * 60 * 1_000;
+/// Default anti-starvation cap for conflict-aware FIFO skips.
+pub const DEFAULT_MERGE_TRAIN_MAX_FIFO_SKIPS: u32 = 3;
+/// Default mechanical conflict regeneration iteration cap per batch.
+pub const DEFAULT_MERGE_TRAIN_MAX_CONFLICT_ITERS: u32 = 3;
+/// Remaining green-CI freshness below which an entry enters Warning tone (`< 2h`).
+pub const MERGE_TRAIN_GREEN_WARN_MS: u64 = 2 * 60 * 60 * 1_000;
+/// Remaining green-CI freshness below which an entry enters Danger tone (`< 30m`).
+pub const MERGE_TRAIN_GREEN_DANGER_MS: u64 = 30 * 60 * 1_000;
+/// Maximum permitted characters in a merge-train Tier-3 dequeue/eject reason.
+pub const MAX_MERGE_TRAIN_REASON_LEN: usize = 240;
 /// Minimum memory (MiB) accepted by the Slurm submit form validator.
 pub const MIN_SLURM_MEM_MB: u64 = 128;
 /// Maximum UTF-8 byte length for a Slurm partition identifier.
@@ -194,6 +211,7 @@ pub enum CockpitTab {
     Machines,
     Claims,
     Work,
+    MergeQueue,
     Panes,
     Cairn,
     Editor,
@@ -208,6 +226,7 @@ impl CockpitTab {
             Self::Machines => "machines",
             Self::Claims => "claims",
             Self::Work => "work",
+            Self::MergeQueue => "merge_queue",
             Self::Panes => "panes",
             Self::Cairn => "cairn",
             Self::Editor => "editor",
@@ -222,12 +241,13 @@ impl CockpitTab {
             "machines" => Ok(Self::Machines),
             "claims" => Ok(Self::Claims),
             "work" => Ok(Self::Work),
+            "merge_queue" | "merge-queue" | "mergequeue" | "merge" => Ok(Self::MergeQueue),
             "panes" => Ok(Self::Panes),
             "cairn" => Ok(Self::Cairn),
             "editor" => Ok(Self::Editor),
             "egglog" => Ok(Self::Egglog),
             other => Err(format!(
-                "unknown view '{other}' (expected machines, claims, work, panes, cairn, editor, or egglog)"
+                "unknown view '{other}' (expected machines, claims, work, merge_queue, panes, cairn, editor, or egglog)"
             )),
         }
     }
@@ -239,7 +259,8 @@ impl CockpitTab {
         match self {
             Self::Machines => Self::Claims,
             Self::Claims => Self::Work,
-            Self::Work => Self::Panes,
+            Self::Work => Self::MergeQueue,
+            Self::MergeQueue => Self::Panes,
             Self::Panes => Self::Cairn,
             Self::Cairn => Self::Editor,
             Self::Editor => Self::Egglog,
@@ -263,8 +284,8 @@ pub struct CockpitModuleSpec {
 /// Canonical ordered registry of all cockpit UI modules.
 ///
 /// `Egglog` is opt-in (`default_enabled: false`) so the default cockpit loads
-/// the 6 core Factory views (`Machines`, `Claims`, `Work`, `Panes`, `Cairn`, `Editor`).
-pub const COCKPIT_MODULES: [CockpitModuleSpec; 7] = [
+/// the 7 core Factory views (`Machines`, `Claims`, `Work`, `MergeQueue`, `Panes`, `Cairn`, `Editor`).
+pub const COCKPIT_MODULES: [CockpitModuleSpec; 8] = [
     CockpitModuleSpec {
         tab: CockpitTab::Machines,
         id: "machines",
@@ -288,8 +309,17 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 7] = [
         id: "work",
         label: "Work Queue",
         short_label: "WORK",
-        kicker: "MERGE TRAIN · WORK QUEUE · PR GATES",
-        title: "Merge & Work Queue",
+        kicker: "WORK QUEUE · PR GATES · FAIRNESS",
+        title: "Work Queue & PR Gates",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
+        tab: CockpitTab::MergeQueue,
+        id: "merge_queue",
+        label: "Merge Queue",
+        short_label: "MERGE",
+        kicker: "SPECULATIVE MERGE TRAIN · DEV-ONLY",
+        title: "Merge Queue",
         default_enabled: true,
     },
     CockpitModuleSpec {
@@ -333,11 +363,21 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 7] = [
 /// Return the static [`CockpitModuleSpec`] for a [`CockpitTab`].
 #[must_use]
 pub const fn module_spec(tab: CockpitTab) -> &'static CockpitModuleSpec {
-    let [machines, claims, work, panes, cairn, editor, egglog] = &COCKPIT_MODULES;
+    let [
+        machines,
+        claims,
+        work,
+        merge_queue,
+        panes,
+        cairn,
+        editor,
+        egglog,
+    ] = &COCKPIT_MODULES;
     match tab {
         CockpitTab::Machines => machines,
         CockpitTab::Claims => claims,
         CockpitTab::Work => work,
+        CockpitTab::MergeQueue => merge_queue,
         CockpitTab::Panes => panes,
         CockpitTab::Cairn => cairn,
         CockpitTab::Editor => editor,
@@ -834,9 +874,11 @@ pub struct MergeTrainMetricsView {
     pub target_drift_invalidations_total: u64,
     pub total_wait_ms: u64,
     pub conflict_iterations_total: u64,
+    #[serde(default)]
+    pub conflict_aware_reorders_total: u64,
 }
 
-/// One queued pull request inside the merge train (`GET /v1/merge-train/status`).
+/// One pull request inside the merge train (`GET /v1/merge-train/status`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MergeTrainEntryView {
@@ -851,6 +893,277 @@ pub struct MergeTrainEntryView {
     pub status: String,
     pub last_green_ms: u64,
     pub enqueued_at_ms: u64,
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
+    #[serde(default)]
+    pub fifo_skips: u32,
+}
+
+/// Active speculative batch in flight on the merge train.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainActiveBatchView {
+    pub batch_id: String,
+    pub repository: String,
+    pub target_branch: String,
+    pub base_sha: String,
+    pub entries: Vec<MergeTrainEntryView>,
+    pub planned_at_ms: u64,
+    pub is_bisect_probe: bool,
+    pub conflict_iterations: u32,
+}
+
+/// Structured binary-split / pair-probe bisection phase.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MergeTrainBisectPhaseView {
+    ProbingLeft {
+        left: Vec<MergeTrainEntryView>,
+        right: Vec<MergeTrainEntryView>,
+    },
+    ProbingRight {
+        right: Vec<MergeTrainEntryView>,
+    },
+    PairProbeFirst {
+        first: MergeTrainEntryView,
+        second: MergeTrainEntryView,
+    },
+    PairProbeSecond {
+        first: MergeTrainEntryView,
+        first_landed_sha: String,
+        first_completed_at_ms: u64,
+        first_conflict_iterations: u32,
+        second: MergeTrainEntryView,
+    },
+    Unknown {
+        label: String,
+    },
+}
+
+/// Active binary-split bisection state parsed from `GET /v1/merge-train/status`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeTrainBisectView {
+    pub root_batch_id: String,
+    pub base_sha: String,
+    pub phase: MergeTrainBisectPhaseView,
+    #[serde(default)]
+    pub deferred: Vec<MergeTrainEntryView>,
+}
+
+/// Path matcher for deterministic allowlisting of mechanically regenerable files.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "pattern", rename_all = "snake_case")]
+pub enum MergeTrainPathMatchRuleView {
+    Exact(String),
+    GlobSuffix(String),
+    Prefix(String),
+}
+
+impl MergeTrainPathMatchRuleView {
+    /// Evaluate whether `path` matches this allowlist rule (mirrors `kiln-review-core`).
+    #[must_use]
+    pub fn matches_path(&self, path: &str) -> bool {
+        match self {
+            Self::Exact(exact) => path == exact,
+            Self::GlobSuffix(pattern) => {
+                let suffix = pattern.strip_prefix('*').unwrap_or(pattern);
+                !suffix.is_empty() && path.ends_with(suffix)
+            }
+            Self::Prefix(prefix) => {
+                if prefix.ends_with('/') {
+                    path.starts_with(prefix)
+                } else {
+                    path == prefix
+                        || (path.starts_with(prefix)
+                            && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+                }
+            }
+        }
+    }
+}
+
+/// One allowlisted mechanical regenerator rule.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct MergeTrainAllowlistRuleView {
+    pub matcher: MergeTrainPathMatchRuleView,
+    pub regenerator_id: String,
+}
+
+/// Read-only merge train policy summary parsed from `GET /v1/merge-train/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainPolicySummaryView {
+    pub grouping_mode: String,
+    pub max_batch_size: usize,
+    pub batch_wait_ms: u64,
+    pub green_window_ms: u64,
+    pub max_conflict_iterations: u32,
+    pub max_fifo_skips: u32,
+    pub allowlist_rules_count: usize,
+    pub allowlist_rules: Vec<MergeTrainAllowlistRuleView>,
+}
+
+/// One queued PR skipped during conflict-aware next-batch selection preview.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainSkippedPrPreviewView {
+    pub pr_number: u64,
+    pub overlapping_paths: Vec<String>,
+    pub overlapping_prs: Vec<u64>,
+    pub fifo_skips: u32,
+    pub is_barrier: bool,
+}
+
+/// Pure preview of the next speculative batch selected from the queue.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainNextBatchPreviewView {
+    pub planned_prs: Vec<u64>,
+    pub skipped_prs: Vec<MergeTrainSkippedPrPreviewView>,
+    pub barrier_pr: Option<u64>,
+    pub wait_remaining_ms: u64,
+    pub flush_ready: bool,
+}
+
+/// One conflicted file location reported inside a merge train lifecycle event.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct MergeTrainConflictLocationView {
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+/// One structured merge train lifecycle event for the audit feed.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainEventView {
+    pub schema_version: u16,
+    pub kind: String,
+    pub repository: String,
+    pub target_branch: String,
+    pub timestamp_ms: u64,
+    pub batch_id: Option<String>,
+    pub pr_numbers: Vec<u64>,
+    pub landed_sha: Option<String>,
+    pub base_sha: Option<String>,
+    pub conflicts: Vec<MergeTrainConflictLocationView>,
+    pub actor: Option<String>,
+    pub details: Option<String>,
+}
+
+/// Filter chip selection on the Merge Queue page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MergeQueueFilter {
+    #[default]
+    All,
+    InFlight,
+    Queued,
+    Skipped,
+    GreenUnder2h,
+}
+
+/// Visual state classification for one unified Merge Queue table row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MergeQueueRowKind {
+    Testing,
+    Bisecting,
+    Deferred,
+    Queued,
+    Skipped,
+    Barrier,
+}
+
+impl MergeQueueRowKind {
+    /// Short square badge token rendered in the Merge Queue table.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Testing => "TEST",
+            Self::Bisecting => "BISECT",
+            Self::Deferred => "DEFER",
+            Self::Queued => "QUEU",
+            Self::Skipped => "SKIP",
+            Self::Barrier => "BARR",
+        }
+    }
+
+    /// Semantic signal tone for this row state.
+    #[must_use]
+    pub const fn tone(self) -> SignalTone {
+        match self {
+            Self::Testing => SignalTone::Info,
+            Self::Bisecting | Self::Skipped => SignalTone::Warning,
+            Self::Deferred | Self::Queued => SignalTone::Queued,
+            Self::Barrier => SignalTone::Danger,
+        }
+    }
+
+    /// True when the PR is part of an in-flight batch or active bisection/deferred tail.
+    #[must_use]
+    pub const fn is_in_flight(self) -> bool {
+        matches!(self, Self::Testing | Self::Bisecting | Self::Deferred)
+    }
+}
+
+/// One unified row projected from `active_batch`, `bisect` / `deferred`, and `queue`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MergeQueueUnifiedRow {
+    pub kind: MergeQueueRowKind,
+    pub position: Option<usize>,
+    pub entry: MergeTrainEntryView,
+    pub overlapping_paths: Vec<String>,
+    pub overlapping_prs: Vec<u64>,
+    pub is_barrier: bool,
+    pub will_unwind_on_eject: bool,
+    pub batch_id: Option<String>,
+}
+
+/// Computed 8-hour CI green freshness metrics for one merge-train PR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GreenFreshnessView {
+    pub age_ms: u64,
+    pub window_ms: u64,
+    pub remaining_ms: u64,
+    pub used_pct: f32,
+    pub bar_pct: f32,
+    pub tone: SignalTone,
+    pub expired: bool,
+}
+
+/// Classification of one touched path on a selected merge-train PR.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathOverlapInfo {
+    pub path: String,
+    pub autofix_regenerator: Option<String>,
+    pub overlapping_prs: Vec<u64>,
+}
+
+/// Editable form state for the inline `+ ENQUEUE PR` drawer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MergeTrainEnqueueForm {
+    pub pr_number: String,
+    pub repository: String,
+    pub target_branch: String,
+    pub head_sha: String,
+    pub change_id: String,
+    pub author: String,
+    pub reviewed: bool,
+    pub touched_paths: String,
+}
+
+impl Default for MergeTrainEnqueueForm {
+    fn default() -> Self {
+        Self {
+            pr_number: String::new(),
+            repository: String::new(),
+            target_branch: "dev".to_owned(),
+            head_sha: String::new(),
+            change_id: String::new(),
+            author: String::new(),
+            reviewed: true,
+            touched_paths: String::new(),
+        }
+    }
 }
 
 /// Read-only merge train status view parsed from `GET /v1/merge-train/status`.
@@ -868,10 +1181,15 @@ pub struct MergeTrainStatusView {
     pub active_batch_id: Option<String>,
     pub active_batch_prs: Vec<u64>,
     pub active_batch_is_bisect: bool,
+    pub active_batch: Option<MergeTrainActiveBatchView>,
     pub bisect_phase: Option<String>,
     pub bisect_root_batch_id: Option<String>,
+    pub bisect: Option<MergeTrainBisectView>,
     pub queue: Vec<MergeTrainEntryView>,
     pub metrics: MergeTrainMetricsView,
+    pub policy: Option<MergeTrainPolicySummaryView>,
+    pub next_batch_preview: Option<MergeTrainNextBatchPreviewView>,
+    pub recent_events: Vec<MergeTrainEventView>,
 }
 
 /// Public OIDC Workload Identity discovery + JWKS summary view.
@@ -1537,9 +1855,35 @@ pub enum PendingMutation {
     },
     MergeTrainPause {
         pause: bool,
+        reason: Option<String>,
+        actor: Option<String>,
     },
     MergeTrainDequeue {
         pr_number: u64,
+        reason: String,
+        actor: Option<String>,
+        cancels_in_flight: bool,
+        active_batch_id: Option<String>,
+    },
+    MergeTrainFlush {
+        actor: Option<String>,
+    },
+    MergeTrainReorder {
+        pr_number: u64,
+        new_position: usize,
+        actor: Option<String>,
+    },
+    MergeTrainEnqueue {
+        pr_number: u64,
+        repository: String,
+        target_branch: String,
+        head_sha: String,
+        change_id: Option<String>,
+        author: String,
+        reviewed: bool,
+        last_green_ms: Option<u64>,
+        touched_paths: Vec<String>,
+        actor: Option<String>,
     },
     AdmitWork {
         repository: String,
@@ -1777,15 +2121,60 @@ impl PendingMutation {
                 "APPLY COMPUTE SCALE on pool '{pool_id}' ({provider}, bounds {min_workers}..={max_workers}, queue={queue_depth}, active={active_workers}, idle={idle_workers}, pressure={}%)?",
                 (*pressure_permille).min(1_000) / 10,
             ),
-            Self::MergeTrainPause { pause } => {
+            Self::MergeTrainPause { pause, reason, .. } => {
                 if *pause {
-                    "PAUSE merge train (stops launching new merge batches)?".to_owned()
+                    match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(r) => format!(
+                            "PAUSE merge train (reason: \"{r}\"; stops launching new merge batches)?"
+                        ),
+                        None => {
+                            "PAUSE merge train (stops launching new merge batches)?".to_owned()
+                        }
+                    }
                 } else {
                     "RESUME merge train (re-enables automatic merge batches)?".to_owned()
                 }
             }
-            Self::MergeTrainDequeue { pr_number } => {
-                format!("DEQUEUE PR #{pr_number} from merge train?")
+            Self::MergeTrainDequeue {
+                pr_number,
+                reason,
+                cancels_in_flight,
+                active_batch_id,
+                ..
+            } => {
+                if *cancels_in_flight {
+                    let batch_note = active_batch_id
+                        .as_deref()
+                        .map(|id| format!(" {}", abbreviate_id(id, 12)))
+                        .unwrap_or_default();
+                    format!(
+                        "EJECT IN-FLIGHT PR #{pr_number} (CANCELS active batch{batch_note} CI & unwinds train! reason: \"{reason}\")?"
+                    )
+                } else {
+                    format!("DEQUEUE PR #{pr_number} from merge train (reason: \"{reason}\")?")
+                }
+            }
+            Self::MergeTrainFlush { .. } => {
+                "FLUSH merge train now (force-plan next speculative batch without waiting for partial-batch timer)?".to_owned()
+            }
+            Self::MergeTrainReorder {
+                pr_number,
+                new_position,
+                ..
+            } => {
+                format!("REORDER PR #{pr_number} to merge queue position #{new_position}?")
+            }
+            Self::MergeTrainEnqueue {
+                pr_number,
+                repository,
+                target_branch,
+                head_sha,
+                ..
+            } => {
+                let short_sha: String = head_sha.chars().take(8).collect();
+                format!(
+                    "ENQUEUE PR #{pr_number} ({repository} -> {target_branch} @ {short_sha}) onto merge train?"
+                )
             }
             Self::AdmitWork {
                 repository,
@@ -3720,6 +4109,183 @@ pub fn build_merge_train_dequeue_request(
     }
 }
 
+/// Build typed [`MergeTrainFlushRequest`] for `POST /v1/merge-train/flush`.
+#[must_use]
+pub fn build_merge_train_flush_request(actor: Option<&str>) -> MergeTrainFlushRequest {
+    MergeTrainFlushRequest {
+        actor: actor.map(clean_inline_text).filter(|s| !s.is_empty()),
+    }
+}
+
+/// Build validated JSON payload for `POST /v1/merge-train/reorder`.
+pub fn build_merge_train_reorder_payload(
+    pr_number: u64,
+    new_position: usize,
+    actor: Option<&str>,
+) -> Result<Value, String> {
+    if pr_number == 0 {
+        return Err("PR number must be greater than zero.".to_owned());
+    }
+    if new_position == 0 {
+        return Err("Queue position must be 1 or greater.".to_owned());
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("pr_number".to_owned(), serde_json::json!(pr_number));
+    obj.insert("new_position".to_owned(), serde_json::json!(new_position));
+    if let Some(a) = actor.map(clean_inline_text).filter(|s| !s.is_empty()) {
+        obj.insert("actor".to_owned(), Value::String(a));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Build validated JSON payload for `POST /v1/merge-train/enqueue`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_merge_train_enqueue_payload(
+    pr_number: u64,
+    repository: &str,
+    target_branch: &str,
+    head_sha: &str,
+    change_id: Option<&str>,
+    author: &str,
+    reviewed: bool,
+    last_green_ms: Option<u64>,
+    touched_paths: &[String],
+    actor: Option<&str>,
+) -> Result<Value, String> {
+    if pr_number == 0 {
+        return Err("PR number must be greater than zero.".to_owned());
+    }
+    let repo = validate_repo_slug(repository)?.into_inner();
+    let branch = clean_inline_text(target_branch);
+    if branch.is_empty() {
+        return Err("Target branch is required.".to_owned());
+    }
+    if branch.eq_ignore_ascii_case("main") || branch.eq_ignore_ascii_case("master") {
+        return Err(
+            "Merge train is dev-only: enqueuing against 'main' or 'master' is forbidden."
+                .to_owned(),
+        );
+    }
+    let sha = clean_inline_text(head_sha);
+    if sha.len() < 7 {
+        return Err("Head SHA must be at least 7 hex characters.".to_owned());
+    }
+    let clean_author = clean_inline_text(author);
+    if clean_author.is_empty() {
+        return Err("PR author is required.".to_owned());
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("pr_number".to_owned(), serde_json::json!(pr_number));
+    obj.insert("repository".to_owned(), Value::String(repo));
+    obj.insert("target_branch".to_owned(), Value::String(branch));
+    obj.insert("head_sha".to_owned(), Value::String(sha));
+    if let Some(cid) = change_id.map(clean_inline_text).filter(|s| !s.is_empty()) {
+        obj.insert("change_id".to_owned(), Value::String(cid));
+    }
+    obj.insert("author".to_owned(), Value::String(clean_author));
+    if let Some(a) = actor.map(clean_inline_text).filter(|s| !s.is_empty()) {
+        obj.insert("actor".to_owned(), Value::String(a));
+    }
+    obj.insert("reviewed".to_owned(), Value::Bool(reviewed));
+    if let Some(ts) = last_green_ms.filter(|&v| v > 0) {
+        obj.insert("last_green_ms".to_owned(), serde_json::json!(ts));
+    }
+    let clean_paths: Vec<String> = touched_paths
+        .iter()
+        .map(|p| clean_inline_text(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !clean_paths.is_empty() {
+        obj.insert("touched_paths".to_owned(), serde_json::json!(clean_paths));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Validate the inline `+ ENQUEUE PR` drawer form into a [`PendingMutation::MergeTrainEnqueue`].
+pub fn validate_merge_train_enqueue_form(
+    form: &MergeTrainEnqueueForm,
+    actor: Option<String>,
+    now_ms: u64,
+) -> Result<PendingMutation, String> {
+    let pr_number = form
+        .pr_number
+        .trim()
+        .trim_start_matches('#')
+        .parse::<u64>()
+        .map_err(|_| "Enter a valid positive PR number (e.g. 410).".to_owned())?;
+    let touched_paths: Vec<String> = form
+        .touched_paths
+        .split([',', '\n'])
+        .map(clean_inline_text)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let change_id = {
+        let cleaned = clean_inline_text(&form.change_id);
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+    let last_green_ms = (now_ms > 0).then_some(now_ms);
+    let _ = build_merge_train_enqueue_payload(
+        pr_number,
+        &form.repository,
+        &form.target_branch,
+        &form.head_sha,
+        change_id.as_deref(),
+        &form.author,
+        form.reviewed,
+        last_green_ms,
+        &touched_paths,
+        actor.as_deref(),
+    )?;
+    Ok(PendingMutation::MergeTrainEnqueue {
+        pr_number,
+        repository: validate_repo_slug(&form.repository)?.into_inner(),
+        target_branch: clean_inline_text(&form.target_branch),
+        head_sha: clean_inline_text(&form.head_sha),
+        change_id,
+        author: clean_inline_text(&form.author),
+        reviewed: form.reviewed,
+        last_green_ms,
+        touched_paths,
+        actor: actor
+            .map(|a| clean_inline_text(&a))
+            .filter(|a| !a.is_empty()),
+    })
+}
+
+/// Validate a Tier-3 merge-train dequeue/eject reason (non-empty, bounded length).
+pub fn normalize_merge_train_dequeue_reason(raw: &str) -> Result<String, String> {
+    let cleaned = clean_inline_text(raw);
+    if cleaned.is_empty() {
+        return Err("Tier-3 safety: provide a non-empty reason before ejecting a PR.".to_owned());
+    }
+    if cleaned.chars().count() > MAX_MERGE_TRAIN_REASON_LEN {
+        return Err(format!(
+            "Eject reason exceeds {MAX_MERGE_TRAIN_REASON_LEN} characters."
+        ));
+    }
+    Ok(cleaned)
+}
+
+/// Resolve the active caller actor label from `GET /v1/whoami` (never hardcodes a user).
+#[must_use]
+pub fn resolve_actor_label(whoami: Option<&CallerWhoamiDto>) -> Option<String> {
+    let w = whoami?;
+    let principal = clean_inline_text(&w.principal);
+    if !principal.is_empty() {
+        return Some(principal);
+    }
+    if let Some(login) = w
+        .user_login
+        .as_deref()
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(login);
+    }
+    let machine = clean_inline_text(&w.machine);
+    (!machine.is_empty()).then_some(machine)
+}
+
 /// Resolve the target address passed to `hc attach [--observe] --history 500 <addr>`:
 /// 1. Explicit non-empty `meta.terminal_id` if present
 /// 2. Bare `pane_id` if `local_hostname == Some(machine)`
@@ -4890,6 +5456,7 @@ pub fn parse_approvals_json(value: &Value) -> Vec<PrApprovalView> {
 }
 
 /// Classify a merge train entry status into its semantic [`SignalTone`].
+#[cfg(test)]
 #[must_use]
 pub fn classify_merge_train_status_tone(status: &str) -> SignalTone {
     match status.trim().to_ascii_lowercase().as_str() {
@@ -4902,7 +5469,7 @@ pub fn classify_merge_train_status_tone(status: &str) -> SignalTone {
 }
 
 /// Returns `true` when `filter` matches a merge train queue entry's PR number,
-/// repository, branch, head SHA, author, change ID, or status.
+/// repository, branch, head SHA, author, change ID, status, or touched paths.
 #[must_use]
 pub fn merge_train_entry_matches_filter(entry: &MergeTrainEntryView, filter: &str) -> bool {
     let pr_label = format!("pr #{}", entry.pr_number);
@@ -4918,6 +5485,10 @@ pub fn merge_train_entry_matches_filter(entry: &MergeTrainEntryView, filter: &st
             .change_id
             .as_deref()
             .is_some_and(|cid| matches_filter(filter, cid))
+        || entry
+            .touched_paths
+            .iter()
+            .any(|path| matches_filter(filter, path))
 }
 
 fn metric_u64(obj: &serde_json::Map<String, Value>, key: &str) -> u64 {
@@ -4937,12 +5508,231 @@ fn merge_train_metrics_from_dto(dto: MergeTrainMetricsDto) -> MergeTrainMetricsV
         target_drift_invalidations_total: dto.target_drift_invalidations_total,
         total_wait_ms: dto.total_wait_ms,
         conflict_iterations_total: dto.conflict_iterations_total,
+        conflict_aware_reorders_total: dto.conflict_aware_reorders_total,
     }
 }
 
-fn parse_merge_train_active_batch(raw: Option<&Value>) -> Option<(Option<String>, Vec<u64>, bool)> {
+fn clean_touched_paths(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .map(|p| clean_inline_text(&p))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn merge_train_path_rule_from_dto(dto: MergeTrainPathMatchRuleDto) -> MergeTrainPathMatchRuleView {
+    match dto {
+        MergeTrainPathMatchRuleDto::Exact(p) => {
+            MergeTrainPathMatchRuleView::Exact(clean_inline_text(&p))
+        }
+        MergeTrainPathMatchRuleDto::GlobSuffix(p) => {
+            MergeTrainPathMatchRuleView::GlobSuffix(clean_inline_text(&p))
+        }
+        MergeTrainPathMatchRuleDto::Prefix(p) => {
+            MergeTrainPathMatchRuleView::Prefix(clean_inline_text(&p))
+        }
+    }
+}
+
+fn merge_train_allowlist_rule_from_dto(
+    dto: MergeTrainAllowlistRuleDto,
+) -> MergeTrainAllowlistRuleView {
+    MergeTrainAllowlistRuleView {
+        matcher: merge_train_path_rule_from_dto(dto.matcher),
+        regenerator_id: clean_inline_text(&dto.regenerator_id),
+    }
+}
+
+fn merge_train_policy_from_dto(dto: MergeTrainPolicySummaryDto) -> MergeTrainPolicySummaryView {
+    let allowlist_rules: Vec<MergeTrainAllowlistRuleView> = dto
+        .allowlist_rules
+        .into_iter()
+        .map(merge_train_allowlist_rule_from_dto)
+        .collect();
+    let allowlist_rules_count = if dto.allowlist_rules_count > 0 {
+        dto.allowlist_rules_count
+    } else {
+        allowlist_rules.len()
+    };
+    MergeTrainPolicySummaryView {
+        grouping_mode: clean_inline_text(&dto.grouping_mode),
+        max_batch_size: dto.max_batch_size,
+        batch_wait_ms: dto.batch_wait_ms,
+        green_window_ms: dto.green_window_ms,
+        max_conflict_iterations: dto.max_conflict_iterations,
+        max_fifo_skips: dto.max_fifo_skips,
+        allowlist_rules_count,
+        allowlist_rules,
+    }
+}
+
+fn merge_train_skipped_from_dto(
+    dto: MergeTrainSkippedPrPreviewDto,
+) -> MergeTrainSkippedPrPreviewView {
+    MergeTrainSkippedPrPreviewView {
+        pr_number: dto.pr_number,
+        overlapping_paths: clean_touched_paths(dto.overlapping_paths),
+        overlapping_prs: dto.overlapping_prs,
+        fifo_skips: dto.fifo_skips,
+        is_barrier: dto.is_barrier,
+    }
+}
+
+fn merge_train_preview_from_dto(
+    dto: MergeTrainNextBatchPreviewDto,
+) -> MergeTrainNextBatchPreviewView {
+    MergeTrainNextBatchPreviewView {
+        planned_prs: dto.planned_prs,
+        skipped_prs: dto
+            .skipped_prs
+            .into_iter()
+            .map(merge_train_skipped_from_dto)
+            .collect(),
+        barrier_pr: dto.barrier_pr,
+        wait_remaining_ms: dto.wait_remaining_ms,
+        flush_ready: dto.flush_ready,
+    }
+}
+
+fn merge_train_conflict_from_dto(
+    dto: MergeTrainConflictLocationDto,
+) -> MergeTrainConflictLocationView {
+    MergeTrainConflictLocationView {
+        path: clean_inline_text(&dto.path),
+        line: dto.line,
+    }
+}
+
+fn merge_train_event_from_dto(dto: MergeTrainEventDto) -> MergeTrainEventView {
+    MergeTrainEventView {
+        schema_version: dto.schema_version,
+        kind: clean_inline_text(&dto.kind),
+        repository: clean_inline_text(&dto.repository),
+        target_branch: clean_inline_text(&dto.target_branch),
+        timestamp_ms: dto.timestamp_ms,
+        batch_id: clean_opt_string(dto.batch_id),
+        pr_numbers: dto.pr_numbers,
+        landed_sha: clean_opt_string(dto.landed_sha),
+        base_sha: clean_opt_string(dto.base_sha),
+        conflicts: dto
+            .conflicts
+            .into_iter()
+            .map(merge_train_conflict_from_dto)
+            .collect(),
+        actor: clean_opt_string(dto.actor),
+        details: clean_opt_string(dto.details),
+    }
+}
+
+fn parse_merge_train_entry_value(
+    raw: &Value,
+    default_repo: Option<&str>,
+    default_branch: &str,
+    default_status: &str,
+    position: usize,
+) -> Option<MergeTrainEntryView> {
+    let inner = raw.get("entry").filter(|v| v.is_object()).unwrap_or(raw);
+    let pr_number = inner.get("pr_number").and_then(Value::as_u64)?;
+    let entry_repo = non_empty_clean_str(inner, "repository")
+        .or(default_repo)
+        .unwrap_or("")
+        .to_owned();
+    let entry_branch = non_empty_clean_str(inner, "target_branch")
+        .unwrap_or(default_branch)
+        .to_owned();
+    let head_sha = non_empty_clean_str(inner, "head_sha")
+        .or_else(|| non_empty_clean_str(inner, "sha"))
+        .unwrap_or("")
+        .to_owned();
+    let change_id = non_empty_clean_str(inner, "change_id").map(ToOwned::to_owned);
+    let author = non_empty_clean_str(inner, "author")
+        .unwrap_or("")
+        .to_owned();
+    let reviewed = inner
+        .get("reviewed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let last_green_ms = inner
+        .get("last_green_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let enqueued_at_ms = inner
+        .get("enqueued_at_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let touched_paths = inner
+        .get("touched_paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let fifo_skips = inner
+        .get("fifo_skips")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let status = non_empty_clean_str(raw, "status")
+        .or_else(|| non_empty_clean_str(inner, "status"))
+        .unwrap_or(default_status)
+        .to_owned();
+    Some(MergeTrainEntryView {
+        position,
+        pr_number,
+        repository: entry_repo,
+        target_branch: entry_branch,
+        head_sha,
+        change_id,
+        author,
+        reviewed,
+        status,
+        last_green_ms,
+        enqueued_at_ms,
+        touched_paths,
+        fifo_skips,
+    })
+}
+
+fn parse_merge_train_entry_list(
+    raw: Option<&Value>,
+    default_repo: Option<&str>,
+    default_branch: &str,
+    default_status: &str,
+) -> Vec<MergeTrainEntryView> {
+    raw.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    parse_merge_train_entry_value(
+                        item,
+                        default_repo,
+                        default_branch,
+                        default_status,
+                        0,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+type ParsedActiveBatch = (
+    Option<String>,
+    Vec<u64>,
+    bool,
+    Option<MergeTrainActiveBatchView>,
+);
+
+fn parse_merge_train_active_batch(
+    raw: Option<&Value>,
+    default_repo: Option<&str>,
+    default_branch: &str,
+) -> Option<ParsedActiveBatch> {
     match raw {
-        None | Some(Value::Null) => Some((None, Vec::new(), false)),
+        None | Some(Value::Null) => Some((None, Vec::new(), false, None)),
         Some(batch_val) => {
             let batch = batch_val.as_object()?;
             let bid = non_empty_clean_str(batch_val, "batch_id").map(ToOwned::to_owned);
@@ -4950,38 +5740,193 @@ fn parse_merge_train_active_batch(raw: Option<&Value>) -> Option<(Option<String>
                 .get("is_bisect_probe")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let prs = batch
-                .get("entries")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|e| e.get("pr_number").and_then(Value::as_u64))
-                        .collect::<Vec<_>>()
-                })
-                .or_else(|| {
-                    batch
-                        .get("pr_numbers")
-                        .and_then(Value::as_array)
-                        .map(|arr| arr.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
-                })
-                .unwrap_or_default();
-            Some((bid, prs, is_bisect))
+            let status_label = if is_bisect { "bisecting" } else { "testing" };
+            let entries = parse_merge_train_entry_list(
+                batch.get("entries"),
+                default_repo,
+                default_branch,
+                status_label,
+            );
+            let prs = if !entries.is_empty() {
+                entries.iter().map(|e| e.pr_number).collect::<Vec<_>>()
+            } else {
+                batch
+                    .get("pr_numbers")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            let active_view = bid.clone().map(|batch_id| MergeTrainActiveBatchView {
+                batch_id,
+                repository: non_empty_clean_str(batch_val, "repository")
+                    .or(default_repo)
+                    .unwrap_or("")
+                    .to_owned(),
+                target_branch: non_empty_clean_str(batch_val, "target_branch")
+                    .unwrap_or(default_branch)
+                    .to_owned(),
+                base_sha: non_empty_clean_str(batch_val, "base_sha")
+                    .unwrap_or("")
+                    .to_owned(),
+                entries,
+                planned_at_ms: batch
+                    .get("planned_at_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                is_bisect_probe: is_bisect,
+                conflict_iterations: batch
+                    .get("conflict_iterations")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+            });
+            Some((bid, prs, is_bisect, active_view))
         }
     }
 }
 
-fn parse_merge_train_bisect(raw: Option<&Value>) -> Option<(Option<String>, Option<String>)> {
+type ParsedBisect = (Option<String>, Option<String>, Option<MergeTrainBisectView>);
+
+fn parse_merge_train_bisect(
+    raw: Option<&Value>,
+    default_repo: Option<&str>,
+    default_branch: &str,
+) -> Option<ParsedBisect> {
     match raw {
-        None | Some(Value::Null) => Some((None, None)),
+        None | Some(Value::Null) => Some((None, None, None)),
         Some(bisect_val) => {
             let bisect = bisect_val.as_object()?;
             let root_id = non_empty_clean_str(bisect_val, "root_batch_id").map(ToOwned::to_owned);
-            let phase = bisect
-                .get("phase")
+            let base_sha = non_empty_clean_str(bisect_val, "base_sha")
+                .unwrap_or("")
+                .to_owned();
+            let raw_phase = bisect.get("phase");
+            let phase_str = raw_phase
                 .and_then(|p| p.get("kind").and_then(Value::as_str).or_else(|| p.as_str()))
                 .map(clean_inline_text)
                 .filter(|s| !s.is_empty());
-            Some((phase, root_id))
+
+            let phase_view = match (phase_str.as_deref(), raw_phase) {
+                (Some("probing_left"), Some(p)) => MergeTrainBisectPhaseView::ProbingLeft {
+                    left: parse_merge_train_entry_list(
+                        p.get("left"),
+                        default_repo,
+                        default_branch,
+                        "bisecting",
+                    ),
+                    right: parse_merge_train_entry_list(
+                        p.get("right"),
+                        default_repo,
+                        default_branch,
+                        "deferred",
+                    ),
+                },
+                (Some("probing_right"), Some(p)) => MergeTrainBisectPhaseView::ProbingRight {
+                    right: parse_merge_train_entry_list(
+                        p.get("right"),
+                        default_repo,
+                        default_branch,
+                        "bisecting",
+                    ),
+                },
+                (Some("pair_probe_first"), Some(p)) => {
+                    match (
+                        p.get("first").and_then(|v| {
+                            parse_merge_train_entry_value(
+                                v,
+                                default_repo,
+                                default_branch,
+                                "bisecting",
+                                0,
+                            )
+                        }),
+                        p.get("second").and_then(|v| {
+                            parse_merge_train_entry_value(
+                                v,
+                                default_repo,
+                                default_branch,
+                                "deferred",
+                                0,
+                            )
+                        }),
+                    ) {
+                        (Some(first), Some(second)) => {
+                            MergeTrainBisectPhaseView::PairProbeFirst { first, second }
+                        }
+                        _ => MergeTrainBisectPhaseView::Unknown {
+                            label: "pair_probe_first".to_owned(),
+                        },
+                    }
+                }
+                (Some("pair_probe_second"), Some(p)) => {
+                    match (
+                        p.get("first").and_then(|v| {
+                            parse_merge_train_entry_value(
+                                v,
+                                default_repo,
+                                default_branch,
+                                "bisecting",
+                                0,
+                            )
+                        }),
+                        p.get("second").and_then(|v| {
+                            parse_merge_train_entry_value(
+                                v,
+                                default_repo,
+                                default_branch,
+                                "bisecting",
+                                0,
+                            )
+                        }),
+                    ) {
+                        (Some(first), Some(second)) => MergeTrainBisectPhaseView::PairProbeSecond {
+                            first,
+                            first_landed_sha: non_empty_clean_str(p, "first_landed_sha")
+                                .unwrap_or("")
+                                .to_owned(),
+                            first_completed_at_ms: p
+                                .get("first_completed_at_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            first_conflict_iterations: p
+                                .get("first_conflict_iterations")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0),
+                            second,
+                        },
+                        _ => MergeTrainBisectPhaseView::Unknown {
+                            label: "pair_probe_second".to_owned(),
+                        },
+                    }
+                }
+                (Some(other), _) => MergeTrainBisectPhaseView::Unknown {
+                    label: other.to_owned(),
+                },
+                (None, _) => MergeTrainBisectPhaseView::Unknown {
+                    label: "bisecting".to_owned(),
+                },
+            };
+
+            let deferred = parse_merge_train_entry_list(
+                bisect.get("deferred"),
+                default_repo,
+                default_branch,
+                "deferred",
+            );
+
+            let view = if root_id.is_some() || phase_str.is_some() || !deferred.is_empty() {
+                Some(MergeTrainBisectView {
+                    root_batch_id: root_id.clone().unwrap_or_default(),
+                    base_sha,
+                    phase: phase_view,
+                    deferred,
+                })
+            } else {
+                None
+            };
+
+            Some((phase_str, root_id, view))
         }
     }
 }
@@ -5030,15 +5975,20 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
     }
 
     if let Ok(dto) = serde_json::from_value::<MergeTrainStatusDto>(value.clone()) {
-        let (active_batch_id, active_batch_prs, active_batch_is_bisect) =
-            parse_merge_train_active_batch(dto.active_batch.as_ref())?;
-        let (bisect_phase, bisect_root_batch_id) = parse_merge_train_bisect(dto.bisect.as_ref())?;
+        let repository = clean_opt_string(dto.repository);
+        let (active_batch_id, active_batch_prs, active_batch_is_bisect, active_batch) =
+            parse_merge_train_active_batch(
+                dto.active_batch.as_ref(),
+                repository.as_deref(),
+                &target_branch,
+            )?;
+        let (bisect_phase, bisect_root_batch_id, bisect) =
+            parse_merge_train_bisect(dto.bisect.as_ref(), repository.as_deref(), &target_branch)?;
         let schema_version = if dto.schema_version == 0 {
             1
         } else {
             dto.schema_version
         };
-        let repository = clean_opt_string(dto.repository);
         let raw_rows = obj.get("queue").and_then(Value::as_array);
         let queue = dto
             .queue
@@ -5092,6 +6042,8 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
                     }),
                     last_green_ms: queued.entry.last_green_ms,
                     enqueued_at_ms: queued.entry.enqueued_at_ms,
+                    touched_paths: clean_touched_paths(queued.entry.touched_paths),
+                    fifo_skips: queued.entry.fifo_skips,
                 }
             })
             .collect();
@@ -5107,10 +6059,19 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
             active_batch_id,
             active_batch_prs,
             active_batch_is_bisect,
+            active_batch,
             bisect_phase,
             bisect_root_batch_id,
+            bisect,
             queue,
             metrics: merge_train_metrics_from_dto(dto.metrics),
+            policy: dto.policy.map(merge_train_policy_from_dto),
+            next_batch_preview: dto.next_batch_preview.map(merge_train_preview_from_dto),
+            recent_events: dto
+                .recent_events
+                .into_iter()
+                .map(merge_train_event_from_dto)
+                .collect(),
         });
     }
 
@@ -5125,9 +6086,14 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
     let paused_reason = non_empty_clean_str(value, "paused_reason").map(ToOwned::to_owned);
     let paused_at_ms = obj.get("paused_at_ms").and_then(Value::as_u64);
 
-    let (active_batch_id, active_batch_prs, active_batch_is_bisect) =
-        parse_merge_train_active_batch(obj.get("active_batch"))?;
-    let (bisect_phase, bisect_root_batch_id) = parse_merge_train_bisect(obj.get("bisect"))?;
+    let (active_batch_id, active_batch_prs, active_batch_is_bisect, active_batch) =
+        parse_merge_train_active_batch(
+            obj.get("active_batch"),
+            repository.as_deref(),
+            &target_branch,
+        )?;
+    let (bisect_phase, bisect_root_batch_id, bisect) =
+        parse_merge_train_bisect(obj.get("bisect"), repository.as_deref(), &target_branch)?;
 
     let mut queue = Vec::new();
     if let Some(raw_queue) = obj.get("queue") {
@@ -5168,70 +6134,36 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
                     status,
                     last_green_ms: queued.entry.last_green_ms,
                     enqueued_at_ms: queued.entry.enqueued_at_ms,
+                    touched_paths: clean_touched_paths(queued.entry.touched_paths),
+                    fifo_skips: queued.entry.fifo_skips,
                 });
                 continue;
             }
-            let inner = item.get("entry").filter(|v| v.is_object()).unwrap_or(item);
-            let Some(pr_number) = inner.get("pr_number").and_then(Value::as_u64) else {
-                continue;
-            };
             let position = item
                 .get("position")
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|&n| n > 0)
                 .unwrap_or(idx + 1);
-            let entry_repo = non_empty_clean_str(inner, "repository")
-                .or(repository.as_deref())
-                .unwrap_or("")
-                .to_owned();
-            let entry_branch = non_empty_clean_str(inner, "target_branch")
-                .unwrap_or(&target_branch)
-                .to_owned();
-            let head_sha = non_empty_clean_str(inner, "head_sha")
-                .or_else(|| non_empty_clean_str(inner, "sha"))
-                .unwrap_or("")
-                .to_owned();
-            let change_id = non_empty_clean_str(inner, "change_id").map(ToOwned::to_owned);
-            let author = non_empty_clean_str(inner, "author")
-                .unwrap_or("")
-                .to_owned();
-            let reviewed = inner
-                .get("reviewed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let last_green_ms = inner
-                .get("last_green_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let enqueued_at_ms = inner
-                .get("enqueued_at_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let status = non_empty_clean_str(item, "status")
-                .or_else(|| non_empty_clean_str(inner, "status"))
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    derive_merge_train_entry_status(
-                        pr_number,
-                        &active_batch_prs,
-                        active_batch_is_bisect,
-                        paused,
-                    )
-                });
-            queue.push(MergeTrainEntryView {
-                position,
+            let inner = item.get("entry").filter(|v| v.is_object()).unwrap_or(item);
+            let Some(pr_number) = inner.get("pr_number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let derived = derive_merge_train_entry_status(
                 pr_number,
-                repository: entry_repo,
-                target_branch: entry_branch,
-                head_sha,
-                change_id,
-                author,
-                reviewed,
-                status,
-                last_green_ms,
-                enqueued_at_ms,
-            });
+                &active_batch_prs,
+                active_batch_is_bisect,
+                paused,
+            );
+            if let Some(entry) = parse_merge_train_entry_value(
+                item,
+                repository.as_deref(),
+                &target_branch,
+                &derived,
+                position,
+            ) {
+                queue.push(entry);
+            }
         }
     }
 
@@ -5257,10 +6189,32 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
                     ),
                     total_wait_ms: metric_u64(m, "total_wait_ms"),
                     conflict_iterations_total: metric_u64(m, "conflict_iterations_total"),
+                    conflict_aware_reorders_total: metric_u64(m, "conflict_aware_reorders_total"),
                 }
             }
         }
     };
+
+    let policy = obj
+        .get("policy")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value::<MergeTrainPolicySummaryDto>(v.clone()).ok())
+        .map(merge_train_policy_from_dto);
+    let next_batch_preview = obj
+        .get("next_batch_preview")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value::<MergeTrainNextBatchPreviewDto>(v.clone()).ok())
+        .map(merge_train_preview_from_dto);
+    let recent_events = obj
+        .get("recent_events")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value::<MergeTrainEventDto>(v.clone()).ok())
+                .map(merge_train_event_from_dto)
+                .collect()
+        })
+        .unwrap_or_default();
 
     Some(MergeTrainStatusView {
         schema_version,
@@ -5274,11 +6228,336 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
         active_batch_id,
         active_batch_prs,
         active_batch_is_bisect,
+        active_batch,
         bisect_phase,
         bisect_root_batch_id,
+        bisect,
         queue,
         metrics,
+        policy,
+        next_batch_preview,
+        recent_events,
     })
+}
+
+/// Project `active_batch`, `bisect` / `deferred`, and `queue` into a single deduplicated,
+/// ordered list of [`MergeQueueUnifiedRow`]s so in-flight PRs never disappear into a false
+/// empty state when `queue` is empty.
+#[must_use]
+pub fn project_merge_queue_rows(mt: &MergeTrainStatusView) -> Vec<MergeQueueUnifiedRow> {
+    let mut rows = Vec::new();
+    let mut seen_prs = Vec::<u64>::new();
+    let max_fifo_skips = mt
+        .policy
+        .as_ref()
+        .map(|p| p.max_fifo_skips)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MERGE_TRAIN_MAX_FIFO_SKIPS);
+    let is_conflict_aware = mt
+        .policy
+        .as_ref()
+        .is_none_or(|p| !p.grouping_mode.eq_ignore_ascii_case("strict_fifo"));
+
+    // 1. Active batch entries (currently running CI or bisect probe).
+    if let Some(batch) = &mt.active_batch {
+        let kind = if batch.is_bisect_probe {
+            MergeQueueRowKind::Bisecting
+        } else {
+            MergeQueueRowKind::Testing
+        };
+        for entry in &batch.entries {
+            if seen_prs.contains(&entry.pr_number) {
+                continue;
+            }
+            seen_prs.push(entry.pr_number);
+            rows.push(MergeQueueUnifiedRow {
+                kind,
+                position: None,
+                entry: entry.clone(),
+                overlapping_paths: Vec::new(),
+                overlapping_prs: Vec::new(),
+                is_barrier: false,
+                will_unwind_on_eject: true,
+                batch_id: Some(batch.batch_id.clone()),
+            });
+        }
+    } else if !mt.active_batch_prs.is_empty() {
+        let kind = if mt.active_batch_is_bisect {
+            MergeQueueRowKind::Bisecting
+        } else {
+            MergeQueueRowKind::Testing
+        };
+        for &pr_number in &mt.active_batch_prs {
+            if seen_prs.contains(&pr_number) {
+                continue;
+            }
+            seen_prs.push(pr_number);
+            let entry = mt
+                .queue
+                .iter()
+                .find(|q| q.pr_number == pr_number)
+                .cloned()
+                .unwrap_or_else(|| MergeTrainEntryView {
+                    pr_number,
+                    repository: mt.repository.clone().unwrap_or_default(),
+                    target_branch: mt.target_branch.clone(),
+                    status: if mt.active_batch_is_bisect {
+                        "bisecting".to_owned()
+                    } else {
+                        "testing".to_owned()
+                    },
+                    ..MergeTrainEntryView::default()
+                });
+            rows.push(MergeQueueUnifiedRow {
+                kind,
+                position: None,
+                entry,
+                overlapping_paths: Vec::new(),
+                overlapping_prs: Vec::new(),
+                is_barrier: false,
+                will_unwind_on_eject: true,
+                batch_id: mt.active_batch_id.clone(),
+            });
+        }
+    }
+
+    // 2. Bisect phase entries & deferred tail (not already shown in active_batch).
+    if let Some(bisect) = &mt.bisect {
+        let bisect_batch_id = if bisect.root_batch_id.is_empty() {
+            mt.active_batch_id.clone()
+        } else {
+            Some(bisect.root_batch_id.clone())
+        };
+        let mut push_bisect_entry = |entry: &MergeTrainEntryView, kind: MergeQueueRowKind| {
+            if seen_prs.contains(&entry.pr_number) {
+                return;
+            }
+            seen_prs.push(entry.pr_number);
+            rows.push(MergeQueueUnifiedRow {
+                kind,
+                position: None,
+                entry: entry.clone(),
+                overlapping_paths: Vec::new(),
+                overlapping_prs: Vec::new(),
+                is_barrier: false,
+                will_unwind_on_eject: true,
+                batch_id: bisect_batch_id.clone(),
+            });
+        };
+
+        match &bisect.phase {
+            MergeTrainBisectPhaseView::ProbingLeft { left, right } => {
+                for entry in left {
+                    push_bisect_entry(entry, MergeQueueRowKind::Bisecting);
+                }
+                for entry in right {
+                    push_bisect_entry(entry, MergeQueueRowKind::Deferred);
+                }
+            }
+            MergeTrainBisectPhaseView::ProbingRight { right } => {
+                for entry in right {
+                    push_bisect_entry(entry, MergeQueueRowKind::Bisecting);
+                }
+            }
+            MergeTrainBisectPhaseView::PairProbeFirst { first, second } => {
+                push_bisect_entry(first, MergeQueueRowKind::Bisecting);
+                push_bisect_entry(second, MergeQueueRowKind::Deferred);
+            }
+            MergeTrainBisectPhaseView::PairProbeSecond { first, second, .. } => {
+                push_bisect_entry(first, MergeQueueRowKind::Bisecting);
+                push_bisect_entry(second, MergeQueueRowKind::Bisecting);
+            }
+            MergeTrainBisectPhaseView::Unknown { .. } => {}
+        }
+
+        for entry in &bisect.deferred {
+            push_bisect_entry(entry, MergeQueueRowKind::Deferred);
+        }
+    }
+
+    // 3. Queued entries (annotated with preview skip/barrier state).
+    let preview = mt.next_batch_preview.as_ref();
+    for (idx, entry) in mt.queue.iter().enumerate() {
+        if seen_prs.contains(&entry.pr_number) {
+            continue;
+        }
+        seen_prs.push(entry.pr_number);
+        let position = if entry.position > 0 {
+            entry.position
+        } else {
+            idx + 1
+        };
+        let skip_info = preview.and_then(|p| {
+            p.skipped_prs
+                .iter()
+                .find(|s| s.pr_number == entry.pr_number)
+        });
+        let barrier_from_preview = preview.is_some_and(|p| p.barrier_pr == Some(entry.pr_number))
+            || skip_info.is_some_and(|s| s.is_barrier);
+        let barrier_from_skips =
+            is_conflict_aware && max_fifo_skips > 0 && entry.fifo_skips >= max_fifo_skips;
+        let is_barrier = barrier_from_preview || barrier_from_skips;
+
+        let kind = if is_barrier {
+            MergeQueueRowKind::Barrier
+        } else if skip_info.is_some() {
+            MergeQueueRowKind::Skipped
+        } else {
+            MergeQueueRowKind::Queued
+        };
+
+        rows.push(MergeQueueUnifiedRow {
+            kind,
+            position: Some(position),
+            entry: entry.clone(),
+            overlapping_paths: skip_info
+                .map(|s| s.overlapping_paths.clone())
+                .unwrap_or_default(),
+            overlapping_prs: skip_info
+                .map(|s| s.overlapping_prs.clone())
+                .unwrap_or_default(),
+            is_barrier,
+            will_unwind_on_eject: false,
+            batch_id: None,
+        });
+    }
+
+    rows
+}
+
+/// Count deduplicated in-flight PRs (`active_batch` + `bisect` + `deferred`).
+#[must_use]
+pub fn merge_train_in_flight_count(mt: &MergeTrainStatusView) -> usize {
+    project_merge_queue_rows(mt)
+        .iter()
+        .filter(|row| row.kind.is_in_flight())
+        .count()
+}
+
+/// Format the compact sidebar badge for [`CockpitTab::MergeQueue`]:
+/// `PAUSED`, `BISECT`, or `<in_flight>+<queued>`.
+#[must_use]
+pub fn format_merge_queue_sidebar_badge(mt: Option<&MergeTrainStatusView>) -> String {
+    let Some(mt) = mt else {
+        return "-".to_owned();
+    };
+    if mt.paused {
+        return "PAUSED".to_owned();
+    }
+    if mt.bisect.is_some() || mt.bisect_phase.is_some() || mt.active_batch_is_bisect {
+        return "BISECT".to_owned();
+    }
+    let in_flight = merge_train_in_flight_count(mt);
+    let queued = mt.queue.len();
+    format!("{in_flight}+{queued}")
+}
+
+/// Compute 8-hour CI green freshness progress and severity (`Warning < 2h`, `Danger < 30m`).
+#[must_use]
+pub fn compute_green_freshness(
+    last_green_ms: u64,
+    now_ms: u64,
+    green_window_ms: u64,
+) -> GreenFreshnessView {
+    let window_ms = if green_window_ms == 0 {
+        DEFAULT_MERGE_TRAIN_GREEN_WINDOW_MS
+    } else {
+        green_window_ms
+    };
+    if last_green_ms == 0 {
+        return GreenFreshnessView {
+            age_ms: window_ms,
+            window_ms,
+            remaining_ms: 0,
+            used_pct: 100.0,
+            bar_pct: 100.0,
+            tone: SignalTone::Danger,
+            expired: true,
+        };
+    }
+    let age_ms = now_ms.saturating_sub(last_green_ms);
+    let remaining_ms = window_ms.saturating_sub(age_ms);
+    let expired = remaining_ms == 0;
+    #[allow(clippy::cast_precision_loss)]
+    let used_pct = ((age_ms as f64 / window_ms as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    let (tone, bar_pct) = if expired || remaining_ms < MERGE_TRAIN_GREEN_DANGER_MS {
+        (SignalTone::Danger, used_pct.max(92.0))
+    } else if remaining_ms < MERGE_TRAIN_GREEN_WARN_MS {
+        (SignalTone::Warning, used_pct.clamp(75.0, 89.0))
+    } else {
+        (SignalTone::Success, used_pct.min(74.0))
+    };
+    GreenFreshnessView {
+        age_ms,
+        window_ms,
+        remaining_ms,
+        used_pct,
+        bar_pct,
+        tone,
+        expired,
+    }
+}
+
+/// Classify every touched path on `pr_number` as either allowlisted mechanical
+/// (`[AUTOFIX: <regenerator_id>]`) or non-mechanical (with sorted overlapping PR numbers).
+#[must_use]
+pub fn classify_pr_touched_paths(
+    pr_number: u64,
+    paths: &[String],
+    all_rows: &[MergeQueueUnifiedRow],
+    allowlist: &[MergeTrainAllowlistRuleView],
+) -> Vec<PathOverlapInfo> {
+    paths
+        .iter()
+        .map(|path| {
+            if let Some(rule) = allowlist.iter().find(|r| r.matcher.matches_path(path)) {
+                return PathOverlapInfo {
+                    path: path.clone(),
+                    autofix_regenerator: Some(rule.regenerator_id.clone()),
+                    overlapping_prs: Vec::new(),
+                };
+            }
+            let mut overlapping_prs: Vec<u64> = all_rows
+                .iter()
+                .filter(|row| row.entry.pr_number != pr_number)
+                .filter(|row| row.entry.touched_paths.iter().any(|other| other == path))
+                .map(|row| row.entry.pr_number)
+                .collect();
+            overlapping_prs.sort_unstable();
+            overlapping_prs.dedup();
+            PathOverlapInfo {
+                path: path.clone(),
+                autofix_regenerator: None,
+                overlapping_prs,
+            }
+        })
+        .collect()
+}
+
+/// Format a millisecond duration compactly (e.g. `0s`, `42s`, `11m40s`, `6h42m`).
+#[must_use]
+pub fn format_compact_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1_000;
+    let hours = total_secs / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}h{mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m{secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Format a Unix epoch millisecond timestamp as `HH:MM:SS` UTC for audit event rows.
+#[must_use]
+pub fn format_utc_hms_ms(timestamp_ms: u64) -> String {
+    let secs_of_day = (timestamp_ms / 1_000) % 86_400;
+    let hours = secs_of_day / 3_600;
+    let mins = (secs_of_day % 3_600) / 60;
+    let secs = secs_of_day % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
 }
 
 /// Parse `/.well-known/openid-configuration` + `/.well-known/jwks.json` into a
@@ -11689,19 +12968,59 @@ mod tests {
 
         // Mutation summaries.
         assert!(
-            PendingMutation::MergeTrainPause { pause: true }
-                .summary()
-                .contains("PAUSE")
+            PendingMutation::MergeTrainPause {
+                pause: true,
+                reason: Some("deploy window".to_owned()),
+                actor: Some("alice".to_owned()),
+            }
+            .summary()
+            .contains("PAUSE")
         );
         assert!(
-            PendingMutation::MergeTrainPause { pause: false }
-                .summary()
-                .contains("RESUME")
+            PendingMutation::MergeTrainPause {
+                pause: false,
+                reason: None,
+                actor: Some("alice".to_owned()),
+            }
+            .summary()
+            .contains("RESUME")
         );
         assert!(
-            PendingMutation::MergeTrainDequeue { pr_number: 102 }
-                .summary()
-                .contains("PR #102")
+            PendingMutation::MergeTrainDequeue {
+                pr_number: 102,
+                reason: "flaky test".to_owned(),
+                actor: Some("alice".to_owned()),
+                cancels_in_flight: false,
+                active_batch_id: None,
+            }
+            .summary()
+            .contains("PR #102")
+        );
+        let unwind_summary = PendingMutation::MergeTrainDequeue {
+            pr_number: 101,
+            reason: "bad migration".to_owned(),
+            actor: Some("alice".to_owned()),
+            cancels_in_flight: true,
+            active_batch_id: Some("mtb-9f12c0".to_owned()),
+        }
+        .summary();
+        assert!(unwind_summary.contains("CANCELS active batch"));
+        assert!(unwind_summary.contains("PR #101"));
+        assert!(
+            PendingMutation::MergeTrainFlush {
+                actor: Some("alice".to_owned()),
+            }
+            .summary()
+            .contains("FLUSH")
+        );
+        assert!(
+            PendingMutation::MergeTrainReorder {
+                pr_number: 102,
+                new_position: 1,
+                actor: Some("alice".to_owned()),
+            }
+            .summary()
+            .contains("position #1")
         );
 
         // Negative cases fail closed.
@@ -12756,6 +14075,8 @@ mod tests {
                     reviewed: true,
                     last_green_ms: 100,
                     enqueued_at_ms: 101,
+                    touched_paths: Vec::new(),
+                    fifo_skips: 0,
                 },
             }],
             metrics: MergeTrainMetricsDto {
@@ -12763,6 +14084,9 @@ mod tests {
                 landed_total: 4,
                 ..MergeTrainMetricsDto::default()
             },
+            policy: None,
+            next_batch_preview: None,
+            recent_events: Vec::new(),
         };
         let encoded = serde_json::to_value(&dto).unwrap_or_else(|_| unreachable!());
         let parsed = parse_merge_train_status_json(&encoded).unwrap_or_else(|| unreachable!());
@@ -14062,13 +15386,14 @@ mod tests {
     #[test]
     fn default_module_config_omits_egglog_and_respects_specs() {
         let cfg = CockpitModuleConfig::default();
-        assert_eq!(cfg.enabled_tabs().len(), 6);
+        assert_eq!(cfg.enabled_tabs().len(), 7);
         assert_eq!(
             cfg.enabled_tabs(),
             &[
                 CockpitTab::Machines,
                 CockpitTab::Claims,
                 CockpitTab::Work,
+                CockpitTab::MergeQueue,
                 CockpitTab::Panes,
                 CockpitTab::Cairn,
                 CockpitTab::Editor,
@@ -14076,6 +15401,7 @@ mod tests {
         );
         assert!(!cfg.is_enabled(CockpitTab::Egglog));
         assert!(cfg.is_enabled(CockpitTab::Machines));
+        assert!(cfg.is_enabled(CockpitTab::MergeQueue));
         assert!(cfg.is_enabled(CockpitTab::Panes));
         assert!(cfg.is_enabled(CockpitTab::Work));
         assert!(cfg.is_enabled(CockpitTab::Claims));
@@ -14083,7 +15409,8 @@ mod tests {
         assert!(cfg.is_enabled(CockpitTab::Editor));
 
         // Static specs match default_enabled and tab_label.
-        assert_eq!(COCKPIT_MODULES.len(), 7);
+        assert_eq!(COCKPIT_MODULES.len(), 8);
+        assert!(module_spec(CockpitTab::MergeQueue).default_enabled);
         assert!(module_spec(CockpitTab::Editor).default_enabled);
         assert!(!module_spec(CockpitTab::Egglog).default_enabled);
         for spec in COCKPIT_MODULES {
@@ -14092,6 +15419,16 @@ mod tests {
             assert_eq!(spec.id, spec.tab.as_str());
             assert_eq!(cfg.is_enabled(spec.tab), spec.default_enabled);
         }
+        assert_eq!(
+            CockpitTab::parse("merge_queue").ok(),
+            Some(CockpitTab::MergeQueue)
+        );
+        assert_eq!(
+            CockpitTab::parse("merge").ok(),
+            Some(CockpitTab::MergeQueue)
+        );
+        assert_eq!(CockpitTab::Work.next(), CockpitTab::MergeQueue);
+        assert_eq!(CockpitTab::MergeQueue.next(), CockpitTab::Panes);
     }
 
     #[test]
@@ -14136,20 +15473,21 @@ mod tests {
         assert_eq!(cfg.next_enabled(CockpitTab::Machines), CockpitTab::Claims);
         assert_eq!(cfg.next_enabled(CockpitTab::Egglog), CockpitTab::Machines);
 
-        // Default hotkeys map 1..=6 and return None for 0 and 7.
+        // Default hotkeys map 1..=7 and return None for 0 and 8.
         assert_eq!(cfg.tab_for_hotkey(0), None);
         assert_eq!(cfg.tab_for_hotkey(1), Some(CockpitTab::Machines));
         assert_eq!(cfg.tab_for_hotkey(2), Some(CockpitTab::Claims));
         assert_eq!(cfg.tab_for_hotkey(3), Some(CockpitTab::Work));
-        assert_eq!(cfg.tab_for_hotkey(4), Some(CockpitTab::Panes));
-        assert_eq!(cfg.tab_for_hotkey(5), Some(CockpitTab::Cairn));
-        assert_eq!(cfg.tab_for_hotkey(6), Some(CockpitTab::Editor));
-        assert_eq!(cfg.tab_for_hotkey(7), None);
+        assert_eq!(cfg.tab_for_hotkey(4), Some(CockpitTab::MergeQueue));
+        assert_eq!(cfg.tab_for_hotkey(5), Some(CockpitTab::Panes));
+        assert_eq!(cfg.tab_for_hotkey(6), Some(CockpitTab::Cairn));
+        assert_eq!(cfg.tab_for_hotkey(7), Some(CockpitTab::Editor));
+        assert_eq!(cfg.tab_for_hotkey(8), None);
 
-        // Enabling Egglog makes hotkey 7 resolve to Egglog and Editor -> Egglog -> Machines.
+        // Enabling Egglog makes hotkey 8 resolve to Egglog and Editor -> Egglog -> Machines.
         assert!(cfg.toggle(CockpitTab::Egglog));
         assert!(cfg.is_enabled(CockpitTab::Egglog));
-        assert_eq!(cfg.tab_for_hotkey(7), Some(CockpitTab::Egglog));
+        assert_eq!(cfg.tab_for_hotkey(8), Some(CockpitTab::Egglog));
         assert_eq!(cfg.next_enabled(CockpitTab::Editor), CockpitTab::Egglog);
         assert_eq!(cfg.next_enabled(CockpitTab::Egglog), CockpitTab::Machines);
 
@@ -14276,5 +15614,396 @@ mod tests {
             ))
         );
         assert_eq!(resolve_module_config_path(None, None), None);
+    }
+
+    #[test]
+    fn parses_rich_and_legacy_merge_train_status_with_policy_preview_events_and_bisect() {
+        let rich_json = serde_json::json!({
+            "schema_version": 1,
+            "repository": "onixresearch/kiln",
+            "target_branch": "dev",
+            "target_base_sha": "a1b2c3d4e5f60000",
+            "paused": false,
+            "active_batch": {
+                "batch_id": "mtb-9f12c0",
+                "repository": "onixresearch/kiln",
+                "target_branch": "dev",
+                "base_sha": "a1b2c3d4e5f60000",
+                "entries": [
+                    {
+                        "pr_number": 401,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "1111222233334444",
+                        "change_id": "chg-401",
+                        "author": "britton",
+                        "reviewed": true,
+                        "last_green_ms": 20_000_000,
+                        "enqueued_at_ms": 20_100_000,
+                        "touched_paths": ["crates/kiln-fleet/src/api.rs", "Cargo.lock"],
+                        "fifo_skips": 0
+                    }
+                ],
+                "planned_at_ms": 20_200_000,
+                "is_bisect_probe": true,
+                "conflict_iterations": 2
+            },
+            "bisect": {
+                "root_batch_id": "mtb-81a0",
+                "base_sha": "a1b2c3d4e5f60000",
+                "phase": {
+                    "kind": "pair_probe_second",
+                    "first": {
+                        "pr_number": 398,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "aaaabbbbccccdddd",
+                        "change_id": null,
+                        "author": "bob",
+                        "reviewed": true,
+                        "last_green_ms": 20_000_000,
+                        "enqueued_at_ms": 20_000_100,
+                        "touched_paths": ["src/a.rs"],
+                        "fifo_skips": 0
+                    },
+                    "first_landed_sha": "e4d1c2b3a4f50000",
+                    "first_completed_at_ms": 20_300_000,
+                    "first_conflict_iterations": 1,
+                    "second": {
+                        "pr_number": 399,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "bbbbccccddddeeee",
+                        "change_id": null,
+                        "author": "carol",
+                        "reviewed": true,
+                        "last_green_ms": 20_000_000,
+                        "enqueued_at_ms": 20_000_200,
+                        "touched_paths": ["src/b.rs"],
+                        "fifo_skips": 0
+                    }
+                },
+                "deferred": [
+                    {
+                        "pr_number": 400,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "ccccddddeeeeffff",
+                        "change_id": null,
+                        "author": "dave",
+                        "reviewed": true,
+                        "last_green_ms": 20_000_000,
+                        "enqueued_at_ms": 20_000_300,
+                        "touched_paths": ["src/c.rs"],
+                        "fifo_skips": 0
+                    }
+                ]
+            },
+            "queue": [
+                {
+                    "position": 1,
+                    "entry": {
+                        "pr_number": 406,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "dddd000011112222",
+                        "change_id": "chg-406",
+                        "author": "bob",
+                        "reviewed": true,
+                        "last_green_ms": 22_000_000,
+                        "enqueued_at_ms": 22_100_000,
+                        "touched_paths": ["crates/kiln-fleet/src/api.rs", "Cargo.lock", "generated/schema.json"],
+                        "fifo_skips": 0
+                    }
+                },
+                {
+                    "position": 2,
+                    "entry": {
+                        "pr_number": 407,
+                        "repository": "onixresearch/kiln",
+                        "target_branch": "dev",
+                        "head_sha": "eeee000011112222",
+                        "change_id": "chg-407",
+                        "author": "alice",
+                        "reviewed": true,
+                        "last_green_ms": 15_000_000,
+                        "enqueued_at_ms": 22_200_000,
+                        "touched_paths": ["crates/kiln-fleet/src/api.rs", "Cargo.lock", "pnpm-lock.yaml"],
+                        "fifo_skips": 3
+                    }
+                }
+            ],
+            "metrics": {
+                "enqueued_total": 12,
+                "landed_total": 8,
+                "auto_dequeued_sync_total": 1,
+                "mechanical_autofix_total": 4,
+                "logic_kickback_total": 1,
+                "batch_ci_runs_total": 10,
+                "bisect_ejected_total": 2,
+                "interacting_pair_ejected_total": 1,
+                "target_drift_invalidations_total": 1,
+                "total_wait_ms": 480_000,
+                "conflict_iterations_total": 5,
+                "conflict_aware_reorders_total": 7
+            },
+            "policy": {
+                "grouping_mode": "conflict_aware",
+                "max_batch_size": 4,
+                "batch_wait_ms": 1_800_000,
+                "green_window_ms": 28_800_000,
+                "max_conflict_iterations": 3,
+                "max_fifo_skips": 3,
+                "allowlist_rules_count": 3,
+                "allowlist_rules": [
+                    { "matcher": { "kind": "exact", "pattern": "Cargo.lock" }, "regenerator_id": "cargo-lock" },
+                    { "matcher": { "kind": "glob_suffix", "pattern": "*.yaml" }, "regenerator_id": "yaml-lock" },
+                    { "matcher": { "kind": "prefix", "pattern": "generated/" }, "regenerator_id": "codegen" }
+                ]
+            },
+            "next_batch_preview": {
+                "planned_prs": [406],
+                "skipped_prs": [
+                    {
+                        "pr_number": 407,
+                        "overlapping_paths": ["crates/kiln-fleet/src/api.rs"],
+                        "overlapping_prs": [406],
+                        "fifo_skips": 3,
+                        "is_barrier": true
+                    }
+                ],
+                "barrier_pr": 407,
+                "wait_remaining_ms": 700_000,
+                "flush_ready": false
+            },
+            "recent_events": [
+                {
+                    "schema_version": 1,
+                    "kind": "batch_planned",
+                    "repository": "onixresearch/kiln",
+                    "target_branch": "dev",
+                    "timestamp_ms": 20_200_000,
+                    "batch_id": "mtb-9f12c0",
+                    "pr_numbers": [401],
+                    "conflicts": [{ "path": "Cargo.lock", "line": 42 }],
+                    "actor": "alice",
+                    "details": "planned batch"
+                }
+            ]
+        });
+
+        let parsed = parse_merge_train_status_json(&rich_json).unwrap_or_else(|| unreachable!());
+        assert_eq!(parsed.metrics.conflict_aware_reorders_total, 7);
+        assert_eq!(
+            parsed.active_batch.as_ref().map(|b| b.conflict_iterations),
+            Some(2)
+        );
+        assert!(matches!(
+            parsed.bisect.as_ref().map(|b| &b.phase),
+            Some(MergeTrainBisectPhaseView::PairProbeSecond {
+                first_landed_sha,
+                ..
+            }) if first_landed_sha == "e4d1c2b3a4f50000"
+        ));
+        assert_eq!(parsed.bisect.as_ref().map(|b| b.deferred.len()), Some(1));
+        assert_eq!(
+            parsed.policy.as_ref().map(|p| p.allowlist_rules.len()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed
+                .next_batch_preview
+                .as_ref()
+                .and_then(|p| p.barrier_pr),
+            Some(407)
+        );
+        assert_eq!(parsed.recent_events.len(), 1);
+        assert_eq!(format_merge_queue_sidebar_badge(Some(&parsed)), "BISECT");
+
+        // Unified projection includes active_batch (401) + bisect (398, 399) + deferred (400) + queued (406, 407).
+        let rows = project_merge_queue_rows(&parsed);
+        assert_eq!(rows.len(), 6);
+        let pr401 = rows
+            .iter()
+            .find(|r| r.entry.pr_number == 401)
+            .unwrap_or_else(|| unreachable!());
+        assert!(pr401.will_unwind_on_eject);
+        assert_eq!(pr401.kind, MergeQueueRowKind::Bisecting);
+        let pr400 = rows
+            .iter()
+            .find(|r| r.entry.pr_number == 400)
+            .unwrap_or_else(|| unreachable!());
+        assert!(pr400.will_unwind_on_eject);
+        assert_eq!(pr400.kind, MergeQueueRowKind::Deferred);
+        let pr407 = rows
+            .iter()
+            .find(|r| r.entry.pr_number == 407)
+            .unwrap_or_else(|| unreachable!());
+        assert!(!pr407.will_unwind_on_eject);
+        assert!(pr407.is_barrier);
+        assert_eq!(pr407.kind, MergeQueueRowKind::Barrier);
+        assert_eq!(pr407.entry.fifo_skips, 3);
+
+        // Path overlap & mechanical allowlist classification.
+        let allowlist = &parsed
+            .policy
+            .as_ref()
+            .unwrap_or_else(|| unreachable!())
+            .allowlist_rules;
+        let path_info =
+            classify_pr_touched_paths(407, &pr407.entry.touched_paths, &rows, allowlist);
+        assert_eq!(path_info.len(), 3);
+        let api_info = path_info.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(api_info.autofix_regenerator, None);
+        assert_eq!(api_info.overlapping_prs, vec![401, 406]);
+        let lock_info = path_info.get(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(lock_info.autofix_regenerator.as_deref(), Some("cargo-lock"));
+        assert!(lock_info.overlapping_prs.is_empty());
+        let yaml_info = path_info.get(2).unwrap_or_else(|| unreachable!());
+        assert_eq!(yaml_info.autofix_regenerator.as_deref(), Some("yaml-lock"));
+        let pr406 = rows
+            .iter()
+            .find(|r| r.entry.pr_number == 406)
+            .unwrap_or_else(|| unreachable!());
+        let pr406_paths =
+            classify_pr_touched_paths(406, &pr406.entry.touched_paths, &rows, allowlist);
+        assert_eq!(
+            pr406_paths
+                .get(2)
+                .and_then(|i| i.autofix_regenerator.as_deref()),
+            Some("codegen")
+        );
+
+        // Backward-compatible legacy JSON without policy / next_batch_preview / recent_events / touched_paths / fifo_skips.
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "repository": "onixresearch/kiln",
+            "target_branch": "dev",
+            "paused": false,
+            "active_batch": {
+                "batch_id": "mtb-legacy",
+                "entries": [{ "pr_number": 501, "head_sha": "abcdef12", "author": "alice" }]
+            },
+            "queue": [],
+            "metrics": { "landed_total": 3 }
+        });
+        let legacy = parse_merge_train_status_json(&legacy_json).unwrap_or_else(|| unreachable!());
+        assert!(legacy.policy.is_none());
+        assert!(legacy.next_batch_preview.is_none());
+        assert!(legacy.recent_events.is_empty());
+        // Unified rows MUST NOT be empty when active_batch has PRs even if queue is empty!
+        let legacy_rows = project_merge_queue_rows(&legacy);
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows.first().map(|r| r.entry.pr_number), Some(501));
+        assert_eq!(format_merge_queue_sidebar_badge(Some(&legacy)), "1+0");
+
+        // Embedded merge_train inside /v1/snapshot JSON parses cleanly.
+        let snap_raw = serde_json::json!({
+            "machines": [],
+            "claims": [],
+            "work": [],
+            "attempts": [],
+            "merge_train": rich_json,
+        })
+        .to_string();
+        let snap = parse_snapshot_json(&snap_raw, 25_000_000).unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            snap.merge_train
+                .as_ref()
+                .map(|m| m.metrics.conflict_aware_reorders_total),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn green_freshness_thresholds_actor_resolution_and_merge_train_validators() {
+        let now_ms = 28_800_000; // 8h
+        let window = DEFAULT_MERGE_TRAIN_GREEN_WINDOW_MS;
+
+        // 5h remaining -> Success
+        let fresh = compute_green_freshness(now_ms - 3 * 3_600_000, now_ms, window);
+        assert_eq!(fresh.tone, SignalTone::Success);
+        assert!(!fresh.expired);
+        assert!(fresh.bar_pct < 75.0);
+
+        // 1h remaining (<2h) -> Warning
+        let warn = compute_green_freshness(now_ms - 7 * 3_600_000, now_ms, window);
+        assert_eq!(warn.tone, SignalTone::Warning);
+        assert!(!warn.expired);
+        assert!(warn.bar_pct >= 75.0 && warn.bar_pct < 90.0);
+
+        // 15m remaining (<30m) -> Danger
+        let danger = compute_green_freshness(now_ms - (8 * 3_600_000 - 900_000), now_ms, window);
+        assert_eq!(danger.tone, SignalTone::Danger);
+        assert!(!danger.expired);
+        assert!(danger.bar_pct >= 90.0);
+
+        // Expired (0 or past 8h) -> Danger + expired
+        let stale = compute_green_freshness(0, now_ms, window);
+        assert_eq!(stale.tone, SignalTone::Danger);
+        assert!(stale.expired);
+
+        // Actor resolution from whoami (no hardcoded user).
+        assert_eq!(resolve_actor_label(None), None);
+        let whoami = CallerWhoamiDto {
+            principal: "alice-operator".to_owned(),
+            machine: "aspen3".to_owned(),
+            user_login: Some("alice".to_owned()),
+            token_id: Some("tok-1".to_owned()),
+            role: TokenRole::Admin,
+            allowed_repos: vec!["*".to_owned()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: true,
+            can_control_panes: true,
+            is_admin: true,
+        };
+        assert_eq!(
+            resolve_actor_label(Some(&whoami)).as_deref(),
+            Some("alice-operator")
+        );
+
+        // Tier-3 dequeue reason & dev-only enqueue guard.
+        assert!(normalize_merge_train_dequeue_reason("   ").is_err());
+        assert_eq!(
+            normalize_merge_train_dequeue_reason("  flaky test  ")
+                .ok()
+                .as_deref(),
+            Some("flaky test")
+        );
+        assert_eq!(
+            build_merge_train_flush_request(Some("alice-operator"))
+                .actor
+                .as_deref(),
+            Some("alice-operator")
+        );
+        assert!(build_merge_train_reorder_payload(407, 1, Some("alice")).is_ok());
+        assert!(build_merge_train_reorder_payload(407, 0, Some("alice")).is_err());
+
+        let mut form = MergeTrainEnqueueForm {
+            pr_number: "412".to_owned(),
+            repository: "onixresearch/kiln".to_owned(),
+            target_branch: "main".to_owned(),
+            head_sha: "deadbeef1234".to_owned(),
+            change_id: String::new(),
+            author: "alice".to_owned(),
+            reviewed: true,
+            touched_paths: "src/lib.rs, Cargo.lock".to_owned(),
+        };
+        // Forbidden main branch rejected.
+        assert!(
+            validate_merge_train_enqueue_form(&form, Some("alice".to_owned()), 10_000).is_err()
+        );
+        form.target_branch = "dev".to_owned();
+        let ok_mut = validate_merge_train_enqueue_form(&form, Some("alice".to_owned()), 10_000)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(matches!(
+            ok_mut,
+            PendingMutation::MergeTrainEnqueue {
+                pr_number: 412,
+                ref touched_paths,
+                ..
+            } if touched_paths == &vec!["src/lib.rs".to_owned(), "Cargo.lock".to_owned()]
+        ));
     }
 }

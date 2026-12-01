@@ -544,6 +544,31 @@ pub fn ghost_button_style(p: KilnPalette) -> impl Fn(&Theme, button::Status) -> 
     }
 }
 
+/// Flat square table-row selector (`selected` highlights `--accent` with 1px `--frame` border).
+pub fn row_select_button_style(
+    p: KilnPalette,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, border_color) = if selected {
+            (Some(Background::Color(p.accent)), p.frame)
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    (Some(Background::Color(p.list_hover)), p.border)
+                }
+                _ => (None, Color::TRANSPARENT),
+            }
+        };
+        button::Style {
+            background: bg,
+            text_color: p.foreground,
+            border: square_border(border_color, if selected { 1.0 } else { 0.0 }),
+            ..Default::default()
+        }
+    }
+}
+
 /// Pitch-black sidebar navigation item (`active` highlights `#141414` + `#f0f0f0`).
 pub fn sidebar_nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {

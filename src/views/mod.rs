@@ -9,6 +9,7 @@ pub mod claims;
 pub mod editor;
 pub mod egglog;
 pub mod machines;
+pub mod merge_queue;
 pub mod panes;
 pub mod work;
 
@@ -65,6 +66,7 @@ pub(crate) fn render_active_view(app: &CockpitApp, p: KilnPalette) -> Element<'_
         CockpitTab::Machines => app.view_machines(p),
         CockpitTab::Claims => app.view_claims(p),
         CockpitTab::Work => app.view_work(p),
+        CockpitTab::MergeQueue => app.view_merge_queue(p),
         CockpitTab::Panes => app.view_panes(p),
         CockpitTab::Cairn => app.view_cairn(p),
         CockpitTab::Editor => app.view_editor(p),
@@ -238,30 +240,6 @@ pub(crate) fn metric_cell<'a, M: 'a>(
         .spacing(4),
     )
     .padding([9, 14])
-    .width(Length::FillPortion(1))
-    .into()
-}
-
-pub(crate) fn merge_train_metric_pill<'a, M: 'a>(
-    p: KilnPalette,
-    label: &'a str,
-    value: String,
-    value_color: Color,
-) -> Element<'a, M> {
-    container(
-        row![
-            text(label)
-                .font(FONT_MONO)
-                .size(10)
-                .color(p.muted_foreground),
-            horizontal_space(),
-            text(value).font(FONT_MONO_BOLD).size(14).color(value_color),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .padding([8, 14])
     .width(Length::FillPortion(1))
     .into()
 }

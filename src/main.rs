@@ -40,20 +40,22 @@ use crate::core::{
     DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE,
     DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
     DeltaApplyOutcome, FetchOutcome, GaugeAnimator, HC_ALL_CONNECTION_ID, HcConnectionRegisterForm,
-    HerdrPaneMeta, LivePolicyView, PaneRow, PendingMutation, ProjectEnrollForm, RemediationPreview,
-    SAMPLE_EGGLOG_WORKFLOW, SlurmSubmitForm, TARGET_FRAME_SECS, WorkAdmitForm, WorkSortMode,
-    WorkStatusFilter, abbreviate_id, active_attempt_count, active_claim_sessions,
-    apply_watch_batch, build_compute_scale_payload, build_hc_connection_register_request,
+    HerdrPaneMeta, LivePolicyView, MergeQueueFilter, MergeTrainEnqueueForm, PaneRow,
+    PendingMutation, ProjectEnrollForm, RemediationPreview, SAMPLE_EGGLOG_WORKFLOW,
+    SlurmSubmitForm, TARGET_FRAME_SECS, WorkAdmitForm, WorkSortMode, WorkStatusFilter,
+    abbreviate_id, active_attempt_count, active_claim_sessions, apply_watch_batch,
+    build_compute_scale_payload, build_hc_connection_register_request,
     build_hc_connection_remove_request, build_presence_heartbeat_request,
     build_renew_session_request, build_slurm_submit_request, check_freshness,
     compute_provider_wire_str, default_compute_scale_provider, effective_hc_connections,
     find_hc_connection_profile, format_endpoint_label, format_hc_connection_header_badge,
-    format_plain_snapshot, format_whoami_badge, module_spec, normalize_attempt_prompt,
-    normalize_force_clear_reason, pane_meta_key, parse_cli_args, resolve_active_hc_connection,
-    resolve_launch_modules, resolve_module_config_path, should_auto_renew_pane_control,
-    slurm_mutation_allowed, summarize_cairn_stages, tab_label, validate_cairn_create_form,
-    validate_cairn_promote_inputs, validate_project_enroll_form, validate_work_admit_form,
-    verify_egglog_offline,
+    format_merge_queue_sidebar_badge, format_plain_snapshot, format_whoami_badge, module_spec,
+    normalize_attempt_prompt, normalize_force_clear_reason, normalize_merge_train_dequeue_reason,
+    pane_meta_key, parse_cli_args, project_merge_queue_rows, resolve_active_hc_connection,
+    resolve_actor_label, resolve_launch_modules, resolve_module_config_path,
+    should_auto_renew_pane_control, slurm_mutation_allowed, summarize_cairn_stages, tab_label,
+    validate_cairn_create_form, validate_cairn_promote_inputs, validate_merge_train_enqueue_form,
+    validate_project_enroll_form, validate_work_admit_form, verify_egglog_offline,
 };
 use crate::graph_editor::{
     CairnProjectSummary, EdgeId, EditorDomain, EditorNodeKind, ExportFormat, GraphEditorState,
@@ -135,7 +137,7 @@ fn main() -> iced::Result {
         println!(
             "usage: kiln-cockpit-gui [--url URL] [--once] [--view MODULE] [--modules CSV] [--enable-module MODULE] [--disable-module MODULE]\n\n\
              Minimal 60 FPS native iced desktop Steering Cockpit for Kiln Factory.\n\
-             Modules (default: machines,claims,work,panes,cairn,editor; optional: egglog).\n\
+             Modules (default: machines,claims,work,merge_queue,panes,cairn,editor; optional: egglog).\n\
              Env: KILN_COCKPIT_MODULES=<csv> | Config: $XDG_CONFIG_HOME/kiln-cockpit/modules.json\n\
              Shortcuts: Ctrl+1..N tabs, Ctrl+Tab cycle, Ctrl+M modules, Ctrl+F filter, Ctrl+R refresh, Ctrl+D theme, Esc cancel."
         );
@@ -219,6 +221,14 @@ pub(crate) struct CockpitApp {
     pub(crate) work_admit_form: WorkAdmitForm,
     pub(crate) work_inspected_key: Option<String>,
     pub(crate) work_show_all: bool,
+    pub(crate) mq_filter: MergeQueueFilter,
+    pub(crate) mq_selected_pr: Option<u64>,
+    pub(crate) mq_pause_reason: String,
+    pub(crate) mq_show_enqueue_form: bool,
+    pub(crate) mq_enqueue_form: MergeTrainEnqueueForm,
+    pub(crate) mq_reorder_pos_input: String,
+    pub(crate) mq_eject_reason: String,
+    pub(crate) mq_eject_confirm_open: bool,
     pub(crate) remediation_preview: Option<RemediationPreview>,
     pub(crate) live_policy: Option<LivePolicyView>,
     pub(crate) compute_scale_provider: AutoscaleProviderKind,
@@ -337,6 +347,25 @@ pub(crate) enum Message {
     SubmitWorkAdmit,
     ToggleInspectWork(String),
     ToggleWorkShowAll,
+    SetMergeQueueFilter(MergeQueueFilter),
+    SelectMergeQueuePr(Option<u64>),
+    MergeQueuePauseReasonChanged(String),
+    ToggleMergeQueueEnqueueForm,
+    MergeQueueEnqueuePrChanged(String),
+    MergeQueueEnqueueRepoChanged(String),
+    MergeQueueEnqueueBranchChanged(String),
+    MergeQueueEnqueueShaChanged(String),
+    MergeQueueEnqueueChangeIdChanged(String),
+    MergeQueueEnqueueAuthorChanged(String),
+    MergeQueueEnqueuePathsChanged(String),
+    ToggleMergeQueueEnqueueReviewed,
+    SubmitMergeQueueEnqueue,
+    MergeQueueReorderPosChanged(String),
+    SubmitMergeQueueReorder(u64),
+    MergeQueueEjectReasonChanged(String),
+    OpenMergeQueueEjectConfirm(u64),
+    CloseMergeQueueEjectConfirm,
+    SubmitMergeQueueEject(u64),
     ToggleProjectEnrollForm,
     ProjectEnrollRepoChanged(String),
     ProjectEnrollSlugChanged(String),
@@ -467,6 +496,14 @@ impl CockpitApp {
             work_admit_form: WorkAdmitForm::default(),
             work_inspected_key: None,
             work_show_all: false,
+            mq_filter: MergeQueueFilter::All,
+            mq_selected_pr: None,
+            mq_pause_reason: String::new(),
+            mq_show_enqueue_form: false,
+            mq_enqueue_form: MergeTrainEnqueueForm::default(),
+            mq_reorder_pos_input: String::new(),
+            mq_eject_reason: String::new(),
+            mq_eject_confirm_open: false,
             remediation_preview: None,
             live_policy: None,
             compute_scale_provider: default_compute_scale_provider(),
@@ -567,6 +604,10 @@ impl CockpitApp {
 
     pub(crate) fn caller_permissions(&self) -> CallerPermissions {
         CallerPermissions::from_whoami(self.snapshot.whoami.as_ref())
+    }
+
+    pub(crate) fn active_actor_label(&self) -> Option<String> {
+        resolve_actor_label(self.snapshot.whoami.as_ref())
     }
 
     fn presence_heartbeat_task(&self) -> Task<Message> {
@@ -908,7 +949,7 @@ impl CockpitApp {
                     && let Key::Character(ref ch) = key
                 {
                     match ch.as_str() {
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" => {
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
                             if let Ok(idx) = ch.parse::<usize>()
                                 && let Some(target) = self.modules.tab_for_hotkey(idx)
                             {
@@ -1129,6 +1170,26 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RequestMutation(mutation) => {
+                if matches!(
+                    mutation,
+                    PendingMutation::MergeTrainPause { .. }
+                        | PendingMutation::MergeTrainDequeue { .. }
+                        | PendingMutation::MergeTrainFlush { .. }
+                        | PendingMutation::MergeTrainReorder { .. }
+                        | PendingMutation::MergeTrainEnqueue { .. }
+                ) && !self.caller_permissions().can_mutate_work
+                {
+                    self.notice = Some(
+                        "Read-only token: merge train mutations require operator role.".to_owned(),
+                    );
+                    return Task::none();
+                }
+                if let PendingMutation::MergeTrainDequeue { reason, .. } = &mutation
+                    && let Err(err) = normalize_merge_train_dequeue_reason(reason)
+                {
+                    self.notice = Some(err);
+                    return Task::none();
+                }
                 if let PendingMutation::ForceClearFinalizer { reason, .. } = &mutation
                     && let Err(err) = normalize_force_clear_reason(reason)
                 {
@@ -1199,6 +1260,17 @@ impl CockpitApp {
                             && let Some((_, _, archived)) = &mut self.cairn_inspected
                         {
                             *archived = true;
+                        }
+                        if outcome.message.starts_with("Enqueued PR #") {
+                            self.mq_show_enqueue_form = false;
+                            self.mq_enqueue_form = MergeTrainEnqueueForm::default();
+                        }
+                        if outcome.message.starts_with("Dequeued PR #") {
+                            self.mq_eject_confirm_open = false;
+                            self.mq_eject_reason.clear();
+                        }
+                        if outcome.message == "Merge train paused." {
+                            self.mq_pause_reason.clear();
                         }
                         self.loading = true;
                         let url = self.url.clone();
@@ -2798,6 +2870,184 @@ impl CockpitApp {
                 self.egglog_output = None;
                 Task::none()
             }
+            Message::SetMergeQueueFilter(filter) => {
+                self.mq_filter = filter;
+                Task::none()
+            }
+            Message::SelectMergeQueuePr(pr) => {
+                if self.mq_selected_pr != pr {
+                    self.mq_selected_pr = pr;
+                    self.mq_eject_confirm_open = false;
+                    self.mq_eject_reason.clear();
+                    self.mq_reorder_pos_input.clear();
+                }
+                Task::none()
+            }
+            Message::MergeQueuePauseReasonChanged(val) => {
+                self.mq_pause_reason = val;
+                Task::none()
+            }
+            Message::ToggleMergeQueueEnqueueForm => {
+                self.mq_show_enqueue_form = !self.mq_show_enqueue_form;
+                if self.mq_show_enqueue_form {
+                    if self.mq_enqueue_form.repository.is_empty()
+                        && let Some(repo) = self
+                            .snapshot
+                            .merge_train
+                            .as_ref()
+                            .and_then(|mt| mt.repository.clone())
+                    {
+                        self.mq_enqueue_form.repository = repo;
+                    }
+                    if let Some(mt) = &self.snapshot.merge_train
+                        && !mt.target_branch.is_empty()
+                    {
+                        self.mq_enqueue_form.target_branch = mt.target_branch.clone();
+                    }
+                    if self.mq_enqueue_form.author.is_empty()
+                        && let Some(actor) = self.active_actor_label()
+                    {
+                        self.mq_enqueue_form.author = actor;
+                    }
+                }
+                Task::none()
+            }
+            Message::MergeQueueEnqueuePrChanged(val) => {
+                self.mq_enqueue_form.pr_number = val;
+                Task::none()
+            }
+            Message::MergeQueueEnqueueRepoChanged(val) => {
+                self.mq_enqueue_form.repository = val;
+                Task::none()
+            }
+            Message::MergeQueueEnqueueBranchChanged(val) => {
+                self.mq_enqueue_form.target_branch = val;
+                Task::none()
+            }
+            Message::MergeQueueEnqueueShaChanged(val) => {
+                self.mq_enqueue_form.head_sha = val;
+                Task::none()
+            }
+            Message::MergeQueueEnqueueChangeIdChanged(val) => {
+                self.mq_enqueue_form.change_id = val;
+                Task::none()
+            }
+            Message::MergeQueueEnqueueAuthorChanged(val) => {
+                self.mq_enqueue_form.author = val;
+                Task::none()
+            }
+            Message::MergeQueueEnqueuePathsChanged(val) => {
+                self.mq_enqueue_form.touched_paths = val;
+                Task::none()
+            }
+            Message::ToggleMergeQueueEnqueueReviewed => {
+                self.mq_enqueue_form.reviewed = !self.mq_enqueue_form.reviewed;
+                Task::none()
+            }
+            Message::SubmitMergeQueueEnqueue => {
+                if !self.caller_permissions().can_mutate_work {
+                    self.notice =
+                        Some("Read-only token: enqueue requires operator role.".to_owned());
+                    return Task::none();
+                }
+                match validate_merge_train_enqueue_form(
+                    &self.mq_enqueue_form,
+                    self.active_actor_label(),
+                    client::unix_now_ms(),
+                ) {
+                    Ok(mutation) => self.update(Message::RequestMutation(mutation)),
+                    Err(err) => {
+                        self.notice = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::MergeQueueReorderPosChanged(val) => {
+                self.mq_reorder_pos_input = val;
+                Task::none()
+            }
+            Message::SubmitMergeQueueReorder(pr_number) => {
+                if !self.caller_permissions().can_mutate_work {
+                    self.notice =
+                        Some("Read-only token: reorder requires operator role.".to_owned());
+                    return Task::none();
+                }
+                let parsed = self.mq_reorder_pos_input.trim().parse::<usize>();
+                let queue_len = self
+                    .snapshot
+                    .merge_train
+                    .as_ref()
+                    .map_or(0, |mt| mt.queue.len());
+                match parsed {
+                    Ok(pos) if pos >= 1 && (queue_len == 0 || pos <= queue_len) => {
+                        let actor = self.active_actor_label();
+                        self.mq_reorder_pos_input.clear();
+                        self.update(Message::RequestMutation(
+                            PendingMutation::MergeTrainReorder {
+                                pr_number,
+                                new_position: pos,
+                                actor,
+                            },
+                        ))
+                    }
+                    _ => {
+                        self.notice = Some(format!(
+                            "Enter a valid queue position between 1 and {}.",
+                            queue_len.max(1)
+                        ));
+                        Task::none()
+                    }
+                }
+            }
+            Message::MergeQueueEjectReasonChanged(val) => {
+                self.mq_eject_reason = val;
+                Task::none()
+            }
+            Message::OpenMergeQueueEjectConfirm(pr_number) => {
+                self.mq_selected_pr = Some(pr_number);
+                self.mq_eject_confirm_open = true;
+                Task::none()
+            }
+            Message::CloseMergeQueueEjectConfirm => {
+                self.mq_eject_confirm_open = false;
+                self.mq_eject_reason.clear();
+                Task::none()
+            }
+            Message::SubmitMergeQueueEject(pr_number) => {
+                if !self.caller_permissions().can_mutate_work {
+                    self.notice = Some("Read-only token: eject requires operator role.".to_owned());
+                    return Task::none();
+                }
+                let reason = match normalize_merge_train_dequeue_reason(&self.mq_eject_reason) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.notice = Some(err);
+                        return Task::none();
+                    }
+                };
+                let (cancels_in_flight, active_batch_id) = self
+                    .snapshot
+                    .merge_train
+                    .as_ref()
+                    .and_then(|mt| {
+                        project_merge_queue_rows(mt)
+                            .into_iter()
+                            .find(|r| r.entry.pr_number == pr_number)
+                    })
+                    .map_or((false, None), |row| {
+                        (row.will_unwind_on_eject, row.batch_id)
+                    });
+                let actor = self.active_actor_label();
+                self.update(Message::RequestMutation(
+                    PendingMutation::MergeTrainDequeue {
+                        pr_number,
+                        reason,
+                        actor,
+                        cancels_in_flight,
+                        active_batch_id,
+                    },
+                ))
+            }
         }
     }
 
@@ -2860,6 +3110,9 @@ impl CockpitApp {
                             self.snapshot.approvals.len()
                         )
                     }
+                }
+                CockpitTab::MergeQueue => {
+                    format_merge_queue_sidebar_badge(self.snapshot.merge_train.as_ref())
                 }
                 CockpitTab::Panes => {
                     format!("{active_attempts}/{}", self.snapshot.panes.len())

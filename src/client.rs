@@ -27,12 +27,13 @@ use crate::core::{
     build_cairn_depend_request, build_cairn_detail_subpath, build_cairn_promote_request,
     build_cairn_validate_request, build_cancel_work_typed, build_compute_scale_payload,
     build_enroll_project_request_cas, build_force_clear_request, build_machine_windows_subpath,
-    build_merge_train_dequeue_request, build_merge_train_pause_request,
-    build_merge_train_resume_request, build_pane_capture_ansi_subpath_for_connection,
-    build_pane_capture_subpath_for_connection, build_pane_control_acquire_request,
-    build_pane_control_release_request, build_pane_control_subpath,
-    build_pane_stream_subpath_for_connection, build_promote_work_fleet_typed,
-    build_remove_project_request_cas, build_renew_session_request,
+    build_merge_train_dequeue_request, build_merge_train_enqueue_payload,
+    build_merge_train_flush_request, build_merge_train_pause_request,
+    build_merge_train_reorder_payload, build_merge_train_resume_request,
+    build_pane_capture_ansi_subpath_for_connection, build_pane_capture_subpath_for_connection,
+    build_pane_control_acquire_request, build_pane_control_release_request,
+    build_pane_control_subpath, build_pane_stream_subpath_for_connection,
+    build_promote_work_fleet_typed, build_remove_project_request_cas, build_renew_session_request,
     build_reprioritize_work_typed_cas, build_reset_work_budget_typed, build_slurm_cancel_request,
     build_window_interrupt_request_for_connection, build_window_keys_typed_for_connection,
     build_window_send_typed_for_connection, build_windows_list_subpath, classify_conflict_response,
@@ -779,14 +780,18 @@ fn fetch_approvals(
         .map(|val| parse_approvals_json(&val))
 }
 
-fn fetch_merge_train_status(
+fn fetch_merge_train_status_conditional(
     client: &ureq::Agent,
     base_url: &str,
     prefix: &str,
-) -> Option<MergeTrainStatusView> {
-    fetch_json(client, &format!("{base_url}{prefix}/merge-train/status"))
-        .ok()
-        .and_then(|val| parse_merge_train_status_json(&val))
+) -> Option<FetchOutcome<MergeTrainStatusView>> {
+    let url = format!("{base_url}{prefix}/merge-train/status");
+    match fetch_json_conditional(client, &url).ok()? {
+        FetchOutcome::NotModified => Some(FetchOutcome::NotModified),
+        FetchOutcome::Modified(val) => {
+            parse_merge_train_status_json(&val).map(FetchOutcome::Modified)
+        }
+    }
 }
 
 fn fetch_workload_identity(client: &ureq::Agent, base_url: &str) -> Option<WorkloadIdentityView> {
@@ -919,7 +924,11 @@ fn fetch_legacy_snapshot(
     let reconcile_plan = fetch_reconcile_plan(base_url).ok();
     let tokens = fetch_tokens(client, base_url, prefix).unwrap_or_default();
     let approvals = fetch_approvals(client, base_url, prefix).unwrap_or_default();
-    let merge_train = fetch_merge_train_status(client, base_url, prefix);
+    let merge_train = match fetch_merge_train_status_conditional(client, base_url, prefix) {
+        Some(FetchOutcome::Modified(mt)) => Some(mt),
+        Some(FetchOutcome::NotModified) => prev.and_then(|s| s.merge_train.clone()),
+        None => None,
+    };
     let workload_identity = fetch_workload_identity(client, base_url);
     let projects = match fetch_projects_conditional(client, base_url, prefix) {
         Some(FetchOutcome::Modified(p)) => p,
@@ -1114,6 +1123,13 @@ pub fn fetch_snapshot_cached_for_connection(
                 next.slurm_status = slurm_status;
                 changed = true;
             }
+            if let Some(FetchOutcome::Modified(merge_train)) =
+                fetch_merge_train_status_conditional(client, base_url, prefix)
+                && next.merge_train.as_ref() != Some(&merge_train)
+            {
+                next.merge_train = Some(merge_train);
+                changed = true;
+            }
 
             if changed {
                 FetchOutcome::Modified(next)
@@ -1173,8 +1189,14 @@ pub fn fetch_snapshot_cached_for_connection(
                 if let Some(approvals) = fetch_approvals(client, base_url, prefix) {
                     snap.approvals = approvals;
                 }
-                if let Some(merge_train) = fetch_merge_train_status(client, base_url, prefix) {
-                    snap.merge_train = Some(merge_train);
+                match fetch_merge_train_status_conditional(client, base_url, prefix) {
+                    Some(FetchOutcome::Modified(merge_train)) => {
+                        snap.merge_train = Some(merge_train);
+                    }
+                    Some(FetchOutcome::NotModified) if snap.merge_train.is_none() => {
+                        snap.merge_train = prev.and_then(|s| s.merge_train.clone());
+                    }
+                    Some(FetchOutcome::NotModified) | None => {}
                 }
                 snap.workload_identity = fetch_workload_identity(client, base_url);
                 match fetch_projects_conditional(client, base_url, prefix) {
@@ -1312,6 +1334,66 @@ pub fn force_clear_finalizer(
     post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
         "Force-cleared finalizer '{key}' on attempt {attempt_id}."
+    ))
+}
+
+/// Trigger `POST /v1/merge-train/flush` to force-plan the next speculative batch.
+pub fn flush_merge_train(base_url: &str, actor: Option<&str>) -> Result<String, MutationError> {
+    let req = build_merge_train_flush_request(actor);
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/merge-train/flush");
+    post_json(agent(), base_url, &url, &req)?;
+    Ok("Flushed merge train batch.".to_owned())
+}
+
+/// Trigger `POST /v1/merge-train/reorder` to move a queued PR to 1-based `new_position`.
+pub fn reorder_merge_train(
+    base_url: &str,
+    pr_number: u64,
+    new_position: usize,
+    actor: Option<&str>,
+) -> Result<String, MutationError> {
+    let payload = build_merge_train_reorder_payload(pr_number, new_position, actor)?;
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/merge-train/reorder");
+    post_json(agent(), base_url, &url, &payload)?;
+    Ok(format!(
+        "Moved PR #{pr_number} to merge queue position #{new_position}."
+    ))
+}
+
+/// Trigger `POST /v1/merge-train/enqueue` to admit a PR onto the merge train.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_merge_train(
+    base_url: &str,
+    pr_number: u64,
+    repository: &str,
+    target_branch: &str,
+    head_sha: &str,
+    change_id: Option<&str>,
+    author: &str,
+    reviewed: bool,
+    last_green_ms: Option<u64>,
+    touched_paths: &[String],
+    actor: Option<&str>,
+) -> Result<String, MutationError> {
+    let payload = build_merge_train_enqueue_payload(
+        pr_number,
+        repository,
+        target_branch,
+        head_sha,
+        change_id,
+        author,
+        reviewed,
+        last_green_ms,
+        touched_paths,
+        actor,
+    )?;
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/merge-train/enqueue");
+    post_json(agent(), base_url, &url, &payload)?;
+    Ok(format!(
+        "Enqueued PR #{pr_number} ({repository} -> {target_branch}) onto merge train."
     ))
 }
 
@@ -1618,32 +1700,82 @@ pub fn execute_mutation_for_connection(
                 ..MutationOutcome::text(message)
             });
         }
-        PendingMutation::MergeTrainPause { pause } => {
+        PendingMutation::MergeTrainPause {
+            pause,
+            reason,
+            actor,
+        } => {
             if *pause {
-                let req = build_merge_train_pause_request(
-                    Some("brittonr"),
-                    Some("paused from kiln-cockpit-gui"),
-                );
+                let effective_reason = reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(Some("paused from kiln-cockpit-gui"));
+                let req = build_merge_train_pause_request(actor.as_deref(), effective_reason);
                 let url = format!("{base_url}{prefix}/merge-train/pause");
                 post_json(client, base_url, &url, &req)?;
                 return Ok(MutationOutcome::text("Merge train paused.".to_owned()));
             }
-            let req = build_merge_train_resume_request(Some("brittonr"));
+            let req = build_merge_train_resume_request(actor.as_deref());
             let url = format!("{base_url}{prefix}/merge-train/resume");
             post_json(client, base_url, &url, &req)?;
             return Ok(MutationOutcome::text("Merge train resumed.".to_owned()));
         }
-        PendingMutation::MergeTrainDequeue { pr_number } => {
+        PendingMutation::MergeTrainDequeue {
+            pr_number,
+            reason,
+            actor,
+            ..
+        } => {
             let req = build_merge_train_dequeue_request(
                 *pr_number,
-                None,
-                Some("dequeued from kiln-cockpit-gui"),
+                actor.as_deref(),
+                Some(reason.as_str()),
             );
             let url = format!("{base_url}{prefix}/merge-train/dequeue");
             post_json(client, base_url, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Dequeued PR #{pr_number} from merge train."
             )));
+        }
+        PendingMutation::MergeTrainFlush { actor } => {
+            let msg = flush_merge_train(base_url, actor.as_deref())?;
+            return Ok(MutationOutcome::text(msg));
+        }
+        PendingMutation::MergeTrainReorder {
+            pr_number,
+            new_position,
+            actor,
+        } => {
+            let msg = reorder_merge_train(base_url, *pr_number, *new_position, actor.as_deref())?;
+            return Ok(MutationOutcome::text(msg));
+        }
+        PendingMutation::MergeTrainEnqueue {
+            pr_number,
+            repository,
+            target_branch,
+            head_sha,
+            change_id,
+            author,
+            reviewed,
+            last_green_ms,
+            touched_paths,
+            actor,
+        } => {
+            let msg = enqueue_merge_train(
+                base_url,
+                *pr_number,
+                repository,
+                target_branch,
+                head_sha,
+                change_id.as_deref(),
+                author,
+                *reviewed,
+                *last_green_ms,
+                touched_paths,
+                actor.as_deref(),
+            )?;
+            return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::AdmitWork {
             repository,
