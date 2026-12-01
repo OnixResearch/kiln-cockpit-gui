@@ -6,8 +6,9 @@ license = "MIT OR Apache-2.0"
 description = "Native iced desktop GUI Steering Cockpit for Kiln Factory"
 
 [dependencies]
+blake3 = { version = "1.8", default-features = false }
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "advanced", "canvas"] }
-kiln-fleet-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "6e85f443901ccd41cf329ba2c07ae854e927a9fc" }
+kiln-fleet-core = { path = "../kiln/crates/kiln-fleet-core" }
 kiln-rio-terminal = { git = "https://github.com/OnixResearch/kiln.git", rev = "6e85f443901ccd41cf329ba2c07ae854e927a9fc" }
 kiln-ui-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "6e85f443901ccd41cf329ba2c07ae854e927a9fc" }
 portable-pty = "0.8"

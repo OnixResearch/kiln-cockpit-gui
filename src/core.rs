@@ -6,17 +6,22 @@
 
 use std::collections::BTreeMap;
 
+use kiln_fleet_core::tokens::TokenRole;
+#[cfg(test)]
+use kiln_fleet_core::wire_types::TenantId;
 use kiln_fleet_core::wire_types::{
-    AttemptBudget, AttemptLifecycleState, CairnArchiveRequest, CairnArtifactKind,
-    CairnArtifactRequest, CairnChangeDetailDto, CairnChangeId, CairnChangeSummaryDto,
-    CairnCreateRequest, CairnDependAction, CairnDependRequest, CairnPromoteRequest, CairnStage,
-    CairnValidateRequest, CairnValidationResultDto, HexIdentity, MachineLabel,
-    MergeTrainDequeueRequest, MergeTrainMetricsDto, MergeTrainPauseRequest,
-    MergeTrainQueuedEntryDto, MergeTrainResumeRequest, MergeTrainStatusDto, PaneHandle,
-    ProjectEnrollRequest, ProjectMode, ProjectRecordDto, ProjectRemoveRequest, ProjectSource,
-    RepoSlug, WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane, WorkAdmitRequest,
-    WorkCancelRequest, WorkPriority, WorkPriorityRequest, WorkPromoteFleetRequest,
-    WorkResetBudgetRequest,
+    AttemptBudget, AttemptLifecycleState, BulkWindowsResponse, CairnArchiveRequest,
+    CairnArtifactKind, CairnArtifactRequest, CairnChangeDetailDto, CairnChangeId,
+    CairnChangeSummaryDto, CairnCreateRequest, CairnDependAction, CairnDependRequest,
+    CairnPromoteRequest, CairnStage, CairnValidateRequest, CairnValidationResultDto,
+    CallerWhoamiDto, FairnessStatusDto, HexIdentity, MachineLabel, MergeTrainDequeueRequest,
+    MergeTrainMetricsDto, MergeTrainPauseRequest, MergeTrainQueuedEntryDto,
+    MergeTrainResumeRequest, MergeTrainStatusDto, PaneControlAcquireRequest,
+    PaneControlReleaseRequest, PaneControlStateDto, PaneHandle, PresenceEntryDto,
+    PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode, ProjectRecordDto,
+    ProjectRemoveRequest, ProjectSource, RepoSlug, WindowSendKeysRequest, WindowSendTextRequest,
+    WireHerdrPane, WorkAdmitRequest, WorkCancelRequest, WorkPriority, WorkPriorityRequest,
+    WorkPromoteFleetRequest, WorkResetBudgetRequest,
 };
 use kiln_ui_core::fleet_snapshot;
 use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
@@ -539,6 +544,10 @@ pub struct WorkItemMeta {
     pub blocked_reasons: Vec<String>,
     #[serde(default)]
     pub has_server_budget: bool,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// View 3 Work Queue status filter pill selection.
@@ -689,9 +698,25 @@ pub struct CairnChangeDetailView {
     pub proposal: String,
     pub design: String,
     pub tasks: String,
+    pub proposal_blake3: Option<String>,
+    pub design_blake3: Option<String>,
+    pub tasks_blake3: Option<String>,
     pub task_items: Vec<CairnTaskItemView>,
     pub depends_on: Vec<String>,
     pub specs: Vec<String>,
+}
+
+impl CairnChangeDetailView {
+    /// Return the BLAKE3 digest captured when this detail was loaded for `tab`.
+    #[must_use]
+    pub fn artifact_blake3(&self, tab: CairnArtifactTab) -> Option<String> {
+        let digest = match tab {
+            CairnArtifactTab::Proposal => self.proposal_blake3.as_deref(),
+            CairnArtifactTab::Design => self.design_blake3.as_deref(),
+            CairnArtifactTab::Tasks => self.tasks_blake3.as_deref(),
+        };
+        digest.map(ToOwned::to_owned)
+    }
 }
 
 /// Gate validation result returned by `POST {prefix}/cairn/validate`.
@@ -845,6 +870,12 @@ pub struct CockpitSnapshot {
     pub projects: Vec<ProjectRecordView>,
     #[serde(default)]
     pub cairn_changes: Vec<CairnChangeSummaryView>,
+    #[serde(default)]
+    pub whoami: Option<CallerWhoamiDto>,
+    #[serde(default)]
+    pub fairness: Option<FairnessStatusDto>,
+    #[serde(default)]
+    pub presence: Vec<PresenceEntryDto>,
 }
 
 /// One typed watch delta frame parsed from `GET /v1/watch?since=<rv>`.
@@ -973,6 +1004,7 @@ pub enum PendingMutation {
         work_id: String,
         title: String,
         priority: u64,
+        expected_rv: Option<u64>,
     },
     ResetWorkBudget {
         work_id: String,
@@ -1008,10 +1040,12 @@ pub enum PendingMutation {
         project: String,
         checkout: Option<String>,
         mode: String,
+        expected_rv: Option<u64>,
     },
     RemoveProject {
         repository: String,
         cancel_queued_work: bool,
+        expected_rv: Option<u64>,
     },
     CairnCreate {
         repository: String,
@@ -1024,6 +1058,7 @@ pub enum PendingMutation {
         change_id: String,
         artifact: String,
         content: String,
+        expected_blake3: Option<String>,
     },
     CairnValidate {
         repository: String,
@@ -1248,6 +1283,7 @@ impl PendingMutation {
             Self::RemoveProject {
                 repository,
                 cancel_queued_work,
+                ..
             } => {
                 if *cancel_queued_work {
                     format!("REMOVE project '{repository}' and cancel its queued work?")
@@ -2776,7 +2812,21 @@ pub fn build_admit_work_request(
         permitted_paths,
         interactive,
         budget_attempts: AttemptBudget::new(budget_attempts)?,
+        tenant: None,
     })
+}
+
+/// Attach an optional validated [`TenantId`] to a [`WorkAdmitRequest`].
+#[cfg(test)]
+pub fn attach_tenant_to_work_request(
+    mut req: WorkAdmitRequest,
+    tenant: Option<&str>,
+) -> Result<WorkAdmitRequest, String> {
+    req.tenant = match tenant.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(TenantId::parse(raw)?),
+        None => None,
+    };
+    Ok(req)
 }
 
 /// Build the JSON payload for `POST /v1/work/admit` from [`WorkAdmitRequest`].
@@ -2802,17 +2852,31 @@ pub fn build_admit_work_payload(
     serialize_wire_request(&req)
 }
 
-/// Build `(subpath, WorkPriorityRequest)` for `POST /v1/work/{work_id}/priority`.
-pub fn build_reprioritize_work_typed(
+/// Build `(subpath, WorkPriorityRequest)` for `POST /v1/work/{work_id}/priority`
+/// with optional CAS `expected_rv`.
+pub fn build_reprioritize_work_typed_cas(
     work_id: &str,
     priority: u64,
+    expected_rv: Option<u64>,
 ) -> Result<(String, WorkPriorityRequest), String> {
     let id = validate_work_id(work_id)?;
     let priority = parse_work_priority_u64(priority)?;
     Ok((
         format!("/work/{id}/priority"),
-        WorkPriorityRequest { priority },
+        WorkPriorityRequest {
+            priority,
+            expected_rv,
+        },
     ))
+}
+
+/// Build `(subpath, WorkPriorityRequest)` for `POST /v1/work/{work_id}/priority`.
+#[cfg(test)]
+pub fn build_reprioritize_work_typed(
+    work_id: &str,
+    priority: u64,
+) -> Result<(String, WorkPriorityRequest), String> {
+    build_reprioritize_work_typed_cas(work_id, priority, None)
 }
 
 /// Build `(subpath, payload)` for `POST /v1/work/{work_id}/priority`.
@@ -3595,6 +3659,9 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         workload_identity: None,
         projects,
         cairn_changes,
+        whoami: None,
+        fairness: None,
+        presence: Vec::new(),
     })
 }
 
@@ -4925,6 +4992,12 @@ pub fn parse_work_meta_and_summary(
                         .collect()
                 })
                 .unwrap_or_default();
+            let tenant = non_empty_json_string(w.get("tenant"));
+            let owner = non_empty_json_string(
+                w.get("owner")
+                    .or_else(|| w.get("actor"))
+                    .or_else(|| w.get("admitted_by")),
+            );
             meta.entry(work_meta_key(repository, title))
                 .or_insert(WorkItemMeta {
                     identity,
@@ -4941,6 +5014,8 @@ pub fn parse_work_meta_and_summary(
                     source_kind,
                     blocked_reasons,
                     has_server_budget,
+                    tenant,
+                    owner,
                 });
         }
     }
@@ -5818,6 +5893,12 @@ pub fn parse_cairn_detail_json(value: &Value) -> Option<CairnChangeDetailView> {
             .map(|s| clean_inline_text(&s))
             .filter(|s| !s.is_empty())
             .collect();
+        let proposal_blake3 = non_empty_json_string(value.get("proposal_blake3"))
+            .or_else(|| (!dto.proposal.is_empty()).then(|| compute_artifact_blake3(&dto.proposal)));
+        let design_blake3 = non_empty_json_string(value.get("design_blake3"))
+            .or_else(|| (!dto.design.is_empty()).then(|| compute_artifact_blake3(&dto.design)));
+        let tasks_blake3 = non_empty_json_string(value.get("tasks_blake3"))
+            .or_else(|| (!dto.tasks.is_empty()).then(|| compute_artifact_blake3(&dto.tasks)));
         return Some(CairnChangeDetailView {
             repository,
             change_id,
@@ -5826,6 +5907,9 @@ pub fn parse_cairn_detail_json(value: &Value) -> Option<CairnChangeDetailView> {
             proposal: dto.proposal,
             design: dto.design,
             tasks: dto.tasks,
+            proposal_blake3,
+            design_blake3,
+            tasks_blake3,
             task_items,
             depends_on,
             specs,
@@ -5900,6 +5984,12 @@ pub fn parse_cairn_detail_json(value: &Value) -> Option<CairnChangeDetailView> {
         .unwrap_or_default();
     let depends_on = clean_string_list(obj.get("depends_on").and_then(Value::as_array));
     let specs = clean_string_list(obj.get("specs").and_then(Value::as_array));
+    let proposal_blake3 = non_empty_json_string(obj.get("proposal_blake3"))
+        .or_else(|| (!proposal.is_empty()).then(|| compute_artifact_blake3(&proposal)));
+    let design_blake3 = non_empty_json_string(obj.get("design_blake3"))
+        .or_else(|| (!design.is_empty()).then(|| compute_artifact_blake3(&design)));
+    let tasks_blake3 = non_empty_json_string(obj.get("tasks_blake3"))
+        .or_else(|| (!tasks.is_empty()).then(|| compute_artifact_blake3(&tasks)));
     let archived = archived || stage == "archived";
     Some(CairnChangeDetailView {
         repository,
@@ -5909,6 +5999,9 @@ pub fn parse_cairn_detail_json(value: &Value) -> Option<CairnChangeDetailView> {
         proposal,
         design,
         tasks,
+        proposal_blake3,
+        design_blake3,
+        tasks_blake3,
         task_items,
         depends_on,
         specs,
@@ -6209,6 +6302,7 @@ pub fn validate_project_enroll_form(form: &ProjectEnrollForm) -> Result<PendingM
         project,
         checkout,
         mode,
+        expected_rv: None,
     })
 }
 
@@ -6279,12 +6373,14 @@ pub fn validate_cairn_promote_inputs(
     })
 }
 
-/// Build validated typed [`ProjectEnrollRequest`] for `POST {prefix}/projects/enroll`.
-pub fn build_enroll_project_request(
+/// Build validated typed [`ProjectEnrollRequest`] for `POST {prefix}/projects/enroll`
+/// with optional CAS `expected_rv`.
+pub fn build_enroll_project_request_cas(
     repository: &str,
     project: &str,
     checkout: Option<&str>,
     mode: &str,
+    expected_rv: Option<u64>,
 ) -> Result<ProjectEnrollRequest, String> {
     let repo = validate_repo_slug(repository)?;
     let slug = validate_project_slug(project)?;
@@ -6295,7 +6391,19 @@ pub fn build_enroll_project_request(
         project: Some(slug),
         checkout: checkout_val,
         mode: mode_val,
+        expected_rv,
     })
+}
+
+/// Build validated typed [`ProjectEnrollRequest`] for `POST {prefix}/projects/enroll`.
+#[cfg(test)]
+pub fn build_enroll_project_request(
+    repository: &str,
+    project: &str,
+    checkout: Option<&str>,
+    mode: &str,
+) -> Result<ProjectEnrollRequest, String> {
+    build_enroll_project_request_cas(repository, project, checkout, mode, None)
 }
 
 /// Build validated JSON payload for `POST {prefix}/projects/enroll`.
@@ -6310,16 +6418,28 @@ pub fn build_enroll_project_payload(
     serialize_wire_request(&req)
 }
 
-/// Build validated typed [`ProjectRemoveRequest`] for `POST {prefix}/projects/remove`.
-pub fn build_remove_project_request(
+/// Build validated typed [`ProjectRemoveRequest`] for `POST {prefix}/projects/remove`
+/// with optional CAS `expected_rv`.
+pub fn build_remove_project_request_cas(
     repository: &str,
     cancel_queued_work: bool,
+    expected_rv: Option<u64>,
 ) -> Result<ProjectRemoveRequest, String> {
     let repo = validate_repo_slug(repository)?;
     Ok(ProjectRemoveRequest {
         repository: repo,
         cancel_queued_work,
+        expected_rv,
     })
+}
+
+/// Build validated typed [`ProjectRemoveRequest`] for `POST {prefix}/projects/remove`.
+#[cfg(test)]
+pub fn build_remove_project_request(
+    repository: &str,
+    cancel_queued_work: bool,
+) -> Result<ProjectRemoveRequest, String> {
+    build_remove_project_request_cas(repository, cancel_queued_work, None)
 }
 
 /// Build validated JSON payload for `POST {prefix}/projects/remove`.
@@ -6362,12 +6482,14 @@ pub fn build_cairn_create_request(
     })
 }
 
-/// Build validated typed [`CairnArtifactRequest`] for `POST {prefix}/cairn/artifact`.
-pub fn build_cairn_artifact_request(
+/// Build validated typed [`CairnArtifactRequest`] for `POST {prefix}/cairn/artifact`
+/// with optional CAS `expected_blake3`.
+pub fn build_cairn_artifact_request_cas(
     repository: &str,
     change_id: &str,
     artifact: &str,
     content: &str,
+    expected_blake3: Option<String>,
 ) -> Result<CairnArtifactRequest, String> {
     let repo = validate_repo_slug(repository)?;
     let cid = validate_cairn_change_id(change_id)?;
@@ -6383,12 +6505,27 @@ pub fn build_cairn_artifact_request(
             "Artifact content exceeds {MAX_CAIRN_ARTIFACT_BYTES} bytes."
         ));
     }
+    let cleaned_blake3 = expected_blake3
+        .map(|s| clean_inline_text(&s))
+        .filter(|s| !s.is_empty());
     Ok(CairnArtifactRequest {
         repository: repo,
         change_id: cid,
         artifact: art,
         content: content.to_owned(),
+        expected_blake3: cleaned_blake3,
     })
+}
+
+/// Build validated typed [`CairnArtifactRequest`] for `POST {prefix}/cairn/artifact`.
+#[cfg(test)]
+pub fn build_cairn_artifact_request(
+    repository: &str,
+    change_id: &str,
+    artifact: &str,
+    content: &str,
+) -> Result<CairnArtifactRequest, String> {
+    build_cairn_artifact_request_cas(repository, change_id, artifact, content, None)
 }
 
 /// Build validated JSON payload for `POST {prefix}/cairn/artifact`.
@@ -6557,6 +6694,1010 @@ pub fn build_cairn_archive_payload(
 ) -> Result<Value, String> {
     let req = build_cairn_archive_request(repository, change_id, reason)?;
     serialize_wire_request(&req)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-user identity, ETag/304 cache, bulk windows, floor control, presence,
+// brokered SSE stream decoding, CAS 409 conflict classification & DRF fairness
+// ---------------------------------------------------------------------------
+
+/// Maximum URL entries retained inside [`EtagCache`] before oldest-key eviction.
+pub const MAX_ETAG_CACHE_ENTRIES: usize = 128;
+/// Default scrollback history lines requested on `GET /v1/machines/{m}/windows/{p}/stream`.
+pub const DEFAULT_STREAM_HISTORY_LINES: u16 = 500;
+/// Maximum scrollback history lines accepted on `GET /v1/machines/{m}/windows/{p}/stream`.
+pub const MAX_STREAM_HISTORY_LINES: u16 = 5_000;
+/// Maximum base64 bytes accepted in a single SSE terminal stream chunk (256 KiB).
+pub const MAX_STREAM_CHUNK_B64_BYTES: usize = 262_144;
+
+const _: () = {
+    assert!(MAX_ETAG_CACHE_ENTRIES > 0);
+    assert!(DEFAULT_STREAM_HISTORY_LINES <= MAX_STREAM_HISTORY_LINES);
+};
+
+/// Result of a conditional HTTP GET using `If-None-Match` / `ETag`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FetchOutcome<T> {
+    /// Server returned `200 OK` with fresh payload.
+    Modified(T),
+    /// Server returned `304 Not Modified`; caller keeps existing cached state.
+    NotModified,
+}
+
+impl<T> FetchOutcome<T> {
+    /// Returns `true` when the server responded with `304 Not Modified`.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn is_not_modified(&self) -> bool {
+        matches!(self, Self::NotModified)
+    }
+
+    /// Consume and return the fresh payload when modified, or `None` on `304`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn into_modified(self) -> Option<T> {
+        match self {
+            Self::Modified(v) => Some(v),
+            Self::NotModified => None,
+        }
+    }
+
+    /// Transform the modified payload while preserving [`FetchOutcome::NotModified`].
+    #[must_use]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> FetchOutcome<U> {
+        match self {
+            Self::Modified(v) => FetchOutcome::Modified(f(v)),
+            Self::NotModified => FetchOutcome::NotModified,
+        }
+    }
+}
+
+/// Pure bounded `ETag` cache keyed by exact request URL for `If-None-Match` conditional GETs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EtagCache {
+    entries: BTreeMap<String, String>,
+}
+
+impl EtagCache {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, url: &str) -> Option<&str> {
+        self.entries.get(url).map(String::as_str)
+    }
+
+    /// Record a sanitized non-empty ETag for `url`, evicting the lexicographically first key
+    /// if the cache reaches [`MAX_ETAG_CACHE_ENTRIES`].
+    pub fn record(&mut self, url: impl Into<String>, etag: &str) {
+        let cleaned = etag.trim();
+        if cleaned.is_empty() || cleaned.bytes().any(|b| b.is_ascii_control()) {
+            return;
+        }
+        let key = url.into();
+        if key.is_empty() {
+            return;
+        }
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_ETAG_CACHE_ENTRIES
+            && let Some(first_key) = self.entries.keys().next().cloned()
+        {
+            self.entries.remove(&first_key);
+        }
+        self.entries.insert(key, cleaned.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn invalidate(&mut self, url: &str) {
+        self.entries.remove(url);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Effective UI write permissions derived from `GET /v1/whoami`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallerPermissions {
+    pub can_mutate_work: bool,
+    pub can_write_cairn: bool,
+    pub can_manage_projects: bool,
+    pub can_control_panes: bool,
+    pub is_admin: bool,
+}
+
+impl CallerPermissions {
+    /// Derive UI capability flags from an optional [`CallerWhoamiDto`].
+    ///
+    /// When `whoami` is `None` (e.g. talking to an older server without `/v1/whoami`),
+    /// defaults to permissive operator capabilities so legacy deployments stay usable.
+    #[must_use]
+    pub const fn from_whoami(whoami: Option<&CallerWhoamiDto>) -> Self {
+        match whoami {
+            Some(w) => Self {
+                can_mutate_work: w.can_mutate_work,
+                can_write_cairn: w.can_write_cairn,
+                can_manage_projects: w.can_manage_projects,
+                can_control_panes: w.can_control_panes,
+                is_admin: w.is_admin,
+            },
+            None => Self {
+                can_mutate_work: true,
+                can_write_cairn: true,
+                can_manage_projects: true,
+                can_control_panes: true,
+                is_admin: true,
+            },
+        }
+    }
+
+    /// Returns `true` when the caller has no write or pane-control privileges.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        !self.can_mutate_work
+            && !self.can_write_cairn
+            && !self.can_manage_projects
+            && !self.can_control_panes
+    }
+}
+
+/// Canonical uppercase role tag rendered in the cockpit header badge.
+#[must_use]
+pub const fn token_role_label(role: TokenRole) -> &'static str {
+    match role {
+        TokenRole::Admin => "ADMIN",
+        TokenRole::RepoWriter => "REPO_WRITER",
+        TokenRole::PrAuthor => "PR_AUTHOR",
+        TokenRole::ReadOnly => "READ_ONLY",
+    }
+}
+
+/// Format the top-header identity + role badge from [`CallerWhoamiDto`],
+/// e.g. `("alice@example.com · ADMIN", SignalTone::Info)` or `("READ_ONLY", SignalTone::Queued)`.
+#[must_use]
+pub fn format_whoami_badge(whoami: &CallerWhoamiDto) -> (String, SignalTone) {
+    let role_str = token_role_label(whoami.role);
+    let tone = match whoami.role {
+        TokenRole::Admin => SignalTone::Info,
+        TokenRole::RepoWriter => SignalTone::Success,
+        TokenRole::PrAuthor => SignalTone::Warning,
+        TokenRole::ReadOnly => SignalTone::Queued,
+    };
+    let identity = whoami
+        .user_login
+        .as_deref()
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let p = clean_inline_text(&whoami.principal);
+            (!p.is_empty()).then_some(p)
+        })
+        .or_else(|| {
+            let m = clean_inline_text(&whoami.machine);
+            (!m.is_empty()).then_some(m)
+        });
+    let label = match identity {
+        Some(user) => format!("{user} · {role_str}"),
+        None => role_str.to_owned(),
+    };
+    (label, tone)
+}
+
+/// Parse `GET /v1/whoami` JSON into a [`CallerWhoamiDto`].
+#[must_use]
+pub fn parse_whoami_json(value: &Value) -> Option<CallerWhoamiDto> {
+    serde_json::from_value::<CallerWhoamiDto>(value.clone()).ok()
+}
+
+/// Parse `GET /v1/windows` bulk response ([`BulkWindowsResponse`]) into normalized
+/// [`PaneRow`] and [`HerdrPaneMeta`] records across all fleet hosts in one pass.
+#[must_use]
+pub fn parse_bulk_windows_json(
+    value: &Value,
+) -> Option<(Vec<PaneRow>, BTreeMap<String, HerdrPaneMeta>)> {
+    value.get("hosts").and_then(Value::as_array)?;
+    let bulk = serde_json::from_value::<BulkWindowsResponse>(value.clone()).ok()?;
+    let mut panes = Vec::new();
+    let mut pane_meta = BTreeMap::new();
+    for host in bulk.hosts {
+        let machine = clean_inline_text(&host.machine);
+        if machine.is_empty() {
+            continue;
+        }
+        for w in host.windows {
+            let pane_id = clean_inline_text(&w.pane_id);
+            if pane_id.is_empty() {
+                continue;
+            }
+            let workspace_id = clean_inline_text(&w.workspace_id);
+            let tab_id = clean_inline_text(&w.tab_id);
+            let agent_status = clean_opt_string(w.agent_status);
+            let agent = clean_opt_string(w.agent);
+            let name = clean_opt_string(w.name);
+            let pane_label = clean_opt_string(w.pane_label);
+            let cwd = clean_opt_string(w.cwd);
+            let foreground_cwd = clean_opt_string(w.foreground_cwd);
+            let focused = w.focused.unwrap_or(false);
+            let seen = w.seen.unwrap_or_else(|| {
+                !agent_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("done"))
+            });
+            let terminal_title_stripped = clean_opt_string(w.terminal_title_stripped);
+            let terminal_id = clean_opt_string(w.terminal_id);
+            let scroll = w.scroll.map(|s| HerdrScrollMetrics {
+                offset_from_bottom: u64::from(s.offset_from_bottom),
+                max_offset_from_bottom: u64::from(s.max_offset_from_bottom),
+                viewport_rows: u64::from(s.viewport_rows),
+            });
+            let title = terminal_title_stripped
+                .clone()
+                .or_else(|| name.clone())
+                .or_else(|| pane_label.clone())
+                .unwrap_or_default();
+            let command = agent.clone().or_else(|| cwd.clone()).unwrap_or_default();
+
+            panes.push(PaneRow {
+                machine: machine.clone(),
+                pane_id: pane_id.clone(),
+                title,
+                command,
+                workspace_id: (!workspace_id.is_empty()).then_some(workspace_id.clone()),
+                tab_id: (!tab_id.is_empty()).then_some(tab_id.clone()),
+                agent_status: agent_status.clone(),
+                agent: agent.clone(),
+                pane_label: pane_label.clone(),
+                cwd: cwd.clone(),
+                focused,
+                seen: Some(seen),
+                terminal_title_stripped: terminal_title_stripped.clone(),
+                scroll_offset_from_bottom: w.scroll.map(|s| s.offset_from_bottom),
+                scroll_max_offset: w.scroll.map(|s| s.max_offset_from_bottom),
+                viewport_rows: w.scroll.map(|s| s.viewport_rows),
+            });
+
+            let meta = HerdrPaneMeta {
+                machine: machine.clone(),
+                pane_id: pane_id.clone(),
+                workspace_id,
+                tab_id,
+                agent_status,
+                agent,
+                name,
+                pane_label,
+                cwd,
+                foreground_cwd,
+                focused,
+                seen,
+                terminal_title: None,
+                terminal_title_stripped,
+                scroll,
+                revision: w.revision,
+                terminal_id,
+            };
+            pane_meta.insert(pane_meta_key(&meta.machine, &meta.pane_id), meta);
+        }
+    }
+    Some((panes, pane_meta))
+}
+
+/// Build validated relative subpath for `GET {prefix}/machines/{machine}/windows/{pane}/stream`.
+pub fn build_pane_stream_subpath(
+    machine: &str,
+    pane_id: &str,
+    history: u16,
+    observe: bool,
+) -> Result<String, String> {
+    let m = MachineLabel::parse(machine.trim())?;
+    let p = PaneHandle::parse(pane_id.trim())?;
+    let clamped_history = history.min(MAX_STREAM_HISTORY_LINES);
+    Ok(format!(
+        "/machines/{m}/windows/{p}/stream?history={clamped_history}&observe={observe}"
+    ))
+}
+
+/// Pure standard RFC 4648 base64 decoder (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`) with
+/// zero `unsafe` and zero slice indexing. Ignores ASCII whitespace.
+pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
+    if input.len() > MAX_STREAM_CHUNK_B64_BYTES {
+        return Err(format!(
+            "base64 payload exceeds {MAX_STREAM_CHUNK_B64_BYTES} bytes"
+        ));
+    }
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3));
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad_count = 0usize;
+    let mut seen_pad = false;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = if b == b'=' {
+            seen_pad = true;
+            pad_count = pad_count.saturating_add(1);
+            if pad_count > 2 {
+                return Err("invalid base64 padding".to_owned());
+            }
+            0u8
+        } else {
+            if seen_pad {
+                return Err("non-padding base64 character after '='".to_owned());
+            }
+            match b {
+                b'A'..=b'Z' => b.saturating_sub(b'A'),
+                b'a'..=b'z' => b.saturating_sub(b'a').saturating_add(26),
+                b'0'..=b'9' => b.saturating_sub(b'0').saturating_add(52),
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+            }
+        };
+        if let Some(slot) = quad.get_mut(qlen) {
+            *slot = val;
+        }
+        qlen = qlen.saturating_add(1);
+        if qlen == 4 {
+            let b0 = quad.first().copied().unwrap_or(0);
+            let b1 = quad.get(1).copied().unwrap_or(0);
+            let b2 = quad.get(2).copied().unwrap_or(0);
+            let b3 = quad.get(3).copied().unwrap_or(0);
+            out.push((b0 << 2) | (b1 >> 4));
+            if pad_count < 2 {
+                out.push((b1 << 4) | (b2 >> 2));
+            }
+            if pad_count == 0 {
+                out.push((b2 << 6) | b3);
+            }
+            qlen = 0;
+            pad_count = 0;
+        }
+    }
+
+    if qlen != 0 {
+        return Err("truncated base64 quantum".to_owned());
+    }
+    Ok(out)
+}
+
+/// Decoded SSE event from coordinator brokered PTY stream (`GET /v1/machines/{m}/windows/{p}/stream`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CoordinatorStreamEvent {
+    Chunk { seq: u64, bytes: Vec<u8> },
+    Fallback { reason: String },
+    Keepalive,
+}
+
+/// Decode one SSE `(event_name, data)` frame emitted by `PaneStreamBroker`.
+pub fn parse_coordinator_stream_event(
+    event_name: &str,
+    data: &str,
+) -> Result<CoordinatorStreamEvent, String> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return Ok(CoordinatorStreamEvent::Keepalive);
+    }
+    let event = event_name.trim();
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|err| format!("invalid SSE JSON: {err}"))?;
+    if event.eq_ignore_ascii_case("fallback") {
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "coordinator PTY stream unavailable".to_owned());
+        return Ok(CoordinatorStreamEvent::Fallback { reason });
+    }
+    if event.eq_ignore_ascii_case("keepalive") || event.eq_ignore_ascii_case("ping") {
+        return Ok(CoordinatorStreamEvent::Keepalive);
+    }
+    if let Some(b64) = val.get("data_b64").and_then(Value::as_str) {
+        let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let bytes = decode_base64_standard(b64)?;
+        return Ok(CoordinatorStreamEvent::Chunk { seq, bytes });
+    }
+    if let Some(reason) = val.get("reason").and_then(Value::as_str) {
+        return Ok(CoordinatorStreamEvent::Fallback {
+            reason: clean_inline_text(reason),
+        });
+    }
+    Err(format!("unrecognized coordinator stream event '{event}'"))
+}
+
+/// Build validated subpath for `GET {prefix}/machines/{machine}/windows/{pane}/control`.
+pub fn build_pane_control_subpath(machine: &str, pane_id: &str) -> Result<String, String> {
+    let m = MachineLabel::parse(machine.trim())?;
+    let p = PaneHandle::parse(pane_id.trim())?;
+    Ok(format!("/machines/{m}/windows/{p}/control"))
+}
+
+/// Build `(subpath, PaneControlAcquireRequest)` for
+/// `POST {prefix}/machines/{machine}/windows/{pane}/control/acquire`.
+pub fn build_pane_control_acquire_request(
+    machine: &str,
+    pane_id: &str,
+    ttl_ms: Option<u64>,
+    force: bool,
+) -> Result<(String, PaneControlAcquireRequest), String> {
+    let base = build_pane_control_subpath(machine, pane_id)?;
+    Ok((
+        format!("{base}/acquire"),
+        PaneControlAcquireRequest { ttl_ms, force },
+    ))
+}
+
+/// Build `(subpath, PaneControlReleaseRequest)` for
+/// `POST {prefix}/machines/{machine}/windows/{pane}/control/release`.
+pub fn build_pane_control_release_request(
+    machine: &str,
+    pane_id: &str,
+    force: bool,
+) -> Result<(String, PaneControlReleaseRequest), String> {
+    let base = build_pane_control_subpath(machine, pane_id)?;
+    Ok((
+        format!("{base}/release"),
+        PaneControlReleaseRequest { force },
+    ))
+}
+
+/// Parse `PaneControlStateDto` from JSON returned by pane control GET/acquire/release endpoints.
+#[must_use]
+pub fn parse_pane_control_state_json(value: &Value) -> Option<PaneControlStateDto> {
+    serde_json::from_value::<PaneControlStateDto>(value.clone()).ok()
+}
+
+/// Format a principal/email string into a compact `@handle` for collaboration indicators.
+#[must_use]
+pub fn format_user_handle(raw: &str) -> String {
+    let cleaned = clean_inline_text(raw);
+    let stripped = cleaned.strip_prefix('@').unwrap_or(&cleaned);
+    let short = stripped.split('@').next().unwrap_or(stripped).trim();
+    if short.is_empty() {
+        "@user".to_owned()
+    } else {
+        format!("@{short}")
+    }
+}
+
+fn principal_matches_whoami(principal: &str, whoami: Option<&CallerWhoamiDto>) -> bool {
+    let Some(w) = whoami else {
+        return false;
+    };
+    let candidate = principal.trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    if candidate.eq_ignore_ascii_case(w.principal.trim()) {
+        return true;
+    }
+    if let Some(login) = w.user_login.as_deref().map(str::trim)
+        && !login.is_empty()
+        && candidate.eq_ignore_ascii_case(login)
+    {
+        return true;
+    }
+    false
+}
+
+/// Pure derived UI state for the Rio terminal multi-user floor-control collaboration pill.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaneControlUiState {
+    pub pill_label: String,
+    pub tone: SignalTone,
+    pub show_acquire: bool,
+    pub show_release: bool,
+    pub show_takeover: bool,
+    pub is_controller: bool,
+}
+
+/// Derive the collaboration pill label, badge tone, and visible action buttons
+/// (`ACQUIRE CTRL` / `RELEASE CTRL` / `TAKE CTRL`) from [`PaneControlStateDto`] and [`CallerWhoamiDto`].
+#[must_use]
+pub fn derive_pane_control_ui(
+    state: Option<&PaneControlStateDto>,
+    whoami: Option<&CallerWhoamiDto>,
+) -> PaneControlUiState {
+    let perms = CallerPermissions::from_whoami(whoami);
+    let Some(ctrl) = state else {
+        return PaneControlUiState {
+            pill_label: "UNLEASED · 0 watching".to_owned(),
+            tone: SignalTone::Queued,
+            show_acquire: perms.can_control_panes,
+            show_release: false,
+            show_takeover: false,
+            is_controller: false,
+        };
+    };
+    let watchers = ctrl.observer_count.max(ctrl.observers.len());
+    match ctrl
+        .controller
+        .as_deref()
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+    {
+        Some(holder) => {
+            let is_self = principal_matches_whoami(&holder, whoami);
+            let handle = format_user_handle(&holder);
+            let pill_label = format!("CTRL: {handle} · {watchers} watching");
+            if is_self {
+                PaneControlUiState {
+                    pill_label,
+                    tone: SignalTone::Success,
+                    show_acquire: false,
+                    show_release: true,
+                    show_takeover: false,
+                    is_controller: true,
+                }
+            } else {
+                PaneControlUiState {
+                    pill_label,
+                    tone: SignalTone::Warning,
+                    show_acquire: false,
+                    show_release: false,
+                    show_takeover: perms.is_admin,
+                    is_controller: false,
+                }
+            }
+        }
+        None => PaneControlUiState {
+            pill_label: format!("UNLEASED · {watchers} watching"),
+            tone: SignalTone::Info,
+            show_acquire: perms.can_control_panes,
+            show_release: false,
+            show_takeover: false,
+            is_controller: false,
+        },
+    }
+}
+
+/// Build a [`PresenceHeartbeatRequest`] reflecting the operator's currently viewed tab, pane, or Cairn change.
+#[must_use]
+pub fn build_presence_heartbeat_request(
+    tab: CockpitTab,
+    active_pane: Option<(&str, &str)>,
+    active_cairn: Option<(&str, &str)>,
+) -> PresenceHeartbeatRequest {
+    PresenceHeartbeatRequest {
+        view: tab.as_str().to_owned(),
+        machine: active_pane.map(|(m, _)| m.to_owned()),
+        pane_id: active_pane.map(|(_, p)| p.to_owned()),
+        repository: active_cairn.map(|(r, _)| r.to_owned()),
+        change_id: active_cairn.map(|(_, c)| c.to_owned()),
+    }
+}
+
+/// Parse `GET /v1/presence` JSON (`{ "entries": [...] }` or bare array) into [`PresenceEntryDto`] rows.
+#[must_use]
+pub fn parse_presence_list_json(value: &Value) -> Vec<PresenceEntryDto> {
+    let entries_val = value.get("entries").unwrap_or(value);
+    serde_json::from_value::<Vec<PresenceEntryDto>>(entries_val.clone()).unwrap_or_default()
+}
+
+/// Collect other users currently viewing `(machine, pane_id)` from active presence entries.
+#[must_use]
+pub fn viewers_for_pane(
+    presence: &[PresenceEntryDto],
+    machine: &str,
+    pane_id: &str,
+    whoami: Option<&CallerWhoamiDto>,
+) -> Vec<String> {
+    let mut handles = Vec::new();
+    for entry in presence {
+        if entry.target_machine.as_deref() == Some(machine)
+            && entry.pane_id.as_deref() == Some(pane_id)
+            && !principal_matches_whoami(&entry.principal, whoami)
+        {
+            let h = format_user_handle(&entry.principal);
+            if !handles.contains(&h) {
+                handles.push(h);
+            }
+        }
+    }
+    handles
+}
+
+/// Collect other users currently inspecting Cairn change `(repository, change_id)`.
+#[must_use]
+pub fn viewers_for_cairn_change(
+    presence: &[PresenceEntryDto],
+    repository: &str,
+    change_id: &str,
+    whoami: Option<&CallerWhoamiDto>,
+) -> Vec<String> {
+    let mut handles = Vec::new();
+    for entry in presence {
+        if entry.repository.as_deref() == Some(repository)
+            && entry.change_id.as_deref() == Some(change_id)
+            && !principal_matches_whoami(&entry.principal, whoami)
+        {
+            let h = format_user_handle(&entry.principal);
+            if !handles.contains(&h) {
+                handles.push(h);
+            }
+        }
+    }
+    handles
+}
+
+/// Format a subtle `"viewing: @bob"` indicator when other users match an item's presence.
+#[must_use]
+pub fn format_viewing_indicator(viewers: &[String]) -> Option<String> {
+    let first = viewers.first()?;
+    match viewers.len() {
+        1 => Some(format!("viewing: {first}")),
+        2 => {
+            let second = viewers.get(1).map_or("", String::as_str);
+            Some(format!("viewing: {first}, {second}"))
+        }
+        n => {
+            let second = viewers.get(1).map_or("", String::as_str);
+            Some(format!(
+                "viewing: {first}, {second} +{}",
+                n.saturating_sub(2)
+            ))
+        }
+    }
+}
+
+/// Compute lowercase 64-char hex BLAKE3 digest of a Cairn artifact body for CAS `expected_blake3`.
+#[must_use]
+pub fn compute_artifact_blake3(content: &str) -> String {
+    blake3::hash(content.as_bytes()).to_hex().to_string()
+}
+
+/// Classification of HTTP `409 Conflict` responses from `kiln-fleet`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictKind {
+    FleetCas,
+    CairnCas,
+    PaneControlLease,
+    Other,
+}
+
+/// Structured amber UI banner rendered when a mutation hits HTTP `409 Conflict`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConflictBanner {
+    pub kind: ConflictKind,
+    pub title: String,
+    pub detail: String,
+    pub current_rv: Option<u64>,
+    pub current_blake3: Option<String>,
+    pub holder: Option<String>,
+}
+
+/// Classify an HTTP response status + body into a [`ConflictBanner`] when `status == 409`.
+#[must_use]
+pub fn classify_conflict_response(status: u16, body: &str) -> Option<ConflictBanner> {
+    if status != 409 {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.get("code")
+                .or_else(|| v.get("error_code"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_ascii_lowercase);
+    let current_rv = parsed
+        .as_ref()
+        .and_then(|v| v.get("current_rv").and_then(Value::as_u64));
+    let current_blake3 = parsed
+        .as_ref()
+        .and_then(|v| v.get("current_blake3").and_then(Value::as_str))
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    let holder = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.get("holder")
+                .or_else(|| v.get("controller"))
+                .and_then(Value::as_str)
+        })
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    let server_msg = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.get("message")
+                .or_else(|| v.get("error"))
+                .and_then(Value::as_str)
+        })
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+
+    let lower_body = body.to_ascii_lowercase();
+    if code.as_deref() == Some("fleet_cas_conflict")
+        || current_rv.is_some()
+        || lower_body.contains("fleet_cas_conflict")
+    {
+        let rv_hint = current_rv.map_or_else(String::new, |rv| format!(" (server RV {rv})"));
+        let detail = server_msg.unwrap_or_else(|| {
+            format!(
+                "Fleet state changed concurrently{rv_hint}. Click RELOAD LATEST before retrying."
+            )
+        });
+        return Some(ConflictBanner {
+            kind: ConflictKind::FleetCas,
+            title: "CAS CONFLICT (409)".to_owned(),
+            detail,
+            current_rv,
+            current_blake3: None,
+            holder: None,
+        });
+    }
+
+    if code.as_deref() == Some("cairn_cas_conflict")
+        || current_blake3.is_some()
+        || lower_body.contains("cairn_cas_conflict")
+    {
+        let digest_hint = current_blake3.as_deref().map_or_else(String::new, |h| {
+            format!(" (latest digest {})", abbreviate_id(h, 12))
+        });
+        let detail = server_msg.unwrap_or_else(|| {
+            format!("Cairn artifact changed concurrently{digest_hint}. Click RELOAD LATEST before saving.")
+        });
+        return Some(ConflictBanner {
+            kind: ConflictKind::CairnCas,
+            title: "CAIRN CAS CONFLICT (409)".to_owned(),
+            detail,
+            current_rv: None,
+            current_blake3,
+            holder: None,
+        });
+    }
+
+    if code.as_deref() == Some("pane_control_conflict")
+        || holder.is_some()
+        || lower_body.contains("pane_control")
+        || lower_body.contains("pane lease")
+    {
+        let detail = match (&server_msg, &holder) {
+            (Some(msg), _) => msg.clone(),
+            (None, Some(h)) => format!(
+                "Pane control is held by {}. Release or admin-takeover control before typing.",
+                format_user_handle(h)
+            ),
+            (None, None) => {
+                "Pane control lease conflict. Reload latest control state before retrying."
+                    .to_owned()
+            }
+        };
+        return Some(ConflictBanner {
+            kind: ConflictKind::PaneControlLease,
+            title: "PANE LEASE CONFLICT (409)".to_owned(),
+            detail,
+            current_rv: None,
+            current_blake3: None,
+            holder,
+        });
+    }
+
+    let fallback_detail = server_msg.unwrap_or_else(|| {
+        let cleaned = clean_inline_text(body);
+        if cleaned.is_empty() {
+            "Concurrent modification detected (HTTP 409). Click RELOAD LATEST to sync.".to_owned()
+        } else {
+            cleaned
+        }
+    });
+    Some(ConflictBanner {
+        kind: ConflictKind::Other,
+        title: "CONFLICT (409)".to_owned(),
+        detail: fallback_detail,
+        current_rv,
+        current_blake3,
+        holder,
+    })
+}
+
+/// Parse `GET /v1/fairness` JSON into [`FairnessStatusDto`].
+#[must_use]
+pub fn parse_fairness_status_json(value: &Value) -> Option<FairnessStatusDto> {
+    if value.get("tenants").and_then(Value::as_array).is_none()
+        && value.get("total_attempt_slots").is_none()
+    {
+        return None;
+    }
+    serde_json::from_value::<FairnessStatusDto>(value.clone()).ok()
+}
+
+/// One compact tenant pill rendered in View 3's Tenant Fair-Share strip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TenantFairnessPill {
+    pub tenant: String,
+    pub slots_label: String,
+    pub share_pct: u8,
+    pub gpu_label: Option<String>,
+    pub queued: usize,
+    pub tone: SignalTone,
+}
+
+/// Summary view model for View 3's Tenant Fair-Share strip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FairnessStripSummary {
+    pub total_label: String,
+    pub tenant_pills: Vec<TenantFairnessPill>,
+}
+
+/// Build View 3's compact Tenant Fair-Share strip summary from [`FairnessStatusDto`].
+#[must_use]
+pub fn summarize_fairness_strip(status: &FairnessStatusDto) -> FairnessStripSummary {
+    let total_label = if status.total_gpu_slots > 0 {
+        format!(
+            "SLOTS {}/{} · GPU {}/{}",
+            status.active_attempts,
+            status.total_attempt_slots,
+            status.active_gpu_slots,
+            status.total_gpu_slots
+        )
+    } else {
+        format!(
+            "SLOTS {}/{}",
+            status.active_attempts, status.total_attempt_slots
+        )
+    };
+    let mut tenant_pills: Vec<TenantFairnessPill> = status
+        .tenants
+        .iter()
+        .map(|t| {
+            let at_cap = t.max_active_attempts > 0 && t.active_attempts >= t.max_active_attempts;
+            let tone = if t.dominant_share_pct >= 85 || at_cap {
+                SignalTone::Danger
+            } else if t.dominant_share_pct >= 50 {
+                SignalTone::Warning
+            } else if t.active_attempts > 0 {
+                SignalTone::Success
+            } else {
+                SignalTone::Queued
+            };
+            let gpu_label = (t.max_gpu_slots > 0 || t.active_gpu_slots > 0)
+                .then(|| format!("GPU {}/{}", t.active_gpu_slots, t.max_gpu_slots));
+            TenantFairnessPill {
+                tenant: clean_inline_text(&t.tenant),
+                slots_label: format!("{}/{}", t.active_attempts, t.max_active_attempts),
+                share_pct: t.dominant_share_pct.min(100),
+                gpu_label,
+                queued: t.queued_work,
+                tone,
+            }
+        })
+        .collect();
+    tenant_pills.sort_by(|a, b| {
+        b.share_pct
+            .cmp(&a.share_pct)
+            .then_with(|| a.tenant.cmp(&b.tenant))
+    });
+    FairnessStripSummary {
+        total_label,
+        tenant_pills,
+    }
+}
+
+/// Client-side `MINE ONLY` predicate matching a queued work item against [`CallerWhoamiDto`].
+#[must_use]
+pub fn work_matches_mine(
+    row: &WorkRow,
+    meta: Option<&WorkItemMeta>,
+    whoami: Option<&CallerWhoamiDto>,
+) -> bool {
+    let Some(w) = whoami else {
+        return true;
+    };
+    let mut needles = Vec::new();
+    let push_needle = |out: &mut Vec<String>, raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !out.contains(&lower) {
+            out.push(lower.clone());
+        }
+        if let Some(short) = lower.split('@').next()
+            && !short.is_empty()
+            && !out.iter().any(|s| s == short)
+        {
+            out.push(short.to_owned());
+        }
+    };
+    if let Some(login) = &w.user_login {
+        push_needle(&mut needles, login);
+    }
+    push_needle(&mut needles, &w.principal);
+    push_needle(&mut needles, &w.machine);
+    if needles.is_empty() {
+        return true;
+    }
+
+    let matches_field = |field: &str| {
+        let lower = field.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        let short = lower.split('@').next().unwrap_or(&lower);
+        needles.iter().any(|n| lower == *n || short == *n)
+    };
+
+    if let Some(m) = meta {
+        if m.owner.as_deref().is_some_and(matches_field)
+            || m.tenant.as_deref().is_some_and(matches_field)
+        {
+            return true;
+        }
+        if m.sources.iter().any(|s| {
+            let lower = s.to_ascii_lowercase();
+            needles.iter().any(|n| lower.contains(n.as_str()))
+        }) {
+            return true;
+        }
+        // If explicit owner/tenant metadata exists and didn't match, exclude it.
+        if m.owner.is_some() || m.tenant.is_some() {
+            return false;
+        }
+    }
+
+    // Fallback when server work items do not carry owner/tenant metadata yet: match allowed_repos scope.
+    let repo_lower = row.repository.to_ascii_lowercase();
+    if !w.allowed_repos.is_empty() && !w.allowed_repos.iter().any(|pat| pat == "*") {
+        return w.allowed_repos.iter().any(|pat| {
+            let pat_lower = pat.to_ascii_lowercase();
+            if let Some(prefix) = pat_lower.strip_suffix('*') {
+                repo_lower.starts_with(prefix)
+            } else {
+                repo_lower == pat_lower
+            }
+        });
+    }
+    false
+}
+
+/// Filter and sort queued work items with optional `MINE ONLY` caller scoping
+/// (`mine_for = Some(whoami)` restricts results to the caller's work).
+#[must_use]
+pub fn filter_and_sort_work_scoped<'a>(
+    work: &'a [WorkRow],
+    meta: &BTreeMap<String, WorkItemMeta>,
+    status_filter: WorkStatusFilter,
+    repo_filter: Option<&str>,
+    text_filter: &str,
+    sort_mode: WorkSortMode,
+    mine_for: Option<&CallerWhoamiDto>,
+) -> Vec<&'a WorkRow> {
+    let base = filter_and_sort_work(
+        work,
+        meta,
+        status_filter,
+        repo_filter,
+        text_filter,
+        sort_mode,
+    );
+    let Some(whoami) = mine_for else {
+        return base;
+    };
+    base.into_iter()
+        .filter(|w| {
+            let item_meta = meta.get(&work_meta_key(&w.repository, &w.title));
+            work_matches_mine(w, item_meta, Some(whoami))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -9304,6 +10445,7 @@ mod tests {
                 work_id: valid_work_id.clone(),
                 title: "t".to_owned(),
                 priority: 90,
+                expected_rv: None,
             }
             .summary()
             .contains("P90")
@@ -10073,5 +11215,529 @@ mod tests {
         );
         assert_eq!(parsed.metrics.enqueued_total, 9);
         assert_eq!(parsed.metrics.landed_total, 4);
+    }
+
+    #[test]
+    fn whoami_permission_gating_and_header_badge_formatting() {
+        let admin = CallerWhoamiDto {
+            principal: "alice@example.com".to_owned(),
+            machine: "dev-laptop".to_owned(),
+            user_login: Some("alice@example.com".to_owned()),
+            token_id: None,
+            role: TokenRole::Admin,
+            allowed_repos: vec!["*".to_owned()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: true,
+            can_control_panes: true,
+            is_admin: true,
+        };
+        let (label, tone) = format_whoami_badge(&admin);
+        assert_eq!(label, "alice@example.com · ADMIN");
+        assert_eq!(tone, SignalTone::Info);
+        let admin_perms = CallerPermissions::from_whoami(Some(&admin));
+        assert!(admin_perms.can_mutate_work);
+        assert!(admin_perms.can_write_cairn);
+        assert!(admin_perms.can_manage_projects);
+        assert!(admin_perms.can_control_panes);
+        assert!(admin_perms.is_admin);
+        assert!(!admin_perms.is_read_only());
+
+        let ro = CallerWhoamiDto {
+            principal: String::new(),
+            machine: String::new(),
+            user_login: None,
+            token_id: Some("tok-ro".to_owned()),
+            role: TokenRole::ReadOnly,
+            allowed_repos: vec!["onixresearch/kiln".to_owned()],
+            can_mutate_work: false,
+            can_write_cairn: false,
+            can_manage_projects: false,
+            can_control_panes: false,
+            is_admin: false,
+        };
+        let (ro_label, ro_tone) = format_whoami_badge(&ro);
+        assert_eq!(ro_label, "READ_ONLY");
+        assert_eq!(ro_tone, SignalTone::Queued);
+        let ro_perms = CallerPermissions::from_whoami(Some(&ro));
+        assert!(ro_perms.is_read_only());
+        assert!(!ro_perms.can_mutate_work);
+        assert!(!ro_perms.can_write_cairn);
+        assert!(!ro_perms.can_manage_projects);
+        assert!(!ro_perms.can_control_panes);
+        assert!(!ro_perms.is_admin);
+
+        // JSON round-trip and negative malformed input
+        let encoded = serde_json::to_value(&admin).unwrap_or_else(|_| unreachable!());
+        assert_eq!(parse_whoami_json(&encoded), Some(admin));
+        assert!(parse_whoami_json(&serde_json::json!({"bad": true})).is_none());
+
+        // Legacy fallback when whoami is None remains permissive
+        let legacy = CallerPermissions::from_whoami(None);
+        assert!(!legacy.is_read_only());
+        assert!(legacy.can_mutate_work);
+    }
+
+    #[test]
+    fn bulk_windows_response_parsing_handles_multi_host_and_rejects_malformed() {
+        let payload = serde_json::json!({
+            "rv": 42,
+            "cached_at_ms": 1_700_000_000_000u64,
+            "hosts": [
+                {
+                    "machine": "aspen3",
+                    "cached_at_ms": 1_700_000_000_000u64,
+                    "stale": false,
+                    "windows": [
+                        {
+                            "pane_id": "t2p",
+                            "workspace_id": "ws-1",
+                            "tab_id": "tab-1",
+                            "agent_status": "working",
+                            "agent": "claude",
+                            "name": "worker-1",
+                            "terminal_title": "SECRET",
+                            "terminal_title_stripped": "safe-title",
+                            "focused": true,
+                            "terminal_id": "term-9"
+                        }
+                    ]
+                },
+                {
+                    "machine": "britton-desktop",
+                    "cached_at_ms": 1_700_000_000_000u64,
+                    "stale": false,
+                    "windows": [
+                        {
+                            "pane_id": "w1:p1",
+                            "workspace_id": "w1",
+                            "tab_id": "t1",
+                            "agent_status": "done"
+                        }
+                    ]
+                }
+            ]
+        });
+        let (panes, meta) = parse_bulk_windows_json(&payload).unwrap_or_else(|| unreachable!());
+        assert_eq!(panes.len(), 2);
+        assert_eq!(meta.len(), 2);
+        let aspen = meta
+            .get(&pane_meta_key("aspen3", "t2p"))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(aspen.terminal_title, None);
+        assert_eq!(aspen.terminal_title_stripped.as_deref(), Some("safe-title"));
+        assert_eq!(aspen.terminal_id.as_deref(), Some("term-9"));
+        assert!(aspen.focused);
+
+        let desktop = meta
+            .get(&pane_meta_key("britton-desktop", "w1:p1"))
+            .unwrap_or_else(|| unreachable!());
+        assert!(!desktop.seen);
+
+        // Negative: missing hosts array returns None
+        assert!(parse_bulk_windows_json(&serde_json::json!({"windows": []})).is_none());
+    }
+
+    #[test]
+    fn etag_cache_and_fetch_outcome_handle_304_eviction_and_sanitization() {
+        let mut cache = EtagCache::new();
+        assert!(cache.is_empty());
+        cache.record("http://127.0.0.1:8095/v1/snapshot", "\"rv-10\"");
+        assert_eq!(
+            cache.get("http://127.0.0.1:8095/v1/snapshot"),
+            Some("\"rv-10\"")
+        );
+
+        // Rejects empty and control-character ETags
+        cache.record("http://127.0.0.1:8095/v1/work", "  ");
+        cache.record("http://127.0.0.1:8095/v1/work", "\"bad\r\nheader\"");
+        assert_eq!(cache.get("http://127.0.0.1:8095/v1/work"), None);
+
+        // Bounded eviction at MAX_ETAG_CACHE_ENTRIES
+        for idx in 0..(MAX_ETAG_CACHE_ENTRIES + 10) {
+            cache.record(format!("http://host/ep/{idx:04}"), &format!("\"rv-{idx}\""));
+        }
+        assert_eq!(cache.len(), MAX_ETAG_CACHE_ENTRIES);
+
+        cache.invalidate("http://host/ep/0130");
+        assert_eq!(cache.get("http://host/ep/0130"), None);
+        cache.clear();
+        assert!(cache.is_empty());
+
+        let modified = FetchOutcome::Modified(41u64).map(|n| n + 1);
+        assert!(!modified.is_not_modified());
+        assert_eq!(modified.into_modified(), Some(42));
+        let not_mod: FetchOutcome<u64> = FetchOutcome::NotModified;
+        assert!(not_mod.is_not_modified());
+        assert_eq!(not_mod.map(|n| n + 1).into_modified(), None);
+    }
+
+    #[test]
+    fn pane_control_badge_actions_and_viewer_presence_derivation() {
+        let alice_writer = CallerWhoamiDto {
+            principal: "alice@example.com".to_owned(),
+            machine: "laptop-a".to_owned(),
+            user_login: Some("alice@example.com".to_owned()),
+            token_id: None,
+            role: TokenRole::RepoWriter,
+            allowed_repos: vec!["*".to_owned()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: false,
+            can_control_panes: true,
+            is_admin: false,
+        };
+        let bob_admin = CallerWhoamiDto {
+            principal: "bob@example.com".to_owned(),
+            machine: "desktop-b".to_owned(),
+            user_login: Some("bob@example.com".to_owned()),
+            token_id: None,
+            role: TokenRole::Admin,
+            allowed_repos: vec!["*".to_owned()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: true,
+            can_control_panes: true,
+            is_admin: true,
+        };
+        let carol_ro = CallerWhoamiDto {
+            principal: "carol@example.com".to_owned(),
+            machine: "laptop-c".to_owned(),
+            user_login: Some("carol@example.com".to_owned()),
+            token_id: None,
+            role: TokenRole::ReadOnly,
+            allowed_repos: vec![],
+            can_mutate_work: false,
+            can_write_cairn: false,
+            can_manage_projects: false,
+            can_control_panes: false,
+            is_admin: false,
+        };
+
+        // Unleased pane with 1 watcher
+        let unleased = PaneControlStateDto {
+            machine: "aspen3".to_owned(),
+            pane_id: "t2p".to_owned(),
+            controller: None,
+            controller_machine: None,
+            fence: 0,
+            expires_ms: None,
+            observers: vec!["alice@example.com".to_owned()],
+            observer_count: 1,
+        };
+        let ui_writer = derive_pane_control_ui(Some(&unleased), Some(&alice_writer));
+        assert_eq!(ui_writer.pill_label, "UNLEASED · 1 watching");
+        assert!(ui_writer.show_acquire);
+        assert!(!ui_writer.show_release);
+        assert!(!ui_writer.show_takeover);
+
+        let ui_ro = derive_pane_control_ui(Some(&unleased), Some(&carol_ro));
+        assert!(!ui_ro.show_acquire);
+        assert!(!ui_ro.show_takeover);
+
+        // Leased by alice with 2 watchers
+        let leased = PaneControlStateDto {
+            machine: "aspen3".to_owned(),
+            pane_id: "t2p".to_owned(),
+            controller: Some("alice@example.com".to_owned()),
+            controller_machine: Some("laptop-a".to_owned()),
+            fence: 5,
+            expires_ms: Some(9_999),
+            observers: vec!["alice@example.com".to_owned(), "bob@example.com".to_owned()],
+            observer_count: 2,
+        };
+        let ui_self = derive_pane_control_ui(Some(&leased), Some(&alice_writer));
+        assert_eq!(ui_self.pill_label, "CTRL: @alice · 2 watching");
+        assert!(ui_self.is_controller);
+        assert!(ui_self.show_release);
+        assert!(!ui_self.show_acquire);
+
+        let ui_other_admin = derive_pane_control_ui(Some(&leased), Some(&bob_admin));
+        assert!(!ui_other_admin.is_controller);
+        assert!(ui_other_admin.show_takeover);
+        assert!(!ui_other_admin.show_release);
+
+        let ui_other_ro = derive_pane_control_ui(Some(&leased), Some(&carol_ro));
+        assert!(!ui_other_ro.show_takeover);
+
+        // Presence viewers exclude self and format compact viewing indicator
+        let presence = vec![
+            PresenceEntryDto {
+                principal: "alice@example.com".to_owned(),
+                machine_of_caller: "laptop-a".to_owned(),
+                view: "panes".to_owned(),
+                target_machine: Some("aspen3".to_owned()),
+                pane_id: Some("t2p".to_owned()),
+                repository: None,
+                change_id: None,
+                expires_ms: 9_999,
+            },
+            PresenceEntryDto {
+                principal: "bob@example.com".to_owned(),
+                machine_of_caller: "desktop-b".to_owned(),
+                view: "panes".to_owned(),
+                target_machine: Some("aspen3".to_owned()),
+                pane_id: Some("t2p".to_owned()),
+                repository: None,
+                change_id: None,
+                expires_ms: 9_999,
+            },
+            PresenceEntryDto {
+                principal: "bob@example.com".to_owned(),
+                machine_of_caller: "desktop-b".to_owned(),
+                view: "cairn".to_owned(),
+                target_machine: None,
+                pane_id: None,
+                repository: Some("onixresearch/kiln".to_owned()),
+                change_id: Some("multi-user".to_owned()),
+                expires_ms: 9_999,
+            },
+        ];
+        let pane_viewers = viewers_for_pane(&presence, "aspen3", "t2p", Some(&alice_writer));
+        assert_eq!(pane_viewers, vec!["@bob".to_owned()]);
+        assert_eq!(
+            format_viewing_indicator(&pane_viewers).as_deref(),
+            Some("viewing: @bob")
+        );
+        let cairn_viewers = viewers_for_cairn_change(
+            &presence,
+            "onixresearch/kiln",
+            "multi-user",
+            Some(&alice_writer),
+        );
+        assert_eq!(
+            format_viewing_indicator(&cairn_viewers).as_deref(),
+            Some("viewing: @bob")
+        );
+        assert_eq!(format_viewing_indicator(&[]), None);
+    }
+
+    #[test]
+    fn fairness_status_strip_and_mine_only_work_scoping() {
+        let raw = serde_json::json!({
+            "total_attempt_slots": 8,
+            "active_attempts": 5,
+            "total_gpu_slots": 2,
+            "active_gpu_slots": 1,
+            "tenants": [
+                {
+                    "tenant": "alice@example.com",
+                    "weight": 1,
+                    "active_attempts": 4,
+                    "max_active_attempts": 4,
+                    "active_gpu_slots": 1,
+                    "max_gpu_slots": 1,
+                    "queued_work": 3,
+                    "dominant_share_pct": 88
+                },
+                {
+                    "tenant": "bob@example.com",
+                    "weight": 1,
+                    "active_attempts": 1,
+                    "max_active_attempts": 4,
+                    "active_gpu_slots": 0,
+                    "max_gpu_slots": 1,
+                    "queued_work": 1,
+                    "dominant_share_pct": 25
+                }
+            ]
+        });
+        let dto = parse_fairness_status_json(&raw).unwrap_or_else(|| unreachable!());
+        let strip = summarize_fairness_strip(&dto);
+        assert_eq!(strip.total_label, "SLOTS 5/8 · GPU 1/2");
+        assert_eq!(strip.tenant_pills.len(), 2);
+        let first = strip.tenant_pills.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(first.tenant, "alice@example.com");
+        assert_eq!(first.slots_label, "4/4");
+        assert_eq!(first.share_pct, 88);
+        assert_eq!(first.tone, SignalTone::Danger);
+        let second = strip.tenant_pills.get(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(second.tenant, "bob@example.com");
+        assert_eq!(second.tone, SignalTone::Success);
+        assert!(parse_fairness_status_json(&serde_json::json!({"unrelated": 1})).is_none());
+
+        // MINE ONLY filtering
+        let whoami = CallerWhoamiDto {
+            principal: "alice@example.com".to_owned(),
+            machine: "laptop-a".to_owned(),
+            user_login: Some("alice@example.com".to_owned()),
+            token_id: None,
+            role: TokenRole::RepoWriter,
+            allowed_repos: vec!["*".to_owned()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: false,
+            can_control_panes: true,
+            is_admin: false,
+        };
+        let rows = vec![
+            WorkRow {
+                repository: "onixresearch/kiln".to_owned(),
+                title: "Alice task".to_owned(),
+                priority: 80,
+                interactive: true,
+                blocked: false,
+                ..WorkRow::default()
+            },
+            WorkRow {
+                repository: "onixresearch/kiln".to_owned(),
+                title: "Bob task".to_owned(),
+                priority: 70,
+                interactive: true,
+                blocked: false,
+                ..WorkRow::default()
+            },
+        ];
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            work_meta_key("onixresearch/kiln", "Alice task"),
+            WorkItemMeta {
+                tenant: Some("alice@example.com".to_owned()),
+                ..WorkItemMeta::default()
+            },
+        );
+        meta.insert(
+            work_meta_key("onixresearch/kiln", "Bob task"),
+            WorkItemMeta {
+                tenant: Some("bob@example.com".to_owned()),
+                ..WorkItemMeta::default()
+            },
+        );
+        let mine = filter_and_sort_work_scoped(
+            &rows,
+            &meta,
+            WorkStatusFilter::All,
+            None,
+            "",
+            WorkSortMode::Priority,
+            Some(&whoami),
+        );
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine.first().map(|w| w.title.as_str()), Some("Alice task"));
+    }
+
+    #[test]
+    fn coordinator_stream_base64_and_sse_chunk_decoding() {
+        assert_eq!(decode_base64_standard("").ok(), Some(Vec::new()));
+        assert_eq!(decode_base64_standard("Zg==").ok(), Some(b"f".to_vec()));
+        assert_eq!(decode_base64_standard("Zm8=").ok(), Some(b"fo".to_vec()));
+        assert_eq!(
+            decode_base64_standard("aGVsbG8gd29ybGQK").ok(),
+            Some(b"hello world\n".to_vec())
+        );
+        assert!(decode_base64_standard("!!!").is_err());
+        assert!(decode_base64_standard("abc").is_err());
+        assert!(decode_base64_standard("Zm=o").is_err());
+
+        let chunk =
+            parse_coordinator_stream_event("chunk", r#"{"seq":7,"data_b64":"G1szMm1PSxtbMG0="}"#)
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            chunk,
+            CoordinatorStreamEvent::Chunk {
+                seq: 7,
+                bytes: b"\x1b[32mOK\x1b[0m".to_vec(),
+            }
+        );
+
+        let fallback = parse_coordinator_stream_event(
+            "fallback",
+            r#"{"reason":"hc unavailable on coordinator"}"#,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            fallback,
+            CoordinatorStreamEvent::Fallback {
+                reason: "hc unavailable on coordinator".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            parse_coordinator_stream_event("keepalive", "").ok(),
+            Some(CoordinatorStreamEvent::Keepalive)
+        );
+        assert!(parse_coordinator_stream_event("chunk", "{not-json").is_err());
+        assert_eq!(
+            build_pane_stream_subpath("aspen3", "t2p", 500, true).ok(),
+            Some("/machines/aspen3/windows/t2p/stream?history=500&observe=true".to_owned())
+        );
+        assert!(build_pane_stream_subpath("Bad_Host", "t2p", 500, true).is_err());
+    }
+
+    #[test]
+    fn conflict_409_classification_and_cas_request_fields() {
+        assert!(classify_conflict_response(200, "{}").is_none());
+        assert!(classify_conflict_response(500, "{}").is_none());
+
+        let fleet_cas =
+            classify_conflict_response(409, r#"{"code":"fleet_cas_conflict","current_rv":99}"#)
+                .unwrap_or_else(|| unreachable!());
+        assert_eq!(fleet_cas.kind, ConflictKind::FleetCas);
+        assert_eq!(fleet_cas.current_rv, Some(99));
+        assert!(fleet_cas.detail.contains("99"));
+
+        let cairn_cas = classify_conflict_response(
+            409,
+            r#"{"code":"cairn_cas_conflict","current_blake3":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap_or_else(|| unreachable!());
+        assert_eq!(cairn_cas.kind, ConflictKind::CairnCas);
+        assert!(cairn_cas.current_blake3.is_some());
+
+        let pane_cas = classify_conflict_response(
+            409,
+            r#"{"code":"pane_control_conflict","holder":"alice@example.com"}"#,
+        )
+        .unwrap_or_else(|| unreachable!());
+        assert_eq!(pane_cas.kind, ConflictKind::PaneControlLease);
+        assert_eq!(pane_cas.holder.as_deref(), Some("alice@example.com"));
+        assert!(pane_cas.detail.contains("@alice"));
+
+        let generic = classify_conflict_response(409, "conflict").unwrap_or_else(|| unreachable!());
+        assert_eq!(generic.kind, ConflictKind::Other);
+
+        // CAS request builders carry expected_rv / expected_blake3 / tenant cleanly
+        let work_id = "0123456789abcdef".repeat(4);
+        let (_, prio) = build_reprioritize_work_typed_cas(&work_id, 95, Some(42))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(prio.expected_rv, Some(42));
+        let enroll = build_enroll_project_request_cas(
+            "onixresearch/kiln",
+            "kiln",
+            None,
+            "observed",
+            Some(42),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(enroll.expected_rv, Some(42));
+        let remove = build_remove_project_request_cas("onixresearch/kiln", false, Some(42))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(remove.expected_rv, Some(42));
+        let digest = compute_artifact_blake3("# Proposal\n");
+        let art = build_cairn_artifact_request_cas(
+            "onixresearch/kiln",
+            "add-multi-user",
+            "proposal",
+            "# Proposal\nUpdated",
+            Some(digest.clone()),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(art.expected_blake3.as_deref(), Some(digest.as_str()));
+        let admit_base = build_admit_work_request(
+            "onixresearch/kiln",
+            "Fairness task",
+            "Done",
+            50,
+            &[],
+            true,
+            2,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let admit = attach_tenant_to_work_request(admit_base, Some("Alice@Example.com"))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            admit.tenant.as_ref().map(TenantId::as_str),
+            Some("alice@example.com")
+        );
     }
 }

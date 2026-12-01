@@ -1,12 +1,13 @@
 //! Embedded 60 FPS Rio terminal widget (`iced::widget::canvas::Program`) and
 //! `hc attach` PTY session manager (`portable-pty`) with seamless HTTP fallback.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Duration;
 
 use iced::keyboard::{self, Key, Modifiers};
 use iced::mouse;
@@ -18,7 +19,10 @@ use kiln_rio_terminal::{
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::core::{resolve_hc_target_address, summarize_pane_osc7501};
+use crate::core::{
+    CoordinatorStreamEvent, parse_coordinator_stream_event, resolve_hc_target_address,
+    summarize_pane_osc7501,
+};
 
 /// Nominal monospace glyph metrics for Berkeley Mono at `FONT_SIZE` (`13.0px`).
 pub const TERMINAL_FONT_SIZE: f32 = 13.0;
@@ -46,6 +50,7 @@ pub enum RioTerminalAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HcTransportKind {
     LivePty,
+    CoordinatorStream,
     HttpSnapshot,
 }
 
@@ -54,6 +59,7 @@ impl HcTransportKind {
     pub const fn badge_label(self) -> &'static str {
         match self {
             Self::LivePty => "HC LIVE PTY",
+            Self::CoordinatorStream => "COORDINATOR STREAM",
             Self::HttpSnapshot => "HTTP SNAPSHOT",
         }
     }
@@ -64,7 +70,8 @@ enum PtyEvent {
     Closed(Option<String>),
 }
 
-/// Live `hc attach` PTY session + stateful `RioTerminal` with seamless HTTP fallback.
+/// Live `hc attach` PTY session + stateful `RioTerminal` with brokered SSE stream
+/// and seamless HTTP capture fallback.
 pub struct HcRioSession {
     pub machine: String,
     pub pane_id: String,
@@ -79,6 +86,9 @@ pub struct HcRioSession {
     pub needs_http_fallback: bool,
     pub http_truncated: bool,
     pub http_format: Option<String>,
+    stream_url: Option<String>,
+    auth_header: Option<String>,
+    coordinator_stream_tried: bool,
     pty_master: Option<Box<dyn MasterPty + Send>>,
     pty_writer: Option<Box<dyn Write + Send>>,
     pty_child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -94,7 +104,10 @@ impl Drop for HcRioSession {
 
 impl HcRioSession {
     /// Attach to `(machine, pane_id)` via local `hc attach [--observe] --history 500 <addr>`,
-    /// automatically falling back to HTTP snapshot transport if `hc` is unavailable or fails to open.
+    /// automatically falling back to the coordinator SSE stream (`GET /v1/machines/{m}/windows/{p}/stream`)
+    /// when local `hc` fails or coordinator streaming is preferred, and to HTTP snapshot only
+    /// if coordinator streaming is also unavailable.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         machine: &str,
         pane_id: &str,
@@ -102,6 +115,9 @@ impl HcRioSession {
         interactive: bool,
         cols: u16,
         rows: u16,
+        stream_url: Option<String>,
+        auth_header: Option<String>,
+        prefer_coordinator_stream: bool,
     ) -> Self {
         let cols = cols.clamp(MIN_SIDE, MAX_COLUMNS);
         let rows = rows.clamp(MIN_SIDE, MAX_ROWS);
@@ -130,6 +146,9 @@ impl HcRioSession {
             needs_http_fallback: false,
             http_truncated: false,
             http_format: None,
+            stream_url,
+            auth_header,
+            coordinator_stream_tried: false,
             pty_master: None,
             pty_writer: None,
             pty_child: None,
@@ -137,12 +156,132 @@ impl HcRioSession {
             stop_flag: Arc::new(AtomicBool::new(false)),
         };
 
-        if let Err(err) = session.try_start_pty(cols, rows) {
+        if prefer_coordinator_stream {
+            if let Err(err) = session.try_start_coordinator_stream() {
+                session.transport = HcTransportKind::HttpSnapshot;
+                session.needs_http_fallback = true;
+                session.last_error = Some(err);
+            }
+            return session;
+        }
+
+        if let Err(pty_err) = session.try_start_pty(cols, rows)
+            && let Err(stream_err) = session.try_start_coordinator_stream()
+        {
             session.transport = HcTransportKind::HttpSnapshot;
             session.needs_http_fallback = true;
-            session.last_error = Some(err);
+            session.last_error = Some(format!("{pty_err}; {stream_err}"));
         }
         session
+    }
+
+    fn try_start_coordinator_stream(&mut self) -> Result<(), String> {
+        let Some(url) = self.stream_url.clone() else {
+            return Err("coordinator stream URL unavailable".to_owned());
+        };
+        self.coordinator_stream_tried = true;
+        let auth = self.auth_header.clone();
+        let (tx, rx) = mpsc::channel::<PtyEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+
+        thread::spawn(move || {
+            let sse_agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(4))
+                .timeout_read(Duration::from_secs(60))
+                .build();
+            let mut req = sse_agent.get(&url).set("Accept", "text/event-stream");
+            if let Some(auth_val) = &auth {
+                req = req.set("Authorization", auth_val);
+            }
+            let resp = match req.call() {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = tx.send(PtyEvent::Closed(Some(format!(
+                        "coordinator stream {url}: {err}"
+                    ))));
+                    return;
+                }
+            };
+
+            let mut reader = BufReader::new(resp.into_reader());
+            let mut line = String::new();
+            let mut event_name = String::from("chunk");
+            let mut data_buf = String::new();
+
+            loop {
+                if thread_stop.load(Ordering::Relaxed) {
+                    let _ = tx.send(PtyEvent::Closed(None));
+                    break;
+                }
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        if !data_buf.is_empty()
+                            && let Ok(CoordinatorStreamEvent::Chunk { bytes, .. }) =
+                                parse_coordinator_stream_event(&event_name, &data_buf)
+                            && !bytes.is_empty()
+                        {
+                            let _ = tx.send(PtyEvent::Data(bytes));
+                        }
+                        let _ = tx.send(PtyEvent::Closed(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            if !data_buf.is_empty() {
+                                match parse_coordinator_stream_event(&event_name, &data_buf) {
+                                    Ok(CoordinatorStreamEvent::Chunk { bytes, .. }) => {
+                                        if !bytes.is_empty()
+                                            && tx.send(PtyEvent::Data(bytes)).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(CoordinatorStreamEvent::Fallback { reason }) => {
+                                        let _ = tx.send(PtyEvent::Closed(Some(reason)));
+                                        break;
+                                    }
+                                    Ok(CoordinatorStreamEvent::Keepalive) | Err(_) => {}
+                                }
+                                data_buf.clear();
+                            }
+                            event_name.clear();
+                            event_name.push_str("chunk");
+                            continue;
+                        }
+                        if trimmed.starts_with(':') {
+                            continue;
+                        }
+                        if let Some(ev) = trimmed.strip_prefix("event:") {
+                            event_name = ev.trim().to_owned();
+                        } else if let Some(data) = trimmed.strip_prefix("data:") {
+                            if !data_buf.is_empty() {
+                                data_buf.push('\n');
+                            }
+                            data_buf.push_str(data.trim_start());
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(PtyEvent::Closed(Some(format!(
+                            "coordinator stream read: {err}"
+                        ))));
+                        break;
+                    }
+                }
+            }
+        });
+
+        self.pty_master = None;
+        self.pty_writer = None;
+        self.pty_child = None;
+        self.rx = Some(rx);
+        self.stop_flag = stop;
+        self.transport = HcTransportKind::CoordinatorStream;
+        self.needs_http_fallback = false;
+        self.last_error = None;
+        Ok(())
     }
 
     fn try_start_pty(&mut self, cols: u16, rows: u16) -> Result<(), String> {
@@ -271,15 +410,30 @@ impl HcRioSession {
             }
         }
         if let Some(err_opt) = closed_msg {
+            let prev_transport = self.transport;
             self.stop_pty();
+            if prev_transport == HcTransportKind::LivePty
+                && self.bytes_received == 0
+                && !self.coordinator_stream_tried
+                && self.try_start_coordinator_stream().is_ok()
+            {
+                if updated {
+                    self.grid = self.terminal.snapshot();
+                }
+                return updated;
+            }
             self.transport = HcTransportKind::HttpSnapshot;
             if self.bytes_received == 0 {
                 self.needs_http_fallback = true;
                 self.last_error = Some(err_opt.unwrap_or_else(|| {
-                    "hc attach exited before streaming; using HTTP capture".to_owned()
+                    if prev_transport == HcTransportKind::CoordinatorStream {
+                        "coordinator stream closed before output; using HTTP capture".to_owned()
+                    } else {
+                        "hc attach exited before streaming; using HTTP capture".to_owned()
+                    }
                 }));
             } else if let Some(err) = err_opt {
-                self.last_error = Some(format!("hc attach closed: {err}"));
+                self.last_error = Some(format!("stream closed: {err}"));
             }
         }
         if updated {
@@ -928,5 +1082,15 @@ mod tests {
             grid_size_for_bounds(Size::new(1.0, 1.0)),
             (MIN_SIDE, MIN_SIDE)
         );
+    }
+
+    #[test]
+    fn transport_kind_badge_labels_include_coordinator_stream() {
+        assert_eq!(HcTransportKind::LivePty.badge_label(), "HC LIVE PTY");
+        assert_eq!(
+            HcTransportKind::CoordinatorStream.badge_label(),
+            "COORDINATOR STREAM"
+        );
+        assert_eq!(HcTransportKind::HttpSnapshot.badge_label(), "HTTP SNAPSHOT");
     }
 }

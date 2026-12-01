@@ -24,31 +24,38 @@ use iced::widget::{
     scrollable, text, text_editor, text_input, vertical_rule,
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, window};
+use kiln_fleet_core::wire_types::{PaneControlStateDto, PresenceEntryDto};
 
-use crate::client::{MutationOutcome, PaneCaptureResult, WatchStepOutcome};
+use crate::client::{
+    MutationError, MutationOutcome, PaneCaptureResult, WatchStepOutcome, WorkScopeBatch,
+};
 use crate::core::{
     AutoscaleDecisionView, COCKPIT_TABS, CairnArtifactTab, CairnChangeDetailView, CairnCreateForm,
-    CairnPromoteForm, CairnStageFilter, CairnValidationResultView, CockpitSnapshot, CockpitTab,
-    ComputeScaleInput, DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS,
-    DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_AUTOSCALE_PROVIDER,
-    DEFAULT_CAIRN_ARCHIVE_REASON, DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
-    DEFAULT_CAIRN_PROMOTE_PRIORITY, DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL,
-    DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DEFAULT_WORK_CANCEL_REASON, DeltaApplyOutcome,
-    GaugeAnimator, LivePolicyView, MAX_MACHINE_SLOT_CAP, MAX_TOP_CAIRN_REPOS, MAX_TOP_WORK_REPOS,
-    MAX_WORK_PRIORITY, PendingMutation, ProjectEnrollForm, RemediationPreview, SAMPLE_EGGLOG_MERGE,
+    CairnPromoteForm, CairnStageFilter, CairnValidationResultView, CallerPermissions,
+    CockpitSnapshot, CockpitTab, ComputeScaleInput, ConflictBanner, DEFAULT_AUTOSCALE_MAX_WORKERS,
+    DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE,
+    DEFAULT_AUTOSCALE_PROVIDER, DEFAULT_CAIRN_ARCHIVE_REASON,
+    DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS, DEFAULT_CAIRN_PROMOTE_PRIORITY,
+    DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
+    DEFAULT_WORK_CANCEL_REASON, DeltaApplyOutcome, FetchOutcome, GaugeAnimator, LivePolicyView,
+    MAX_MACHINE_SLOT_CAP, MAX_TOP_CAIRN_REPOS, MAX_TOP_WORK_REPOS, MAX_WORK_PRIORITY,
+    PendingMutation, ProjectEnrollForm, RemediationPreview, SAMPLE_EGGLOG_MERGE,
     SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, WORK_PAGE_SIZE, WorkAdmitForm, WorkSortMode,
     WorkStatusFilter, abbreviate_id, active_attempt_count, apply_watch_batch,
-    build_compute_scale_payload, build_panes_view_model, check_freshness,
-    classify_attempt_phase_tone, classify_cairn_stage_tone, classify_egglog_output,
-    classify_herdr_pane_badge, classify_merge_train_status_tone, classify_work_badge,
-    condition_signal_tone, filter_and_sort_work, filter_cairn_changes, finalizer_clearable_keys,
+    build_compute_scale_payload, build_panes_view_model, build_presence_heartbeat_request,
+    check_freshness, classify_attempt_phase_tone, classify_cairn_stage_tone,
+    classify_egglog_output, classify_herdr_pane_badge, classify_merge_train_status_tone,
+    classify_work_badge, condition_signal_tone, derive_pane_control_ui,
+    filter_and_sort_work_scoped, filter_cairn_changes, finalizer_clearable_keys,
     format_condition_badge_label, format_endpoint_label, format_herdr_pane_subtitle,
-    format_machine_conditions_summary, format_plain_snapshot, format_work_secondary_meta,
-    machine_matches_filter, matches_filter, merge_train_entry_matches_filter,
-    normalize_attempt_prompt, normalize_force_clear_reason, pane_meta_key, project_matches_filter,
-    summarize_cairn_repos, summarize_cairn_stages, summarize_work_queue, summarize_work_repos,
-    tab_label, validate_cairn_create_form, validate_cairn_promote_inputs,
-    validate_project_enroll_form, validate_work_admit_form, verify_egglog_offline, work_meta_key,
+    format_machine_conditions_summary, format_plain_snapshot, format_viewing_indicator,
+    format_whoami_badge, format_work_secondary_meta, machine_matches_filter, matches_filter,
+    merge_train_entry_matches_filter, normalize_attempt_prompt, normalize_force_clear_reason,
+    pane_meta_key, project_matches_filter, summarize_cairn_repos, summarize_cairn_stages,
+    summarize_fairness_strip, summarize_work_queue, summarize_work_repos, tab_label,
+    validate_cairn_create_form, validate_cairn_promote_inputs, validate_project_enroll_form,
+    validate_work_admit_form, verify_egglog_offline, viewers_for_cairn_change, viewers_for_pane,
+    work_meta_key,
 };
 use crate::rio_terminal::{HcRioSession, HcTransportKind, RioTerminalAction, RioTerminalCanvas};
 use crate::theme::{
@@ -182,9 +189,11 @@ struct CockpitApp {
     last_frame: Option<Instant>,
     fps_estimate: f32,
     pending: Option<PendingMutation>,
+    conflict_banner: Option<ConflictBanner>,
     notice: Option<String>,
     loading: bool,
     rio_session: Option<HcRioSession>,
+    pane_control: Option<PaneControlStateDto>,
     rio_focused: bool,
     rio_interactive: bool,
     rio_quick_send: String,
@@ -195,6 +204,7 @@ struct CockpitApp {
     capture_in_flight: Option<(String, String)>,
     work_status_filter: WorkStatusFilter,
     work_repo_filter: Option<String>,
+    work_mine_only: bool,
     work_sort_mode: WorkSortMode,
     work_show_admit_form: bool,
     work_admit_form: WorkAdmitForm,
@@ -229,6 +239,7 @@ enum Message {
     Tick,
     RefreshNow,
     SnapshotLoaded(u64, Box<CockpitSnapshot>),
+    SnapshotChecked(u64, FetchOutcome<Box<CockpitSnapshot>>),
     WatchChecked(u64, WatchStepOutcome),
     SseEventArrived(u64, Result<String, String>),
     KeyPressed(Key, Modifiers),
@@ -236,18 +247,25 @@ enum Message {
     SwitchEndpoint(String),
     ToggleTheme,
     DismissNotice,
+    DismissConflict,
+    ReloadAfterConflict,
     FilterChanged(String),
     NudgeChanged(String),
     FinalizerReasonChanged(String),
     RequestMutation(PendingMutation),
     ConfirmMutation,
     CancelMutation,
-    MutationFinished(u64, Result<MutationOutcome, String>),
+    MutationFinished(u64, Result<MutationOutcome, MutationError>),
     PreviewRemediation,
     RemediationPreviewed(u64, Result<RemediationPreview, String>),
     PlanComputeScale,
     ComputeScalePlanned(u64, Result<AutoscaleDecisionView, String>),
     OpenRioPane(String, String),
+    PaneControlLoaded(u64, Result<PaneControlStateDto, String>),
+    AcquirePaneControl(bool),
+    ReleasePaneControl(bool),
+    PaneControlMutated(u64, Result<PaneControlStateDto, MutationError>),
+    PresenceHeartbeatSent(u64, Result<PresenceEntryDto, String>),
     RioPtyTick,
     RioAction(RioTerminalAction),
     ToggleRioMode,
@@ -257,13 +275,15 @@ enum Message {
     RioSendEsc,
     RioInterruptPane,
     RioClipboardLoaded(Option<String>),
-    RioWindowOpFinished(u64, Result<String, String>),
+    RioWindowOpFinished(u64, Result<String, MutationError>),
     DetachRio,
     CapturePollTick,
     TogglePaneCaptureLive,
     PaneCaptured(u64, bool, Result<PaneCaptureResult, String>),
     SetWorkStatusFilter(WorkStatusFilter),
     ToggleWorkRepoFilter(Option<String>),
+    ToggleWorkMineOnly,
+    WorkScopedLoaded(u64, Result<FetchOutcome<WorkScopeBatch>, String>),
     CycleWorkSortMode,
     ToggleWorkAdmitForm,
     WorkAdmitRepoChanged(String),
@@ -299,7 +319,7 @@ enum Message {
     CairnDependInputChanged(String),
     AddCairnDependency,
     ValidateCairnNow(String, String),
-    CairnValidatedNow(u64, Result<MutationOutcome, String>),
+    CairnValidatedNow(u64, Result<MutationOutcome, MutationError>),
     CairnPromotePriorityChanged(String),
     CairnPromoteBudgetChanged(String),
     CairnPromotePathsChanged(String),
@@ -338,9 +358,11 @@ impl CockpitApp {
             last_frame: None,
             fps_estimate: 60.0,
             pending: None,
+            conflict_banner: None,
             notice: None,
             loading: true,
             rio_session: None,
+            pane_control: None,
             rio_focused: false,
             rio_interactive: false,
             rio_quick_send: String::new(),
@@ -351,6 +373,7 @@ impl CockpitApp {
             capture_in_flight: None,
             work_status_filter: WorkStatusFilter::All,
             work_repo_filter: None,
+            work_mine_only: false,
             work_sort_mode: WorkSortMode::Priority,
             work_show_admit_form: false,
             work_admit_form: WorkAdmitForm::default(),
@@ -398,9 +421,37 @@ impl CockpitApp {
 
     fn detach_rio_session(&mut self) {
         self.rio_session = None;
+        self.pane_control = None;
         self.rio_focused = false;
         self.pane_capture_inflight = false;
         self.capture_in_flight = None;
+    }
+
+    fn current_expected_rv(&self) -> Option<u64> {
+        let rv = self.last_watch_rv.max(self.snapshot.head_rv);
+        (rv > 0).then_some(rv)
+    }
+
+    fn caller_permissions(&self) -> CallerPermissions {
+        CallerPermissions::from_whoami(self.snapshot.whoami.as_ref())
+    }
+
+    fn presence_heartbeat_task(&self) -> Task<Message> {
+        let active_pane = self
+            .rio_session
+            .as_ref()
+            .map(|s| (s.machine.as_str(), s.pane_id.as_str()));
+        let active_cairn = self
+            .cairn_inspected
+            .as_ref()
+            .map(|(r, c, _)| (r.as_str(), c.as_str()));
+        let req = build_presence_heartbeat_request(self.tab, active_pane, active_cairn);
+        let url = self.url.clone();
+        let ep_gen = self.endpoint_gen;
+        off_thread_task(
+            move || client::send_presence_heartbeat(&url, &req),
+            move |res| Message::PresenceHeartbeatSent(ep_gen, res),
+        )
     }
 
     fn title(&self) -> String {
@@ -420,8 +471,8 @@ impl CockpitApp {
             && let Some(session) = &self.rio_session
         {
             match session.transport {
-                HcTransportKind::LivePty => {
-                    // ~30-60 FPS PTY reader drain ONLY while a live Rio session is attached.
+                HcTransportKind::LivePty | HcTransportKind::CoordinatorStream => {
+                    // ~30-60 FPS PTY/SSE reader drain ONLY while a live Rio session is attached.
                     subs.push(
                         iced::time::every(RIO_PTY_POLL_INTERVAL).map(|_| Message::RioPtyTick),
                     );
@@ -475,6 +526,12 @@ impl CockpitApp {
                             move || client::poll_watch_or_resync(&url, current_rv),
                             move |outcome| Message::WatchChecked(ep_gen, outcome),
                         ));
+                    } else if self.snapshot.observed_at_ms > 0 {
+                        let prev = self.snapshot.clone();
+                        tasks.push(off_thread_task(
+                            move || client::fetch_snapshot_cached(&url, Some(&prev)).map(Box::new),
+                            move |outcome| Message::SnapshotChecked(ep_gen, outcome),
+                        ));
                     } else {
                         tasks.push(off_thread_task(
                             move || Box::new(client::fetch_snapshot(&url)),
@@ -489,6 +546,20 @@ impl CockpitApp {
                         move || client::wait_next_sse_event(&sse_url),
                         move |res| Message::SseEventArrived(ep_gen, res),
                     ));
+                }
+                if let Some(session) = &self.rio_session
+                    && self.tick_count.is_multiple_of(3)
+                {
+                    let url = self.url.clone();
+                    let machine = session.machine.clone();
+                    let pane_id = session.pane_id.clone();
+                    tasks.push(off_thread_task(
+                        move || client::fetch_pane_control(&url, &machine, &pane_id),
+                        move |res| Message::PaneControlLoaded(ep_gen, res),
+                    ));
+                    tasks.push(self.presence_heartbeat_task());
+                } else if self.cairn_inspected.is_some() && self.tick_count.is_multiple_of(5) {
+                    tasks.push(self.presence_heartbeat_task());
                 }
                 Task::batch(tasks)
             }
@@ -521,6 +592,25 @@ impl CockpitApp {
                 self.last_watch_rv = snap.head_rv;
                 self.gauges.set_targets(&snap.machines);
                 self.snapshot = *snap;
+                Task::none()
+            }
+            Message::SnapshotChecked(ep_gen, outcome) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                self.loading = false;
+                match outcome {
+                    FetchOutcome::Modified(snap) => {
+                        self.last_watch_rv = snap.head_rv;
+                        self.gauges.set_targets(&snap.machines);
+                        self.snapshot = *snap;
+                    }
+                    FetchOutcome::NotModified => {
+                        // Server confirmed HTTP 304; refresh observation timestamp without re-parsing or UI churn.
+                        self.snapshot.observed_at_ms = client::unix_now_ms();
+                        self.snapshot.error = None;
+                    }
+                }
                 Task::none()
             }
             Message::WatchChecked(ep_gen, outcome) => {
@@ -672,7 +762,9 @@ impl CockpitApp {
                 self.tick_count = 0;
                 self.url = next_url;
                 self.pending = None;
+                self.conflict_banner = None;
                 self.notice = None;
+                client::clear_etag_cache();
                 self.detach_rio_session();
                 self.work_inspected_key = None;
                 self.cairn_inspected = None;
@@ -713,6 +805,53 @@ impl CockpitApp {
             Message::DismissNotice => {
                 self.notice = None;
                 Task::none()
+            }
+            Message::DismissConflict => {
+                self.conflict_banner = None;
+                Task::none()
+            }
+            Message::ReloadAfterConflict => {
+                self.conflict_banner = None;
+                self.notice = Some("Reloading latest state from coordinator…".to_owned());
+                client::clear_etag_cache();
+                let ep_gen = self.endpoint_gen;
+                let url = self.url.clone();
+                self.loading = true;
+                let mut tasks = vec![off_thread_task(
+                    move || Box::new(client::fetch_snapshot(&url)),
+                    move |snap| Message::SnapshotLoaded(ep_gen, snap),
+                )];
+                if let Some((repo, change_id, archived)) = &self.cairn_inspected {
+                    let detail_url = self.url.clone();
+                    let detail_repo = repo.clone();
+                    let detail_id = change_id.clone();
+                    let map_repo = repo.clone();
+                    let map_id = change_id.clone();
+                    let detail_arch = *archived;
+                    tasks.push(off_thread_task(
+                        move || {
+                            client::fetch_cairn_detail(
+                                &detail_url,
+                                &detail_repo,
+                                &detail_id,
+                                detail_arch,
+                            )
+                        },
+                        move |r| {
+                            Message::CairnDetailLoaded(ep_gen, map_repo.clone(), map_id.clone(), r)
+                        },
+                    ));
+                }
+                if let Some(session) = &self.rio_session {
+                    let ctrl_url = self.url.clone();
+                    let machine = session.machine.clone();
+                    let pane_id = session.pane_id.clone();
+                    tasks.push(off_thread_task(
+                        move || client::fetch_pane_control(&ctrl_url, &machine, &pane_id),
+                        move |res| Message::PaneControlLoaded(ep_gen, res),
+                    ));
+                }
+                Task::batch(tasks)
             }
             Message::FilterChanged(value) => {
                 self.filter = value;
@@ -819,7 +958,12 @@ impl CockpitApp {
                         }
                         Task::batch(tasks)
                     }
-                    Err(err) => {
+                    Err(MutationError::Conflict(banner)) => {
+                        self.notice = None;
+                        self.conflict_banner = Some(banner);
+                        Task::none()
+                    }
+                    Err(MutationError::Message(err)) => {
                         self.notice = Some(format!("Action failed: {err}"));
                         Task::none()
                     }
@@ -912,6 +1056,14 @@ impl CockpitApp {
                     .pane_meta
                     .get(&pane_meta_key(&machine, &pane_id))
                     .and_then(|m| m.terminal_id.clone());
+                let stream_url = client::build_pane_stream_url(
+                    &self.url,
+                    &machine,
+                    &pane_id,
+                    !self.rio_interactive,
+                );
+                let auth_header = client::auth_header_value();
+                let prefer_coordinator_stream = self.url.starts_with("https://");
                 let session = HcRioSession::attach(
                     &machine,
                     &pane_id,
@@ -919,36 +1071,142 @@ impl CockpitApp {
                     self.rio_interactive,
                     self.rio_cols,
                     self.rio_rows,
+                    stream_url,
+                    auth_header,
+                    prefer_coordinator_stream,
                 );
-                let needs_http = session.transport == HcTransportKind::HttpSnapshot
-                    || session.needs_http_fallback;
+                let transport = session.transport;
+                let needs_http =
+                    transport == HcTransportKind::HttpSnapshot || session.needs_http_fallback;
                 let target = session.target_address.clone();
                 self.rio_focused = self.rio_interactive;
+                self.pane_control = None;
                 self.rio_session = Some(session);
+
+                let ep_gen = self.endpoint_gen;
+                let ctrl_url = self.url.clone();
+                let ctrl_machine = machine.clone();
+                let ctrl_pane = pane_id.clone();
+                let mut tasks = vec![
+                    off_thread_task(
+                        move || client::fetch_pane_control(&ctrl_url, &ctrl_machine, &ctrl_pane),
+                        move |res| Message::PaneControlLoaded(ep_gen, res),
+                    ),
+                    self.presence_heartbeat_task(),
+                ];
 
                 if needs_http {
                     let url = self.url.clone();
-                    let ep_gen = self.endpoint_gen;
                     self.pane_capture_inflight = true;
                     self.capture_in_flight = Some((machine.clone(), pane_id.clone()));
                     self.notice = Some(format!("Rio HTTP capture {machine}:{pane_id}..."));
-                    off_thread_task(
+                    tasks.push(off_thread_task(
                         move || client::capture_pane(&url, &machine, &pane_id),
                         move |res| Message::PaneCaptured(ep_gen, false, res),
-                    )
+                    ));
                 } else {
                     self.pane_capture_inflight = false;
                     self.capture_in_flight = None;
+                    let transport_str = transport.badge_label();
                     self.notice = Some(format!(
-                        "Attached Rio {} to {target}",
+                        "Attached Rio {} ({transport_str}) to {target}",
                         if self.rio_interactive {
                             "INTERACTIVE"
                         } else {
                             "OBSERVE"
                         }
                     ));
-                    Task::none()
                 }
+                Task::batch(tasks)
+            }
+            Message::PaneControlLoaded(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                if let Ok(state) = res
+                    && let Some(session) = &self.rio_session
+                    && session.machine == state.machine
+                    && session.pane_id == state.pane_id
+                {
+                    self.pane_control = Some(state);
+                }
+                Task::none()
+            }
+            Message::AcquirePaneControl(force) => {
+                let perms = self.caller_permissions();
+                if !perms.can_control_panes || (force && !perms.is_admin) {
+                    self.notice = Some("Insufficient role permission for pane control.".to_owned());
+                    return Task::none();
+                }
+                let Some(session) = &self.rio_session else {
+                    return Task::none();
+                };
+                let url = self.url.clone();
+                let machine = session.machine.clone();
+                let pane_id = session.pane_id.clone();
+                let ep_gen = self.endpoint_gen;
+                off_thread_task(
+                    move || client::acquire_pane_control(&url, &machine, &pane_id, None, force),
+                    move |res| Message::PaneControlMutated(ep_gen, res),
+                )
+            }
+            Message::ReleasePaneControl(force) => {
+                let Some(session) = &self.rio_session else {
+                    return Task::none();
+                };
+                let url = self.url.clone();
+                let machine = session.machine.clone();
+                let pane_id = session.pane_id.clone();
+                let ep_gen = self.endpoint_gen;
+                off_thread_task(
+                    move || client::release_pane_control(&url, &machine, &pane_id, force),
+                    move |res| Message::PaneControlMutated(ep_gen, res),
+                )
+            }
+            Message::PaneControlMutated(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                match res {
+                    Ok(state) => {
+                        let status_msg = match &state.controller {
+                            Some(holder) => {
+                                format!("Pane control held by {} (fence {}).", holder, state.fence)
+                            }
+                            None => format!(
+                                "Released pane control on {}:{}.",
+                                state.machine, state.pane_id
+                            ),
+                        };
+                        self.pane_control = Some(state);
+                        self.conflict_banner = None;
+                        self.notice = Some(status_msg);
+                    }
+                    Err(MutationError::Conflict(banner)) => {
+                        self.notice = None;
+                        self.conflict_banner = Some(banner);
+                    }
+                    Err(MutationError::Message(err)) => {
+                        self.notice = Some(format!("Pane control failed: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::PresenceHeartbeatSent(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                if let Ok(entry) = res {
+                    if let Some(existing) = self.snapshot.presence.iter_mut().find(|p| {
+                        p.principal == entry.principal
+                            && p.machine_of_caller == entry.machine_of_caller
+                    }) {
+                        *existing = entry;
+                    } else {
+                        self.snapshot.presence.push(entry);
+                    }
+                }
+                Task::none()
             }
             Message::RioPtyTick => {
                 let mut trigger_http_fallback: Option<(String, String)> = None;
@@ -1216,7 +1474,11 @@ impl CockpitApp {
                             );
                         }
                     }
-                    Err(err) => {
+                    Err(MutationError::Conflict(banner)) => {
+                        self.notice = None;
+                        self.conflict_banner = Some(banner);
+                    }
+                    Err(MutationError::Message(err)) => {
                         self.notice = Some(format!("Window command failed: {err}"));
                     }
                 }
@@ -1300,6 +1562,27 @@ impl CockpitApp {
                     self.work_repo_filter = None;
                 } else {
                     self.work_repo_filter = repo;
+                }
+                Task::none()
+            }
+            Message::ToggleWorkMineOnly => {
+                self.work_mine_only = !self.work_mine_only;
+                let mine = self.work_mine_only;
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                off_thread_task(
+                    move || client::fetch_work_scoped(&url, mine),
+                    move |res| Message::WorkScopedLoaded(ep_gen, res),
+                )
+            }
+            Message::WorkScopedLoaded(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                if let Ok(FetchOutcome::Modified(batch)) = res {
+                    self.snapshot.work = batch.work;
+                    self.snapshot.work_meta = batch.work_meta;
+                    self.snapshot.work_summary = batch.work_summary;
                 }
                 Task::none()
             }
@@ -1396,7 +1679,10 @@ impl CockpitApp {
             }
             Message::SubmitProjectEnroll => {
                 match validate_project_enroll_form(&self.project_enroll_form) {
-                    Ok(mutation) => {
+                    Ok(mut mutation) => {
+                        if let PendingMutation::EnrollProject { expected_rv, .. } = &mut mutation {
+                            *expected_rv = self.current_expected_rv();
+                        }
                         self.pending = Some(mutation);
                         self.notice = None;
                     }
@@ -1481,20 +1767,26 @@ impl CockpitApp {
                 self.cairn_promote_form = CairnPromoteForm::default();
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
-                off_thread_task(
-                    move || client::fetch_cairn_detail(&url, &repository, &change_id, archived),
-                    move |res| match &res {
-                        Ok(d) => Message::CairnDetailLoaded(
-                            ep_gen,
-                            d.repository.clone(),
-                            d.change_id.clone(),
-                            res,
-                        ),
-                        Err(_) => {
-                            Message::CairnDetailLoaded(ep_gen, String::new(), String::new(), res)
-                        }
-                    },
-                )
+                Task::batch([
+                    off_thread_task(
+                        move || client::fetch_cairn_detail(&url, &repository, &change_id, archived),
+                        move |res| match &res {
+                            Ok(d) => Message::CairnDetailLoaded(
+                                ep_gen,
+                                d.repository.clone(),
+                                d.change_id.clone(),
+                                res,
+                            ),
+                            Err(_) => Message::CairnDetailLoaded(
+                                ep_gen,
+                                String::new(),
+                                String::new(),
+                                res,
+                            ),
+                        },
+                    ),
+                    self.presence_heartbeat_task(),
+                ])
             }
             Message::CloseCairnInspector => {
                 self.cairn_inspected = None;
@@ -1566,11 +1858,16 @@ impl CockpitApp {
                     self.notice = Some("Artifact content must not be empty.".to_owned());
                     return Task::none();
                 }
+                let expected_blake3 = self
+                    .cairn_detail
+                    .as_ref()
+                    .and_then(|d| d.artifact_blake3(self.cairn_artifact_tab));
                 self.pending = Some(PendingMutation::CairnUpdateArtifact {
                     repository: repo.clone(),
                     change_id: change_id.clone(),
                     artifact: self.cairn_artifact_tab.as_wire_str().to_owned(),
                     content,
+                    expected_blake3,
                 });
                 Task::none()
             }
@@ -1624,7 +1921,12 @@ impl CockpitApp {
                             move |snap| Message::SnapshotLoaded(ep_gen, snap),
                         )
                     }
-                    Err(err) => {
+                    Err(MutationError::Conflict(banner)) => {
+                        self.notice = None;
+                        self.conflict_banner = Some(banner);
+                        Task::none()
+                    }
+                    Err(MutationError::Message(err)) => {
                         self.notice = Some(format!("Validation failed: {err}"));
                         Task::none()
                     }
@@ -1972,6 +2274,36 @@ impl CockpitApp {
             );
         }
 
+        if let Some(conflict) = &self.conflict_banner {
+            content = content.push(
+                container(
+                    row![
+                        text(&conflict.title)
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.warning),
+                        text(&conflict.detail)
+                            .size(12)
+                            .color(p.foreground)
+                            .width(Length::Fill),
+                        button(text("RELOAD LATEST").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::primary_button_style(p))
+                            .padding([6, 12])
+                            .on_press(Message::ReloadAfterConflict),
+                        button(text("×").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::ghost_button_style(p))
+                            .padding([4, 8])
+                            .on_press(Message::DismissConflict),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(theme::confirm_banner_style(p)),
+            );
+        }
+
         if let Some(err) = &self.snapshot.error {
             content = content.push(
                 container(
@@ -2024,6 +2356,23 @@ impl CockpitApp {
             ]
             .spacing(10)
             .align_y(Alignment::Center);
+
+            if self.tab == CockpitTab::Work {
+                filter_row = filter_row.push(
+                    button(
+                        text(if self.work_mine_only {
+                            "MINE ONLY ✓"
+                        } else {
+                            "MINE ONLY"
+                        })
+                        .font(FONT_MONO_BOLD)
+                        .size(10),
+                    )
+                    .style(theme::action_button_style(p, self.work_mine_only))
+                    .padding([7, 10])
+                    .on_press(Message::ToggleWorkMineOnly),
+                );
+            }
 
             if !self.filter.is_empty() {
                 filter_row = filter_row.push(
@@ -2130,6 +2479,7 @@ impl CockpitApp {
             format!("DISPATCH: {}", self.snapshot.dispatch_state.to_uppercase()),
         );
 
+        let perms = self.caller_permissions();
         let dispatch_btn = button(
             text(if is_paused { "RESUME" } else { "PAUSE" })
                 .font(FONT_MONO_BOLD)
@@ -2137,9 +2487,9 @@ impl CockpitApp {
         )
         .style(theme::action_button_style(p, is_paused))
         .padding([6, 12])
-        .on_press(Message::RequestMutation(PendingMutation::DispatchPause {
-            pause: !is_paused,
-        }));
+        .on_press_maybe(perms.is_admin.then_some(Message::RequestMutation(
+            PendingMutation::DispatchPause { pause: !is_paused },
+        )));
 
         let pending_approvals = self
             .snapshot
@@ -2151,6 +2501,10 @@ impl CockpitApp {
         let mut telemetry_badges = row![conn_pill, rv_badge, fin_badge]
             .spacing(8)
             .align_y(Alignment::Center);
+        if let Some(whoami) = &self.snapshot.whoami {
+            let (badge_label, badge_tone) = format_whoami_badge(whoami);
+            telemetry_badges = telemetry_badges.push(signal_badge(p, badge_tone, badge_label));
+        }
         if let Some(wi) = &self.snapshot.workload_identity {
             let kid_label = wi
                 .active_kid
@@ -3523,19 +3877,24 @@ impl CockpitApp {
     }
 
     fn view_work(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
+        let expected_rv = self.current_expected_rv();
         let counts = summarize_work_queue(
             &self.snapshot.work,
             &self.snapshot.work_meta,
             &self.snapshot.work_summary,
         );
         let top_repos = summarize_work_repos(&self.snapshot.work);
-        let filtered_all = filter_and_sort_work(
+        let filtered_all = filter_and_sort_work_scoped(
             &self.snapshot.work,
             &self.snapshot.work_meta,
             self.work_status_filter,
             self.work_repo_filter.as_deref(),
             &self.filter,
             self.work_sort_mode,
+            self.work_mine_only
+                .then_some(self.snapshot.whoami.as_ref())
+                .flatten(),
         );
         let total_matching = filtered_all.len();
         let display_limit = if self.work_show_all {
@@ -3609,7 +3968,11 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, !self.work_show_admit_form))
                 .padding([5, 11])
-                .on_press(Message::ToggleWorkAdmitForm),
+                .on_press_maybe(
+                    perms
+                        .can_mutate_work
+                        .then_some(Message::ToggleWorkAdmitForm),
+                ),
             );
 
         // Action Bar row 2: Repo quick-filter chips (ALL REPOS + top 6).
@@ -3660,6 +4023,51 @@ impl CockpitApp {
                 .padding([9, 16])
                 .width(Length::Fill),
         ];
+
+        if let Some(fairness) = &self.snapshot.fairness {
+            let strip = summarize_fairness_strip(fairness);
+            let mut fair_row = row![
+                text("FAIR-SHARE")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground),
+                signal_badge(p, SignalTone::Info, strip.total_label),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if strip.tenant_pills.is_empty() {
+                fair_row = fair_row.push(
+                    text("No active tenant allocations")
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground),
+                );
+            } else {
+                for pill in strip.tenant_pills.into_iter().take(6) {
+                    let label = match pill.gpu_label {
+                        Some(gpu) => format!(
+                            "{} {} · {}% · {gpu} · Q{}",
+                            pill.tenant, pill.slots_label, pill.share_pct, pill.queued
+                        ),
+                        None => format!(
+                            "{} {} · {}% · Q{}",
+                            pill.tenant, pill.slots_label, pill.share_pct, pill.queued
+                        ),
+                    };
+                    fair_row = fair_row.push(signal_badge(p, pill.tone, label));
+                }
+            }
+
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(fair_row)
+                        .padding([7, 16])
+                        .width(Length::Fill)
+                        .style(theme::table_head_style(p)),
+                );
+        }
 
         if self.work_show_admit_form {
             let form = &self.work_admit_form;
@@ -3735,7 +4143,9 @@ impl CockpitApp {
                         button(text("ADMIT").font(FONT_MONO_BOLD).size(11))
                             .style(theme::primary_button_style(p))
                             .padding([6, 14])
-                            .on_press(Message::SubmitWorkAdmit),
+                            .on_press_maybe(
+                                perms.can_mutate_work.then_some(Message::SubmitWorkAdmit),
+                            ),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -3851,23 +4261,25 @@ impl CockpitApp {
                         button(text("→ FLEET").font(FONT_MONO_BOLD).size(10))
                             .style(theme::secondary_button_style(p))
                             .padding([4, 8])
-                            .on_press(Message::RequestMutation(
-                                PendingMutation::PromoteWorkFleet {
+                            .on_press_maybe(perms.can_mutate_work.then(|| {
+                                Message::RequestMutation(PendingMutation::PromoteWorkFleet {
                                     work_id: work_id.clone(),
                                     title: w.title.clone(),
                                     interactive: true,
-                                },
-                            )),
+                                })
+                            })),
                     );
                 } else if status == "EXH" {
                     quick_actions = quick_actions.push(
                         button(text("+2 RETRY").font(FONT_MONO_BOLD).size(10))
                             .style(theme::secondary_button_style(p))
                             .padding([4, 8])
-                            .on_press(Message::RequestMutation(PendingMutation::ResetWorkBudget {
-                                work_id: work_id.clone(),
-                                title: w.title.clone(),
-                                add_attempts: 2,
+                            .on_press_maybe(perms.can_mutate_work.then(|| {
+                                Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                                    work_id: work_id.clone(),
+                                    title: w.title.clone(),
+                                    add_attempts: 2,
+                                })
                             })),
                     );
                 }
@@ -3876,23 +4288,26 @@ impl CockpitApp {
                         button(text("BOOST").font(FONT_MONO_BOLD).size(10))
                             .style(theme::secondary_button_style(p))
                             .padding([4, 8])
-                            .on_press(Message::RequestMutation(
-                                PendingMutation::ReprioritizeWork {
+                            .on_press_maybe(perms.can_mutate_work.then(|| {
+                                Message::RequestMutation(PendingMutation::ReprioritizeWork {
                                     work_id: work_id.clone(),
                                     title: w.title.clone(),
                                     priority: 90,
-                                },
-                            )),
+                                    expected_rv,
+                                })
+                            })),
                     );
                 }
                 quick_actions = quick_actions.push(
                     button(text("CANCEL").font(FONT_MONO_BOLD).size(10))
                         .style(theme::danger_button_style(p))
                         .padding([4, 8])
-                        .on_press(Message::RequestMutation(PendingMutation::CancelWork {
-                            work_id: work_id.clone(),
-                            title: w.title.clone(),
-                            reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                        .on_press_maybe(perms.can_mutate_work.then(|| {
+                            Message::RequestMutation(PendingMutation::CancelWork {
+                                work_id: work_id.clone(),
+                                title: w.title.clone(),
+                                reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                            })
                         })),
                 );
             }
@@ -4075,6 +4490,8 @@ impl CockpitApp {
         .spacing(4);
 
         if !work_id.is_empty() {
+            let perms = self.caller_permissions();
+            let expected_rv = self.current_expected_rv();
             let p_minus_10 = w.priority.saturating_sub(10).max(1);
             let p_plus_10 = w.priority.saturating_add(10).min(MAX_WORK_PRIORITY);
             let next_interactive = !w.interactive;
@@ -4082,40 +4499,45 @@ impl CockpitApp {
                 button(text("P-10").font(FONT_MONO_BOLD).size(10))
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::ReprioritizeWork {
+                    .on_press_maybe(perms.can_mutate_work.then(|| {
+                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
                             work_id: work_id.to_owned(),
                             title: w.title.clone(),
                             priority: p_minus_10,
-                        }
-                    )),
+                            expected_rv,
+                        })
+                    })),
                 button(text("P+10").font(FONT_MONO_BOLD).size(10))
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::ReprioritizeWork {
+                    .on_press_maybe(perms.can_mutate_work.then(|| {
+                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
                             work_id: work_id.to_owned(),
                             title: w.title.clone(),
                             priority: p_plus_10,
-                        }
-                    )),
+                            expected_rv,
+                        })
+                    })),
                 button(text("BOOST P90").font(FONT_MONO_BOLD).size(10))
                     .style(theme::primary_button_style(p))
                     .padding([5, 9])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::ReprioritizeWork {
+                    .on_press_maybe(perms.can_mutate_work.then(|| {
+                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
                             work_id: work_id.to_owned(),
                             title: w.title.clone(),
                             priority: 90,
-                        }
-                    )),
+                            expected_rv,
+                        })
+                    })),
                 button(text("+2 RETRY").font(FONT_MONO_BOLD).size(10))
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press(Message::RequestMutation(PendingMutation::ResetWorkBudget {
-                        work_id: work_id.to_owned(),
-                        title: w.title.clone(),
-                        add_attempts: 2,
+                    .on_press_maybe(perms.can_mutate_work.then(|| {
+                        Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                            work_id: work_id.to_owned(),
+                            title: w.title.clone(),
+                            add_attempts: 2,
+                        })
                     })),
                 button(
                     text(if next_interactive {
@@ -4128,21 +4550,23 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 9])
-                .on_press(Message::RequestMutation(
-                    PendingMutation::PromoteWorkFleet {
+                .on_press_maybe(perms.can_mutate_work.then(|| {
+                    Message::RequestMutation(PendingMutation::PromoteWorkFleet {
                         work_id: work_id.to_owned(),
                         title: w.title.clone(),
                         interactive: next_interactive,
-                    }
-                )),
+                    })
+                })),
                 horizontal_space(),
                 button(text("CANCEL WORK").font(FONT_MONO_BOLD).size(10))
                     .style(theme::danger_button_style(p))
                     .padding([5, 10])
-                    .on_press(Message::RequestMutation(PendingMutation::CancelWork {
-                        work_id: work_id.to_owned(),
-                        title: w.title.clone(),
-                        reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                    .on_press_maybe(perms.can_mutate_work.then(|| {
+                        Message::RequestMutation(PendingMutation::CancelWork {
+                            work_id: work_id.to_owned(),
+                            title: w.title.clone(),
+                            reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                        })
                     })),
             ]
             .spacing(6)
@@ -4306,6 +4730,7 @@ impl CockpitApp {
     }
 
     fn view_panes(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
         let nudge_bar = container(
             row![
                 text("NUDGE PROMPT")
@@ -4485,6 +4910,17 @@ impl CockpitApp {
                     }
                 }
 
+                let other_viewers = viewers_for_pane(
+                    &self.snapshot.presence,
+                    &pane.machine,
+                    &pane.pane_id,
+                    self.snapshot.whoami.as_ref(),
+                );
+                if let Some(viewing_label) = format_viewing_indicator(&other_viewers) {
+                    title_row =
+                        title_row.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
+                }
+
                 let subtitle = format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
                 let mut left_col = column![title_row].spacing(4).width(Length::Fill);
                 if let Some(a) = item.attempt {
@@ -4512,24 +4948,24 @@ impl CockpitApp {
                             button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
                                 .style(theme::primary_button_style(p))
                                 .padding([5, 10])
-                                .on_press(Message::RequestMutation(
-                                    PendingMutation::PromptAttempt {
+                                .on_press_maybe(perms.can_control_panes.then(|| {
+                                    Message::RequestMutation(PendingMutation::PromptAttempt {
                                         attempt_id: a.attempt_id.clone(),
                                         agent_name: a.agent_name.clone(),
                                         message: nudge,
-                                    },
-                                )),
+                                    })
+                                })),
                         )
                         .push(
                             button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
                                 .style(theme::danger_button_style(p))
                                 .padding([5, 10])
-                                .on_press(Message::RequestMutation(
-                                    PendingMutation::InterruptAttempt {
+                                .on_press_maybe(perms.can_control_panes.then(|| {
+                                    Message::RequestMutation(PendingMutation::InterruptAttempt {
                                         attempt_id: a.attempt_id.clone(),
                                         agent_name: a.agent_name.clone(),
-                                    },
-                                )),
+                                    })
+                                })),
                         );
                 }
 
@@ -4615,20 +5051,22 @@ impl CockpitApp {
                     button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
                         .style(theme::primary_button_style(p))
                         .padding([5, 10])
-                        .on_press(Message::RequestMutation(PendingMutation::PromptAttempt {
-                            attempt_id: a.attempt_id.clone(),
-                            agent_name: a.agent_name.clone(),
-                            message: nudge,
+                        .on_press_maybe(perms.can_control_panes.then(|| {
+                            Message::RequestMutation(PendingMutation::PromptAttempt {
+                                attempt_id: a.attempt_id.clone(),
+                                agent_name: a.agent_name.clone(),
+                                message: nudge,
+                            })
                         })),
                     button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
                         .style(theme::danger_button_style(p))
                         .padding([5, 10])
-                        .on_press(Message::RequestMutation(
-                            PendingMutation::InterruptAttempt {
+                        .on_press_maybe(perms.can_control_panes.then(|| {
+                            Message::RequestMutation(PendingMutation::InterruptAttempt {
                                 attempt_id: a.attempt_id.clone(),
                                 agent_name: a.agent_name.clone(),
-                            }
-                        )),
+                            })
+                        })),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
@@ -4661,8 +5099,11 @@ impl CockpitApp {
         if let Some(session) = &self.rio_session {
             let transport_tone = match session.transport {
                 HcTransportKind::LivePty => SignalTone::Success,
-                HcTransportKind::HttpSnapshot => SignalTone::Info,
+                HcTransportKind::CoordinatorStream => SignalTone::Info,
+                HcTransportKind::HttpSnapshot => SignalTone::Queued,
             };
+            let ctrl_ui =
+                derive_pane_control_ui(self.pane_control.as_ref(), self.snapshot.whoami.as_ref());
             let mut header_row = row![
                 text(format!(
                     "RIO · {}:{}  {}×{}",
@@ -4676,6 +5117,7 @@ impl CockpitApp {
                     transport_tone,
                     session.transport.badge_label().to_owned(),
                 ),
+                signal_badge(p, ctrl_ui.tone, ctrl_ui.pill_label),
                 button(
                     text(if self.rio_interactive {
                         "INTERACTIVE"
@@ -4687,10 +5129,35 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, self.rio_interactive))
                 .padding([3, 8])
-                .on_press(Message::ToggleRioMode),
+                .on_press_maybe(perms.can_control_panes.then_some(Message::ToggleRioMode)),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+
+            if ctrl_ui.show_acquire {
+                header_row = header_row.push(
+                    button(text("ACQUIRE CTRL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::primary_button_style(p))
+                        .padding([3, 8])
+                        .on_press(Message::AcquirePaneControl(false)),
+                );
+            }
+            if ctrl_ui.show_release {
+                header_row = header_row.push(
+                    button(text("RELEASE CTRL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press(Message::ReleasePaneControl(false)),
+                );
+            }
+            if ctrl_ui.show_takeover {
+                header_row = header_row.push(
+                    button(text("TAKE CTRL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::danger_button_style(p))
+                        .padding([3, 8])
+                        .on_press(Message::AcquirePaneControl(true)),
+                );
+            }
 
             if session.osc_summary.is_some() {
                 header_row =
@@ -4754,19 +5221,21 @@ impl CockpitApp {
                     button(text("CTRL+C").font(FONT_MONO_BOLD).size(10))
                         .style(theme::sidebar_control_button_style())
                         .padding([3, 8])
-                        .on_press(Message::RioSendCtrlC),
+                        .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendCtrlC)),
                 )
                 .push(
                     button(text("ESC").font(FONT_MONO_BOLD).size(10))
                         .style(theme::sidebar_control_button_style())
                         .padding([3, 8])
-                        .on_press(Message::RioSendEsc),
+                        .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendEsc)),
                 )
                 .push(
                     button(text("INTERRUPT").font(FONT_MONO_BOLD).size(10))
                         .style(theme::danger_button_style(p))
                         .padding([3, 8])
-                        .on_press(Message::RioInterruptPane),
+                        .on_press_maybe(
+                            perms.can_control_panes.then_some(Message::RioInterruptPane),
+                        ),
                 )
                 .push(
                     button(text("DETACH").font(FONT_MONO_BOLD).size(10))
@@ -4812,7 +5281,11 @@ impl CockpitApp {
                 button(text("SEND").font(FONT_MONO_BOLD).size(11))
                     .style(theme::primary_button_style(p))
                     .padding([6, 12])
-                    .on_press(Message::RioQuickSendSubmit),
+                    .on_press_maybe(
+                        perms
+                            .can_control_panes
+                            .then_some(Message::RioQuickSendSubmit),
+                    ),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -4845,6 +5318,8 @@ impl CockpitApp {
     }
 
     fn view_cairn_projects_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
+        let expected_rv = self.current_expected_rv();
         let total_projects = self.snapshot.projects.len();
         let dispatchable_count = self
             .snapshot
@@ -4890,7 +5365,11 @@ impl CockpitApp {
                         !self.project_show_enroll_form
                     ))
                     .padding([5, 11])
-                    .on_press(Message::ToggleProjectEnrollForm),
+                    .on_press_maybe(
+                        perms
+                            .can_manage_projects
+                            .then_some(Message::ToggleProjectEnrollForm),
+                    ),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -4950,7 +5429,11 @@ impl CockpitApp {
                         button(text("ENROLL").font(FONT_MONO_BOLD).size(11))
                             .style(theme::primary_button_style(p))
                             .padding([6, 14])
-                            .on_press(Message::SubmitProjectEnroll),
+                            .on_press_maybe(
+                                perms
+                                    .can_manage_projects
+                                    .then_some(Message::SubmitProjectEnroll),
+                            ),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -5041,9 +5524,12 @@ impl CockpitApp {
                     button(text("REMOVE").font(FONT_MONO_BOLD).size(10))
                         .style(theme::danger_button_style(p))
                         .padding([4, 9])
-                        .on_press(Message::RequestMutation(PendingMutation::RemoveProject {
-                            repository: proj.repository.clone(),
-                            cancel_queued_work: false,
+                        .on_press_maybe(perms.can_manage_projects.then(|| {
+                            Message::RequestMutation(PendingMutation::RemoveProject {
+                                repository: proj.repository.clone(),
+                                cancel_queued_work: false,
+                                expected_rv,
+                            })
                         })),
                 ]
                 .spacing(10)
@@ -5063,6 +5549,7 @@ impl CockpitApp {
     }
 
     fn view_cairn_lifecycle_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
         let counts = summarize_cairn_stages(&self.snapshot.cairn_changes);
         let top_repos = summarize_cairn_repos(&self.snapshot.cairn_changes);
         let filtered = filter_cairn_changes(
@@ -5112,7 +5599,11 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(p, !self.cairn_show_create_form))
             .padding([5, 11])
-            .on_press(Message::ToggleCairnCreateForm),
+            .on_press_maybe(
+                perms
+                    .can_write_cairn
+                    .then_some(Message::ToggleCairnCreateForm),
+            ),
         );
 
         let mut repo_chips = row![
@@ -5207,7 +5698,9 @@ impl CockpitApp {
                     button(text("SCAFFOLD CHANGE").font(FONT_MONO_BOLD).size(11))
                         .style(theme::primary_button_style(p))
                         .padding([6, 14])
-                        .on_press(Message::SubmitCairnCreate),
+                        .on_press_maybe(
+                            perms.can_write_cairn.then_some(Message::SubmitCairnCreate),
+                        ),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -5339,24 +5832,31 @@ impl CockpitApp {
                     }
                 }
 
-                let mut info_col = column![
-                    row![
-                        signal_badge(p, stage_tone, stage_label),
-                        text(&change.change_id)
-                            .font(FONT_MONO_BOLD)
-                            .size(13)
-                            .color(p.foreground),
-                        text(&change.repository)
-                            .font(FONT_MONO)
-                            .size(11)
-                            .color(p.muted_foreground),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    stepper,
+                let mut title_row = row![
+                    signal_badge(p, stage_tone, stage_label),
+                    text(&change.change_id)
+                        .font(FONT_MONO_BOLD)
+                        .size(13)
+                        .color(p.foreground),
+                    text(&change.repository)
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
                 ]
-                .spacing(6)
-                .width(Length::Fill);
+                .spacing(8)
+                .align_y(Alignment::Center);
+                let cairn_viewers = viewers_for_cairn_change(
+                    &self.snapshot.presence,
+                    &change.repository,
+                    &change.change_id,
+                    self.snapshot.whoami.as_ref(),
+                );
+                if let Some(viewing_label) = format_viewing_indicator(&cairn_viewers) {
+                    title_row =
+                        title_row.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
+                }
+
+                let mut info_col = column![title_row, stepper].spacing(6).width(Length::Fill);
 
                 if !change.summary.is_empty() {
                     info_col = info_col.push(
@@ -5392,7 +5892,7 @@ impl CockpitApp {
                 let promote_btn = button(text("PROMOTE").font(FONT_MONO_BOLD).size(10))
                     .style(theme::primary_button_style(p))
                     .padding([5, 9])
-                    .on_press_maybe((!change.archived).then(|| {
+                    .on_press_maybe((!change.archived && perms.can_write_cairn).then(|| {
                         Message::RequestMutation(PendingMutation::CairnPromote {
                             repository: change.repository.clone(),
                             change_id: change.change_id.clone(),
@@ -5406,7 +5906,7 @@ impl CockpitApp {
                 let archive_btn = button(text("ARCHIVE").font(FONT_MONO_BOLD).size(10))
                     .style(theme::danger_button_style(p))
                     .padding([5, 9])
-                    .on_press_maybe((!change.archived).then(|| {
+                    .on_press_maybe((!change.archived && perms.can_write_cairn).then(|| {
                         Message::RequestMutation(PendingMutation::CairnArchive {
                             repository: change.repository.clone(),
                             change_id: change.change_id.clone(),
@@ -5491,6 +5991,7 @@ impl CockpitApp {
                 .into();
         };
 
+        let perms = self.caller_permissions();
         let stage_tone = classify_cairn_stage_tone(&detail.stage, detail.archived);
         let stage_label = if detail.archived {
             "ARCHIVED".to_owned()
@@ -5519,6 +6020,15 @@ impl CockpitApp {
                     .on_press(Message::SelectCairnArtifactTab(tab_kind)),
             );
         }
+        let inspector_viewers = viewers_for_cairn_change(
+            &self.snapshot.presence,
+            &detail.repository,
+            &detail.change_id,
+            self.snapshot.whoami.as_ref(),
+        );
+        if let Some(viewing_label) = format_viewing_indicator(&inspector_viewers) {
+            tab_bar = tab_bar.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
+        }
         if !detail.specs.is_empty() {
             tab_bar = tab_bar.push(
                 text(format!("SPECS: {}", detail.specs.join(", ")))
@@ -5533,7 +6043,10 @@ impl CockpitApp {
                 button(text("SAVE ARTIFACT").font(FONT_MONO_BOLD).size(10))
                     .style(theme::primary_button_style(p))
                     .padding([5, 12])
-                    .on_press_maybe((!detail.archived).then_some(Message::SaveCairnArtifact)),
+                    .on_press_maybe(
+                        (!detail.archived && perms.can_write_cairn)
+                            .then_some(Message::SaveCairnArtifact),
+                    ),
             )
             .push(
                 button(text("CLOSE").font(FONT_MONO_BOLD).size(10))
@@ -5614,11 +6127,13 @@ impl CockpitApp {
                             button(text("×").font(FONT_MONO_BOLD).size(10))
                                 .style(theme::ghost_button_style(p))
                                 .padding([1, 5])
-                                .on_press(Message::RequestMutation(PendingMutation::CairnDepend {
-                                    repository: detail.repository.clone(),
-                                    change_id: detail.change_id.clone(),
-                                    dependency: dep.clone(),
-                                    action: "remove".to_owned(),
+                                .on_press_maybe(perms.can_write_cairn.then(|| {
+                                    Message::RequestMutation(PendingMutation::CairnDepend {
+                                        repository: detail.repository.clone(),
+                                        change_id: detail.change_id.clone(),
+                                        dependency: dep.clone(),
+                                        action: "remove".to_owned(),
+                                    })
                                 })),
                         ]
                         .spacing(4)
@@ -5643,7 +6158,7 @@ impl CockpitApp {
                 button(text("+ ADD DEP").font(FONT_MONO_BOLD).size(10))
                     .style(theme::secondary_button_style(p))
                     .padding([5, 10])
-                    .on_press(Message::AddCairnDependency),
+                    .on_press_maybe(perms.can_write_cairn.then_some(Message::AddCairnDependency)),
             );
 
         // Live Gate Validation box.
@@ -5764,11 +6279,14 @@ impl CockpitApp {
             button(text("PROMOTE TO WORK QUEUE").font(FONT_MONO_BOLD).size(10),)
                 .style(theme::primary_button_style(p))
                 .padding([5, 12])
-                .on_press_maybe((!detail.archived).then_some(Message::SubmitCairnPromote)),
+                .on_press_maybe(
+                    (!detail.archived && perms.can_write_cairn)
+                        .then_some(Message::SubmitCairnPromote),
+                ),
             button(text("ARCHIVE CHANGE").font(FONT_MONO_BOLD).size(10))
                 .style(theme::danger_button_style(p))
                 .padding([5, 11])
-                .on_press_maybe((!detail.archived).then(|| {
+                .on_press_maybe((!detail.archived && perms.can_write_cairn).then(|| {
                     Message::RequestMutation(PendingMutation::CairnArchive {
                         repository: detail.repository.clone(),
                         change_id: detail.change_id.clone(),
