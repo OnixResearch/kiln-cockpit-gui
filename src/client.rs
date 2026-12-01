@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::core::{
@@ -13,14 +14,15 @@ use crate::core::{
     DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL,
     HerdrPaneMeta, LivePolicyView, MergeTrainStatusView, PendingMutation, PrApprovalView,
     ProjectRecordView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch,
-    WorkloadIdentityView, api_prefix, build_admit_work_payload, build_attempt_prompt_payload,
-    build_cairn_archive_payload, build_cairn_artifact_payload, build_cairn_create_payload,
-    build_cairn_depend_payload, build_cairn_detail_subpath, build_cairn_promote_payload,
-    build_cairn_validate_payload, build_cancel_work_request, build_compute_scale_payload,
-    build_enroll_project_payload, build_force_clear_request, build_pane_capture_ansi_subpath,
-    build_pane_capture_subpath, build_promote_work_fleet_request, build_remove_project_payload,
-    build_reprioritize_work_request, build_reset_work_budget_request,
-    build_window_interrupt_request, build_window_keys_request, build_window_send_request,
+    WorkloadIdentityView, api_prefix, build_admit_work_request, build_attempt_prompt_payload,
+    build_cairn_archive_request, build_cairn_artifact_request, build_cairn_create_request,
+    build_cairn_depend_request, build_cairn_detail_subpath, build_cairn_promote_request,
+    build_cairn_validate_request, build_cancel_work_typed, build_compute_scale_payload,
+    build_enroll_project_request, build_force_clear_request, build_merge_train_dequeue_request,
+    build_merge_train_pause_request, build_merge_train_resume_request,
+    build_pane_capture_ansi_subpath, build_pane_capture_subpath, build_promote_work_fleet_typed,
+    build_remove_project_request, build_reprioritize_work_typed, build_reset_work_budget_typed,
+    build_window_interrupt_request, build_window_keys_typed, build_window_send_typed,
     enrich_work_meta_with_fallbacks, pane_meta_key, parse_approvals_json, parse_attempts_json,
     parse_autoscale_decision_json, parse_cairn_changes_json, parse_cairn_detail_json,
     parse_cairn_validation_json, parse_claims_json, parse_live_policy_json, parse_machines_json,
@@ -122,11 +124,11 @@ fn fetch_text_with_404(client: &ureq::Agent, url: &str) -> GetTextOutcome {
     }
 }
 
-fn post_json_value(
+fn post_json_value<T: Serialize>(
     client: &ureq::Agent,
     base_url: &str,
     url: &str,
-    payload: Value,
+    payload: &T,
 ) -> Result<Value, String> {
     match apply_auth(
         client
@@ -151,11 +153,11 @@ fn post_json_value(
     }
 }
 
-fn post_json(
+fn post_json<T: Serialize>(
     client: &ureq::Agent,
     base_url: &str,
     url: &str,
-    payload: Value,
+    payload: &T,
 ) -> Result<(), String> {
     match apply_auth(
         client
@@ -228,7 +230,7 @@ pub fn fetch_remediation_plan(
 ) -> Result<RemediationPreview, String> {
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}/remediate/plan");
-    let val = post_json_value(agent(), base_url, &url, payload)?;
+    let val = post_json_value(agent(), base_url, &url, &payload)?;
     parse_remediation_plan_json(&val)
         .ok_or_else(|| format!("decode {url}: unexpected remediation plan payload"))
 }
@@ -240,7 +242,7 @@ pub fn fetch_compute_scale_plan(
 ) -> Result<AutoscaleDecisionView, String> {
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}/compute/scale/plan");
-    let val = post_json_value(agent(), base_url, &url, payload)?;
+    let val = post_json_value(agent(), base_url, &url, &payload)?;
     parse_autoscale_decision_json(&val)
         .ok_or_else(|| format!("decode {url}: unexpected compute scale plan payload"))
 }
@@ -545,7 +547,7 @@ pub fn cordon_machine(base_url: &str, machine: &str, reason: &str) -> Result<Str
         agent(),
         base_url,
         &url,
-        serde_json::json!({ "reason": reason }),
+        &serde_json::json!({ "reason": reason }),
     )?;
     Ok(format!("Cordoned host {machine}."))
 }
@@ -553,7 +555,7 @@ pub fn cordon_machine(base_url: &str, machine: &str, reason: &str) -> Result<Str
 pub fn uncordon_machine(base_url: &str, machine: &str) -> Result<String, String> {
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}/machines/{machine}/uncordon");
-    post_json(agent(), base_url, &url, serde_json::json!({}))?;
+    post_json(agent(), base_url, &url, &serde_json::json!({}))?;
     Ok(format!("Uncordoned host {machine}."))
 }
 
@@ -566,7 +568,7 @@ pub fn force_clear_finalizer(
     let (subpath, payload) = build_force_clear_request(attempt_id, key, reason)?;
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}{subpath}");
-    post_json(agent(), base_url, &url, payload)?;
+    post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
         "Force-cleared finalizer '{key}' on attempt {attempt_id}."
     ))
@@ -739,7 +741,7 @@ pub fn execute_mutation(
                 body.insert("auto_remediate".to_owned(), Value::Bool(*enabled));
             }
             let url = format!("{base_url}{prefix}/config/reload");
-            let val = post_json_value(client, base_url, &url, Value::Object(body))?;
+            let val = post_json_value(client, base_url, &url, &Value::Object(body))?;
             let live_policy = parse_live_policy_json(&val);
             let message = match &live_policy {
                 Some(policy) => format!(
@@ -782,7 +784,7 @@ pub fn execute_mutation(
                 }
             });
             let url = format!("{base_url}{prefix}/remediate/apply");
-            let val = post_json_value(client, base_url, &url, payload)?;
+            let val = post_json_value(client, base_url, &url, &payload)?;
             let enqueued = val
                 .get("enqueued")
                 .and_then(Value::as_bool)
@@ -824,7 +826,7 @@ pub fn execute_mutation(
                 pressure_permille: *pressure_permille,
             });
             let url = format!("{base_url}{prefix}/compute/scale/apply");
-            let val = post_json_value(client, base_url, &url, payload)?;
+            let val = post_json_value(client, base_url, &url, &payload)?;
             let autoscale_decision = parse_autoscale_decision_json(&val);
             let applied = val
                 .pointer("/report/applied")
@@ -865,32 +867,31 @@ pub fn execute_mutation(
         }
         PendingMutation::MergeTrainPause { pause } => {
             if *pause {
-                (
-                    "/merge-train/pause".to_owned(),
-                    serde_json::json!({
-                        "actor": "brittonr",
-                        "reason": "paused from kiln-cockpit-gui"
-                    }),
-                    "Merge train paused.".to_owned(),
-                )
-            } else {
-                (
-                    "/merge-train/resume".to_owned(),
-                    serde_json::json!({
-                        "actor": "brittonr"
-                    }),
-                    "Merge train resumed.".to_owned(),
-                )
+                let req = build_merge_train_pause_request(
+                    Some("brittonr"),
+                    Some("paused from kiln-cockpit-gui"),
+                );
+                let url = format!("{base_url}{prefix}/merge-train/pause");
+                post_json(client, base_url, &url, &req)?;
+                return Ok(MutationOutcome::text("Merge train paused.".to_owned()));
             }
+            let req = build_merge_train_resume_request(Some("brittonr"));
+            let url = format!("{base_url}{prefix}/merge-train/resume");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text("Merge train resumed.".to_owned()));
         }
-        PendingMutation::MergeTrainDequeue { pr_number } => (
-            "/merge-train/dequeue".to_owned(),
-            serde_json::json!({
-                "pr_number": pr_number,
-                "reason": "dequeued from kiln-cockpit-gui"
-            }),
-            format!("Dequeued PR #{pr_number} from merge train."),
-        ),
+        PendingMutation::MergeTrainDequeue { pr_number } => {
+            let req = build_merge_train_dequeue_request(
+                *pr_number,
+                None,
+                Some("dequeued from kiln-cockpit-gui"),
+            );
+            let url = format!("{base_url}{prefix}/merge-train/dequeue");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Dequeued PR #{pr_number} from merge train."
+            )));
+        }
         PendingMutation::AdmitWork {
             repository,
             title,
@@ -900,7 +901,7 @@ pub fn execute_mutation(
             interactive,
             budget_attempts,
         } => {
-            let body = build_admit_work_payload(
+            let req = build_admit_work_request(
                 repository,
                 title,
                 requested_outcome,
@@ -909,76 +910,85 @@ pub fn execute_mutation(
                 *interactive,
                 *budget_attempts,
             )?;
-            (
-                "/work/admit".to_owned(),
-                body,
-                format!("Admitted work '{title}' on {repository} (P{priority})."),
-            )
+            let url = format!("{base_url}{prefix}/work/admit");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Admitted work '{title}' on {repository} (P{priority})."
+            )));
         }
         PendingMutation::ReprioritizeWork {
             work_id,
             title,
             priority,
         } => {
-            let (path, body) = build_reprioritize_work_request(work_id, *priority)?;
-            (
-                path,
-                body,
-                format!("Reprioritized '{title}' to P{priority}."),
-            )
+            let (path, req) = build_reprioritize_work_typed(work_id, *priority)?;
+            let url = format!("{base_url}{prefix}{path}");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Reprioritized '{title}' to P{priority}."
+            )));
         }
         PendingMutation::ResetWorkBudget {
             work_id,
             title,
             add_attempts,
         } => {
-            let (path, body) = build_reset_work_budget_request(work_id, *add_attempts)?;
-            (
-                path,
-                body,
-                format!("Added +{add_attempts} attempts to '{title}' budget."),
-            )
+            let (path, req) = build_reset_work_budget_typed(work_id, *add_attempts)?;
+            let url = format!("{base_url}{prefix}{path}");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Added +{add_attempts} attempts to '{title}' budget."
+            )));
         }
         PendingMutation::PromoteWorkFleet {
             work_id,
             title,
             interactive,
         } => {
-            let (path, body) = build_promote_work_fleet_request(work_id, *interactive)?;
+            let (path, req) = build_promote_work_fleet_typed(work_id, *interactive)?;
+            let url = format!("{base_url}{prefix}{path}");
+            post_json(client, base_url, &url, &req)?;
             let label = if *interactive {
                 format!("Promoted '{title}' to Fleet interactive dispatch.")
             } else {
                 format!("Moved '{title}' to Lattice batch dispatch.")
             };
-            (path, body, label)
+            return Ok(MutationOutcome::text(label));
         }
         PendingMutation::CancelWork {
             work_id,
             title,
             reason,
         } => {
-            let (path, body) = build_cancel_work_request(work_id, reason)?;
-            (path, body, format!("Cancelled work '{title}'."))
+            let (path, req) = build_cancel_work_typed(work_id, reason)?;
+            let url = format!("{base_url}{prefix}{path}");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!("Cancelled work '{title}'.")));
         }
         PendingMutation::SendWindowText {
             machine,
             pane_id,
             text,
         } => {
-            let (path, body) = build_window_send_request(machine, pane_id, text)?;
-            (path, body, format!("Sent text to {machine}:{pane_id}."))
+            let (path, req) = build_window_send_typed(machine, pane_id, text)?;
+            let url = format!("{base_url}{prefix}{path}");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Sent text to {machine}:{pane_id}."
+            )));
         }
         PendingMutation::SendWindowKeys {
             machine,
             pane_id,
             keys,
         } => {
-            let (path, body) = build_window_keys_request(machine, pane_id, keys)?;
-            (
-                path,
-                body,
-                format!("Sent keys [{}] to {machine}:{pane_id}.", keys.join(" ")),
-            )
+            let (path, req) = build_window_keys_typed(machine, pane_id, keys)?;
+            let url = format!("{base_url}{prefix}{path}");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Sent keys [{}] to {machine}:{pane_id}.",
+                keys.join(" ")
+            )));
         }
         PendingMutation::InterruptWindow { machine, pane_id } => {
             let (path, body) = build_window_interrupt_request(machine, pane_id)?;
@@ -990,24 +1000,23 @@ pub fn execute_mutation(
             checkout,
             mode,
         } => {
-            let body =
-                build_enroll_project_payload(repository, project, checkout.as_deref(), mode)?;
-            (
-                "/projects/enroll".to_owned(),
-                body,
-                format!("Enrolled project '{project}' ({repository}, {mode})."),
-            )
+            let req = build_enroll_project_request(repository, project, checkout.as_deref(), mode)?;
+            let url = format!("{base_url}{prefix}/projects/enroll");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Enrolled project '{project}' ({repository}, {mode})."
+            )));
         }
         PendingMutation::RemoveProject {
             repository,
             cancel_queued_work,
         } => {
-            let body = build_remove_project_payload(repository, *cancel_queued_work)?;
-            (
-                "/projects/remove".to_owned(),
-                body,
-                format!("Removed dynamic project '{repository}'."),
-            )
+            let req = build_remove_project_request(repository, *cancel_queued_work)?;
+            let url = format!("{base_url}{prefix}/projects/remove");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Removed dynamic project '{repository}'."
+            )));
         }
         PendingMutation::CairnCreate {
             repository,
@@ -1015,13 +1024,13 @@ pub fn execute_mutation(
             request,
             domain,
         } => {
-            let body =
-                build_cairn_create_payload(repository, change_id, request, domain.as_deref())?;
-            (
-                "/cairn/create".to_owned(),
-                body,
-                format!("Scaffolded Cairn change '{change_id}' on {repository}."),
-            )
+            let req =
+                build_cairn_create_request(repository, change_id, request, domain.as_deref())?;
+            let url = format!("{base_url}{prefix}/cairn/create");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Scaffolded Cairn change '{change_id}' on {repository}."
+            )));
         }
         PendingMutation::CairnUpdateArtifact {
             repository,
@@ -1029,20 +1038,20 @@ pub fn execute_mutation(
             artifact,
             content,
         } => {
-            let body = build_cairn_artifact_payload(repository, change_id, artifact, content)?;
-            (
-                "/cairn/artifact".to_owned(),
-                body,
-                format!("Saved Cairn '{artifact}.md' on {repository} ({change_id})."),
-            )
+            let req = build_cairn_artifact_request(repository, change_id, artifact, content)?;
+            let url = format!("{base_url}{prefix}/cairn/artifact");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Saved Cairn '{artifact}.md' on {repository} ({change_id})."
+            )));
         }
         PendingMutation::CairnValidate {
             repository,
             change_id,
         } => {
-            let body = build_cairn_validate_payload(repository, change_id)?;
+            let req = build_cairn_validate_request(repository, change_id)?;
             let url = format!("{base_url}{prefix}/cairn/validate");
-            let val = post_json_value(client, base_url, &url, body)?;
+            let val = post_json_value(client, base_url, &url, &req)?;
             let validation = parse_cairn_validation_json(&val);
             let message = match &validation {
                 Some(res) if res.passed => format!(
@@ -1070,15 +1079,13 @@ pub fn execute_mutation(
             dependency,
             action,
         } => {
-            let body = build_cairn_depend_payload(repository, change_id, dependency, action)?;
-            (
-                "/cairn/depend".to_owned(),
-                body,
-                format!(
-                    "{} dependency '{dependency}' on {repository} ({change_id}).",
-                    if action == "add" { "Added" } else { "Removed" }
-                ),
-            )
+            let req = build_cairn_depend_request(repository, change_id, dependency, action)?;
+            let url = format!("{base_url}{prefix}/cairn/depend");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "{} dependency '{dependency}' on {repository} ({change_id}).",
+                if action == "add" { "Added" } else { "Removed" }
+            )));
         }
         PendingMutation::CairnPromote {
             repository,
@@ -1088,7 +1095,7 @@ pub fn execute_mutation(
             permitted_paths,
             budget_attempts,
         } => {
-            let body = build_cairn_promote_payload(
+            let req = build_cairn_promote_request(
                 repository,
                 change_id,
                 *priority,
@@ -1096,29 +1103,27 @@ pub fn execute_mutation(
                 permitted_paths,
                 *budget_attempts,
             )?;
-            (
-                "/cairn/promote".to_owned(),
-                body,
-                format!(
-                    "Promoted Cairn change '{change_id}' on {repository} to work queue (P{priority})."
-                ),
-            )
+            let url = format!("{base_url}{prefix}/cairn/promote");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Promoted Cairn change '{change_id}' on {repository} to work queue (P{priority})."
+            )));
         }
         PendingMutation::CairnArchive {
             repository,
             change_id,
             reason,
         } => {
-            let body = build_cairn_archive_payload(repository, change_id, reason.as_deref())?;
-            (
-                "/cairn/archive".to_owned(),
-                body,
-                format!("Archived Cairn change '{change_id}' on {repository}."),
-            )
+            let req = build_cairn_archive_request(repository, change_id, reason.as_deref())?;
+            let url = format!("{base_url}{prefix}/cairn/archive");
+            post_json(client, base_url, &url, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Archived Cairn change '{change_id}' on {repository}."
+            )));
         }
     };
     let url = format!("{base_url}{prefix}{subpath}");
-    post_json(client, base_url, &url, payload)?;
+    post_json(client, base_url, &url, &payload)?;
     Ok(MutationOutcome::text(label))
 }
 
@@ -1190,7 +1195,7 @@ pub fn capture_pane(
                 let legacy_subpath =
                     build_pane_capture_subpath(machine, pane_id, DEFAULT_PANE_CAPTURE_LINES)?;
                 let legacy_url = format!("{base_url}{prefix}{legacy_subpath}");
-                let val = post_json_value(client, base_url, &legacy_url, serde_json::json!({}))?;
+                let val = post_json_value(client, base_url, &legacy_url, &serde_json::json!({}))?;
                 (val, false)
             }
             PostJsonFallbackOutcome::Err(err) => return Err(err),
@@ -1250,6 +1255,6 @@ pub fn verify_egglog(base_url: &str, payload_json: &str) -> Result<String, Strin
     let origin = url
         .strip_suffix("/api/verify/egglog")
         .unwrap_or(DEFAULT_REMOTE_URL);
-    let out = post_json_value(client, origin, &url, parsed)?;
+    let out = post_json_value(client, origin, &url, &parsed)?;
     serde_json::to_string_pretty(&out).map_err(|err| format!("format receipt: {err}"))
 }

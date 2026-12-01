@@ -6,6 +6,18 @@
 
 use std::collections::BTreeMap;
 
+use kiln_fleet_core::wire_types::{
+    AttemptBudget, AttemptLifecycleState, CairnArchiveRequest, CairnArtifactKind,
+    CairnArtifactRequest, CairnChangeDetailDto, CairnChangeId, CairnChangeSummaryDto,
+    CairnCreateRequest, CairnDependAction, CairnDependRequest, CairnPromoteRequest, CairnStage,
+    CairnValidateRequest, CairnValidationResultDto, HexIdentity, MachineLabel,
+    MergeTrainDequeueRequest, MergeTrainMetricsDto, MergeTrainPauseRequest,
+    MergeTrainQueuedEntryDto, MergeTrainResumeRequest, MergeTrainStatusDto, PaneHandle,
+    ProjectEnrollRequest, ProjectMode, ProjectRecordDto, ProjectRemoveRequest, ProjectSource,
+    RepoSlug, WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane, WorkAdmitRequest,
+    WorkCancelRequest, WorkPriority, WorkPriorityRequest, WorkPromoteFleetRequest,
+    WorkResetBudgetRequest,
+};
 use kiln_ui_core::fleet_snapshot;
 use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
 use serde::{Deserialize, Serialize};
@@ -74,12 +86,14 @@ pub const WORK_PAGE_SIZE: usize = 50;
 pub const MAX_TOP_WORK_REPOS: usize = 6;
 /// Default priority pre-filled in the View 3 `+ ADMIT WORK` form.
 pub const DEFAULT_WORK_PRIORITY: u64 = 80;
-/// Maximum priority accepted for `/v1/work/admit` and `/v1/work/{id}/priority`.
-pub const MAX_WORK_PRIORITY: u64 = 255;
+/// Maximum priority accepted for `/v1/work/admit` and `/v1/work/{id}/priority`
+/// (single source of truth with `kiln_fleet_core::wire_types::WorkPriority`).
+pub const MAX_WORK_PRIORITY: u64 = WorkPriority::MAX as u64;
 /// Default attempt budget pre-filled in the View 3 `+ ADMIT WORK` form.
 pub const DEFAULT_WORK_BUDGET_ATTEMPTS: u32 = 3;
-/// Maximum attempt budget accepted for `/v1/work/admit` and budget resets.
-pub const MAX_WORK_BUDGET_ATTEMPTS: u32 = 10;
+/// Maximum attempt budget accepted for `/v1/work/admit` and budget resets
+/// (single source of truth with `kiln_fleet_core::wire_types::AttemptBudget`).
+pub const MAX_WORK_BUDGET_ATTEMPTS: u32 = AttemptBudget::MAX;
 /// Maximum permitted paths attached to a single admitted work item.
 pub const MAX_WORK_PERMITTED_PATHS: usize = 32;
 /// Maximum UTF-8 byte length for a work cancellation reason.
@@ -94,8 +108,9 @@ pub const MAX_WINDOW_KEYS: usize = 32;
 pub const DEFAULT_CAIRN_PROMOTE_PRIORITY: u8 = 80;
 /// Default attempt budget pre-filled for Cairn promote-to-work-queue actions.
 pub const DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS: u32 = 3;
-/// Maximum character length for a Cairn kebab-case `change_id`.
-pub const MAX_CAIRN_CHANGE_ID_CHARS: usize = 64;
+/// Maximum character length for a Cairn kebab-case `change_id`
+/// (single source of truth with `kiln_fleet_core::wire_types::CairnChangeId`).
+pub const MAX_CAIRN_CHANGE_ID_CHARS: usize = CairnChangeId::MAX_BYTES;
 /// Maximum UTF-8 byte length for a Cairn create problem/request description.
 pub const MAX_CAIRN_REQUEST_BYTES: usize = 4_096;
 /// Maximum UTF-8 byte length for a Cairn artifact markdown save (`proposal`, `design`, `tasks`).
@@ -110,6 +125,19 @@ pub const MAX_PROJECT_SLUG_CHARS: usize = 64;
 pub const MAX_PROJECT_CHECKOUT_BYTES: usize = 512;
 /// Maximum number of top repository filter chips rendered in View 5 Cairn Lifecycle.
 pub const MAX_TOP_CAIRN_REPOS: usize = 6;
+
+const _: () = {
+    assert!(DEFAULT_WORK_PRIORITY >= WorkPriority::MIN as u64);
+    assert!(DEFAULT_WORK_PRIORITY <= WorkPriority::MAX as u64);
+    assert!(DEFAULT_WORK_BUDGET_ATTEMPTS >= AttemptBudget::MIN);
+    assert!(DEFAULT_WORK_BUDGET_ATTEMPTS <= AttemptBudget::MAX);
+    assert!(DEFAULT_CAIRN_PROMOTE_PRIORITY >= WorkPriority::MIN);
+    assert!(DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS >= AttemptBudget::MIN);
+    assert!(DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS <= AttemptBudget::MAX);
+    assert!(MAX_WORK_PRIORITY == WorkPriority::MAX as u64);
+    assert!(MAX_WORK_BUDGET_ATTEMPTS == AttemptBudget::MAX);
+    assert!(MAX_CAIRN_CHANGE_ID_CHARS == CairnChangeId::MAX_BYTES);
+};
 
 /// Active section / view inside the Kiln Steering Cockpit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -1507,27 +1535,13 @@ pub fn build_pane_capture_ansi_subpath(
     ))
 }
 
-fn is_valid_pane_or_machine_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && !raw.contains("..")
-        && raw
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_' | '.'))
-}
-
-fn validate_pane_capture_args<'a>(
-    machine: &'a str,
-    pane_id: &'a str,
+fn validate_pane_capture_args(
+    machine: &str,
+    pane_id: &str,
     lines: u16,
-) -> Result<(&'a str, &'a str, u16), String> {
-    let m = machine.trim();
-    let p = pane_id.trim();
-    if !is_valid_pane_or_machine_id(m) {
-        return Err("invalid machine name for pane capture".to_owned());
-    }
-    if !is_valid_pane_or_machine_id(p) {
-        return Err("invalid pane id for pane capture".to_owned());
-    }
+) -> Result<(MachineLabel, PaneHandle, u16), String> {
+    let m = MachineLabel::parse(machine.trim())?;
+    let p = PaneHandle::parse(pane_id.trim())?;
     Ok((m, p, lines.clamp(1, MAX_PANE_CAPTURE_LINES)))
 }
 
@@ -1675,11 +1689,12 @@ pub fn classify_attempt_phase_tone(phase: &str) -> SignalTone {
     }
 }
 
-/// Returns `true` when an [`AttemptRow`] is still active (i.e. not `state == "terminal"`).
+/// Returns `true` when an [`AttemptRow`] is still active according to
+/// `kiln_fleet_core::wire_types::AttemptLifecycleState` (i.e. not terminal).
 /// Preserves backward compatibility when `state` is empty or omitted by older servers.
 #[must_use]
 pub fn is_attempt_active(attempt: &AttemptRow) -> bool {
-    !attempt.state.trim().eq_ignore_ascii_case("terminal")
+    !AttemptLifecycleState::from_wire_state(&attempt.state).is_terminal()
 }
 
 /// Count active (non-terminal) attempts in a snapshot.
@@ -2661,12 +2676,14 @@ pub fn filter_and_sort_work<'a>(
     filtered
 }
 
+#[cfg(test)]
+fn serialize_wire_request<T: Serialize>(request: &T) -> Result<Value, String> {
+    serde_json::to_value(request).map_err(|err| format!("serialize wire request: {err}"))
+}
+
 /// Validate the View 3 `+ ADMIT WORK` form and build a [`PendingMutation::AdmitWork`].
 pub fn validate_work_admit_form(form: &WorkAdmitForm) -> Result<PendingMutation, String> {
-    let repository = clean_inline_text(&form.repository);
-    if repository.is_empty() || !repository.contains('/') {
-        return Err("Repository must be in 'owner/repo' format.".to_owned());
-    }
+    let repository = validate_repo_slug(&form.repository)?.into_inner();
     let title = clean_inline_text(&form.title);
     if title.is_empty() {
         return Err("Work title must not be empty.".to_owned());
@@ -2681,26 +2698,8 @@ pub fn validate_work_admit_form(form: &WorkAdmitForm) -> Result<PendingMutation,
     if requested_outcome.is_empty() {
         return Err("Requested outcome / prompt must not be empty.".to_owned());
     }
-    let priority: u64 = form
-        .priority
-        .trim()
-        .parse()
-        .map_err(|_| format!("Priority must be an integer (1..={MAX_WORK_PRIORITY})."))?;
-    if priority == 0 || priority > MAX_WORK_PRIORITY {
-        return Err(format!(
-            "Priority must be between 1 and {MAX_WORK_PRIORITY}."
-        ));
-    }
-    let budget_attempts: u32 = form
-        .budget_attempts
-        .trim()
-        .parse()
-        .map_err(|_| "Budget attempts must be a positive integer.".to_owned())?;
-    if budget_attempts == 0 || budget_attempts > MAX_WORK_BUDGET_ATTEMPTS {
-        return Err(format!(
-            "Budget attempts must be between 1 and {MAX_WORK_BUDGET_ATTEMPTS}."
-        ));
-    }
+    let priority = u64::from(WorkPriority::parse(&form.priority)?.get());
+    let budget_attempts = AttemptBudget::parse(&form.budget_attempts)?.get();
     let permitted_paths: Vec<String> = form
         .permitted_paths
         .split(',')
@@ -2723,21 +2722,23 @@ pub fn validate_work_admit_form(form: &WorkAdmitForm) -> Result<PendingMutation,
     })
 }
 
-fn validate_work_id(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || !trimmed
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-    {
-        return Err("invalid work_id for work mutation".to_owned());
-    }
-    Ok(trimmed.to_owned())
+fn validate_work_id(raw: &str) -> Result<HexIdentity, String> {
+    HexIdentity::parse(raw.trim())
 }
 
-/// Build the JSON payload for `POST /v1/work/admit`.
-pub fn build_admit_work_payload(
+fn parse_work_priority_u64(priority: u64) -> Result<WorkPriority, String> {
+    let narrow = u16::try_from(priority).map_err(|_| {
+        format!(
+            "work priority {priority} must be within {}..={}",
+            WorkPriority::MIN,
+            WorkPriority::MAX
+        )
+    })?;
+    WorkPriority::from_u16(narrow)
+}
+
+/// Build the typed [`WorkAdmitRequest`] for `POST /v1/work/admit`.
+pub fn build_admit_work_request(
     repository: &str,
     title: &str,
     requested_outcome: &str,
@@ -2745,7 +2746,7 @@ pub fn build_admit_work_payload(
     permitted_paths: &[String],
     interactive: bool,
     budget_attempts: u32,
-) -> Result<Value, String> {
+) -> Result<WorkAdmitRequest, String> {
     let form = WorkAdmitForm {
         repository: repository.to_owned(),
         title: title.to_owned(),
@@ -2767,65 +2768,116 @@ pub fn build_admit_work_payload(
     else {
         return Err("unexpected validation result".to_owned());
     };
-    Ok(serde_json::json!({
-        "repository": repository,
-        "title": title,
-        "requested_outcome": requested_outcome,
-        "priority": priority,
-        "permitted_paths": permitted_paths,
-        "interactive": interactive,
-        "budget_attempts": budget_attempts,
-    }))
+    Ok(WorkAdmitRequest {
+        repository: RepoSlug::parse(&repository)?,
+        title,
+        requested_outcome,
+        priority: parse_work_priority_u64(priority)?,
+        permitted_paths,
+        interactive,
+        budget_attempts: AttemptBudget::new(budget_attempts)?,
+    })
+}
+
+/// Build the JSON payload for `POST /v1/work/admit` from [`WorkAdmitRequest`].
+#[cfg(test)]
+pub fn build_admit_work_payload(
+    repository: &str,
+    title: &str,
+    requested_outcome: &str,
+    priority: u64,
+    permitted_paths: &[String],
+    interactive: bool,
+    budget_attempts: u32,
+) -> Result<Value, String> {
+    let req = build_admit_work_request(
+        repository,
+        title,
+        requested_outcome,
+        priority,
+        permitted_paths,
+        interactive,
+        budget_attempts,
+    )?;
+    serialize_wire_request(&req)
+}
+
+/// Build `(subpath, WorkPriorityRequest)` for `POST /v1/work/{work_id}/priority`.
+pub fn build_reprioritize_work_typed(
+    work_id: &str,
+    priority: u64,
+) -> Result<(String, WorkPriorityRequest), String> {
+    let id = validate_work_id(work_id)?;
+    let priority = parse_work_priority_u64(priority)?;
+    Ok((
+        format!("/work/{id}/priority"),
+        WorkPriorityRequest { priority },
+    ))
 }
 
 /// Build `(subpath, payload)` for `POST /v1/work/{work_id}/priority`.
+#[cfg(test)]
 pub fn build_reprioritize_work_request(
     work_id: &str,
     priority: u64,
 ) -> Result<(String, Value), String> {
+    let (path, req) = build_reprioritize_work_typed(work_id, priority)?;
+    Ok((path, serialize_wire_request(&req)?))
+}
+
+/// Build `(subpath, WorkResetBudgetRequest)` for `POST /v1/work/{work_id}/reset-budget`.
+pub fn build_reset_work_budget_typed(
+    work_id: &str,
+    add_attempts: u32,
+) -> Result<(String, WorkResetBudgetRequest), String> {
     let id = validate_work_id(work_id)?;
-    if priority == 0 || priority > MAX_WORK_PRIORITY {
-        return Err(format!(
-            "priority must be between 1 and {MAX_WORK_PRIORITY}"
-        ));
-    }
+    let add_attempts = AttemptBudget::new(add_attempts)?;
     Ok((
-        format!("/work/{id}/priority"),
-        serde_json::json!({ "priority": priority }),
+        format!("/work/{id}/reset-budget"),
+        WorkResetBudgetRequest { add_attempts },
     ))
 }
 
 /// Build `(subpath, payload)` for `POST /v1/work/{work_id}/reset-budget`.
+#[cfg(test)]
 pub fn build_reset_work_budget_request(
     work_id: &str,
     add_attempts: u32,
 ) -> Result<(String, Value), String> {
+    let (path, req) = build_reset_work_budget_typed(work_id, add_attempts)?;
+    Ok((path, serialize_wire_request(&req)?))
+}
+
+/// Build `(subpath, WorkPromoteFleetRequest)` for `POST /v1/work/{work_id}/promote-fleet`.
+pub fn build_promote_work_fleet_typed(
+    work_id: &str,
+    interactive: bool,
+) -> Result<(String, WorkPromoteFleetRequest), String> {
     let id = validate_work_id(work_id)?;
-    if add_attempts == 0 || add_attempts > MAX_WORK_BUDGET_ATTEMPTS {
-        return Err(format!(
-            "add_attempts must be between 1 and {MAX_WORK_BUDGET_ATTEMPTS}"
-        ));
-    }
     Ok((
-        format!("/work/{id}/reset-budget"),
-        serde_json::json!({ "add_attempts": add_attempts }),
+        format!("/work/{id}/promote-fleet"),
+        WorkPromoteFleetRequest {
+            interactive,
+            permitted_paths: None,
+        },
     ))
 }
 
 /// Build `(subpath, payload)` for `POST /v1/work/{work_id}/promote-fleet`.
+#[cfg(test)]
 pub fn build_promote_work_fleet_request(
     work_id: &str,
     interactive: bool,
 ) -> Result<(String, Value), String> {
-    let id = validate_work_id(work_id)?;
-    Ok((
-        format!("/work/{id}/promote-fleet"),
-        serde_json::json!({ "interactive": interactive }),
-    ))
+    let (path, req) = build_promote_work_fleet_typed(work_id, interactive)?;
+    Ok((path, serialize_wire_request(&req)?))
 }
 
-/// Build `(subpath, payload)` for `POST /v1/work/{work_id}/cancel`.
-pub fn build_cancel_work_request(work_id: &str, reason: &str) -> Result<(String, Value), String> {
+/// Build `(subpath, WorkCancelRequest)` for `POST /v1/work/{work_id}/cancel`.
+pub fn build_cancel_work_typed(
+    work_id: &str,
+    reason: &str,
+) -> Result<(String, WorkCancelRequest), String> {
     let id = validate_work_id(work_id)?;
     if reason.chars().any(|ch| ch.is_control() && ch != '\t') {
         return Err("cancel reason contains disallowed control characters".to_owned());
@@ -2841,16 +2893,25 @@ pub fn build_cancel_work_request(work_id: &str, reason: &str) -> Result<(String,
     }
     Ok((
         format!("/work/{id}/cancel"),
-        serde_json::json!({ "reason": trimmed }),
+        WorkCancelRequest {
+            reason: trimmed.to_owned(),
+        },
     ))
 }
 
-/// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/send`.
-pub fn build_window_send_request(
+/// Build `(subpath, payload)` for `POST /v1/work/{work_id}/cancel`.
+#[cfg(test)]
+pub fn build_cancel_work_request(work_id: &str, reason: &str) -> Result<(String, Value), String> {
+    let (path, req) = build_cancel_work_typed(work_id, reason)?;
+    Ok((path, serialize_wire_request(&req)?))
+}
+
+/// Build `(subpath, WindowSendTextRequest)` for `POST /v1/machines/{machine}/windows/{pane_id}/send`.
+pub fn build_window_send_typed(
     machine: &str,
     pane_id: &str,
     text: &str,
-) -> Result<(String, Value), String> {
+) -> Result<(String, WindowSendTextRequest), String> {
     let (m, p, _) = validate_pane_capture_args(machine, pane_id, 1)?;
     if text
         .chars()
@@ -2868,16 +2929,29 @@ pub fn build_window_send_request(
     }
     Ok((
         format!("/machines/{m}/windows/{p}/send"),
-        serde_json::json!({ "text": text }),
+        WindowSendTextRequest {
+            text: text.to_owned(),
+        },
     ))
 }
 
-/// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/keys`.
-pub fn build_window_keys_request(
+/// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/send`.
+#[cfg(test)]
+pub fn build_window_send_request(
+    machine: &str,
+    pane_id: &str,
+    text: &str,
+) -> Result<(String, Value), String> {
+    let (path, req) = build_window_send_typed(machine, pane_id, text)?;
+    Ok((path, serialize_wire_request(&req)?))
+}
+
+/// Build `(subpath, WindowSendKeysRequest)` for `POST /v1/machines/{machine}/windows/{pane_id}/keys`.
+pub fn build_window_keys_typed(
     machine: &str,
     pane_id: &str,
     keys: &[String],
-) -> Result<(String, Value), String> {
+) -> Result<(String, WindowSendKeysRequest), String> {
     let (m, p, _) = validate_pane_capture_args(machine, pane_id, 1)?;
     if keys.is_empty() || keys.len() > MAX_WINDOW_KEYS {
         return Err(format!("keys must contain 1..={MAX_WINDOW_KEYS} entries"));
@@ -2892,8 +2966,19 @@ pub fn build_window_keys_request(
     }
     Ok((
         format!("/machines/{m}/windows/{p}/keys"),
-        serde_json::json!({ "keys": cleaned }),
+        WindowSendKeysRequest { keys: cleaned },
     ))
+}
+
+/// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/keys`.
+#[cfg(test)]
+pub fn build_window_keys_request(
+    machine: &str,
+    pane_id: &str,
+    keys: &[String],
+) -> Result<(String, Value), String> {
+    let (path, req) = build_window_keys_typed(machine, pane_id, keys)?;
+    Ok((path, serialize_wire_request(&req)?))
 }
 
 /// Build `(subpath, payload)` for `POST /v1/machines/{machine}/windows/{pane_id}/interrupt`.
@@ -2906,6 +2991,40 @@ pub fn build_window_interrupt_request(
         format!("/machines/{m}/windows/{p}/interrupt"),
         serde_json::json!({}),
     ))
+}
+
+/// Build typed [`MergeTrainPauseRequest`] for `POST /v1/merge-train/pause`.
+#[must_use]
+pub fn build_merge_train_pause_request(
+    actor: Option<&str>,
+    reason: Option<&str>,
+) -> MergeTrainPauseRequest {
+    MergeTrainPauseRequest {
+        actor: actor.map(clean_inline_text).filter(|s| !s.is_empty()),
+        reason: reason.map(clean_inline_text).filter(|s| !s.is_empty()),
+    }
+}
+
+/// Build typed [`MergeTrainResumeRequest`] for `POST /v1/merge-train/resume`.
+#[must_use]
+pub fn build_merge_train_resume_request(actor: Option<&str>) -> MergeTrainResumeRequest {
+    MergeTrainResumeRequest {
+        actor: actor.map(clean_inline_text).filter(|s| !s.is_empty()),
+    }
+}
+
+/// Build typed [`MergeTrainDequeueRequest`] for `POST /v1/merge-train/dequeue`.
+#[must_use]
+pub fn build_merge_train_dequeue_request(
+    pr_number: u64,
+    actor: Option<&str>,
+    reason: Option<&str>,
+) -> MergeTrainDequeueRequest {
+    MergeTrainDequeueRequest {
+        pr_number,
+        actor: actor.map(clean_inline_text).filter(|s| !s.is_empty()),
+        reason: reason.map(clean_inline_text).filter(|s| !s.is_empty()),
+    }
 }
 
 /// Resolve the target address passed to `hc attach [--observe] --history 500 <addr>`:
@@ -4095,27 +4214,25 @@ fn metric_u64(obj: &serde_json::Map<String, Value>, key: &str) -> u64 {
     obj.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// Parse `GET /v1/merge-train/status` (or `/api/fleet/merge-train/status`) into a
-/// fail-closed [`MergeTrainStatusView`].
-#[must_use]
-pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusView> {
-    let obj = value.as_object()?;
-    let target_branch = non_empty_clean_str(value, "target_branch")?.to_owned();
-    let paused = obj.get("paused").and_then(Value::as_bool)?;
-    let schema_version = obj
-        .get("schema_version")
-        .and_then(Value::as_u64)
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(1);
-    let repository = non_empty_clean_str(value, "repository").map(ToOwned::to_owned);
-    let target_base_sha = non_empty_clean_str(value, "target_base_sha").map(ToOwned::to_owned);
-    let paused_by = non_empty_clean_str(value, "paused_by").map(ToOwned::to_owned);
-    let paused_reason = non_empty_clean_str(value, "paused_reason").map(ToOwned::to_owned);
-    let paused_at_ms = obj.get("paused_at_ms").and_then(Value::as_u64);
+fn merge_train_metrics_from_dto(dto: MergeTrainMetricsDto) -> MergeTrainMetricsView {
+    MergeTrainMetricsView {
+        enqueued_total: dto.enqueued_total,
+        landed_total: dto.landed_total,
+        auto_dequeued_sync_total: dto.auto_dequeued_sync_total,
+        mechanical_autofix_total: dto.mechanical_autofix_total,
+        logic_kickback_total: dto.logic_kickback_total,
+        batch_ci_runs_total: dto.batch_ci_runs_total,
+        bisect_ejected_total: dto.bisect_ejected_total,
+        interacting_pair_ejected_total: dto.interacting_pair_ejected_total,
+        target_drift_invalidations_total: dto.target_drift_invalidations_total,
+        total_wait_ms: dto.total_wait_ms,
+        conflict_iterations_total: dto.conflict_iterations_total,
+    }
+}
 
-    let (active_batch_id, active_batch_prs, active_batch_is_bisect) = match obj.get("active_batch")
-    {
-        None | Some(Value::Null) => (None, Vec::new(), false),
+fn parse_merge_train_active_batch(raw: Option<&Value>) -> Option<(Option<String>, Vec<u64>, bool)> {
+    match raw {
+        None | Some(Value::Null) => Some((None, Vec::new(), false)),
         Some(batch_val) => {
             let batch = batch_val.as_object()?;
             let bid = non_empty_clean_str(batch_val, "batch_id").map(ToOwned::to_owned);
@@ -4138,12 +4255,14 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
                         .map(|arr| arr.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
                 })
                 .unwrap_or_default();
-            (bid, prs, is_bisect)
+            Some((bid, prs, is_bisect))
         }
-    };
+    }
+}
 
-    let (bisect_phase, bisect_root_batch_id) = match obj.get("bisect") {
-        None | Some(Value::Null) => (None, None),
+fn parse_merge_train_bisect(raw: Option<&Value>) -> Option<(Option<String>, Option<String>)> {
+    match raw {
+        None | Some(Value::Null) => Some((None, None)),
         Some(bisect_val) => {
             let bisect = bisect_val.as_object()?;
             let root_id = non_empty_clean_str(bisect_val, "root_batch_id").map(ToOwned::to_owned);
@@ -4152,15 +4271,194 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
                 .and_then(|p| p.get("kind").and_then(Value::as_str).or_else(|| p.as_str()))
                 .map(clean_inline_text)
                 .filter(|s| !s.is_empty());
-            (phase, root_id)
+            Some((phase, root_id))
         }
-    };
+    }
+}
+
+fn derive_merge_train_entry_status(
+    pr_number: u64,
+    active_batch_prs: &[u64],
+    active_batch_is_bisect: bool,
+    paused: bool,
+) -> String {
+    if active_batch_prs.contains(&pr_number) {
+        if active_batch_is_bisect {
+            "bisecting".to_owned()
+        } else {
+            "testing".to_owned()
+        }
+    } else if paused {
+        "paused".to_owned()
+    } else {
+        "queued".to_owned()
+    }
+}
+
+fn clean_opt_string(raw: Option<String>) -> Option<String> {
+    raw.map(|s| clean_inline_text(&s)).filter(|s| !s.is_empty())
+}
+
+/// Parse `GET /v1/merge-train/status` (or `/api/fleet/merge-train/status`) into a
+/// fail-closed [`MergeTrainStatusView`], preferring typed [`MergeTrainStatusDto`]
+/// deserialization with graceful fallback for legacy flat queue rows.
+#[must_use]
+pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusView> {
+    let obj = value.as_object()?;
+    let target_branch = non_empty_clean_str(value, "target_branch")?.to_owned();
+    let paused = obj.get("paused").and_then(Value::as_bool)?;
+    if let Some(raw_queue) = obj.get("queue")
+        && !raw_queue.is_array()
+    {
+        return None;
+    }
+    if let Some(raw_metrics) = obj.get("metrics")
+        && !raw_metrics.is_null()
+        && !raw_metrics.is_object()
+    {
+        return None;
+    }
+
+    if let Ok(dto) = serde_json::from_value::<MergeTrainStatusDto>(value.clone()) {
+        let (active_batch_id, active_batch_prs, active_batch_is_bisect) =
+            parse_merge_train_active_batch(dto.active_batch.as_ref())?;
+        let (bisect_phase, bisect_root_batch_id) = parse_merge_train_bisect(dto.bisect.as_ref())?;
+        let schema_version = if dto.schema_version == 0 {
+            1
+        } else {
+            dto.schema_version
+        };
+        let repository = clean_opt_string(dto.repository);
+        let raw_rows = obj.get("queue").and_then(Value::as_array);
+        let queue = dto
+            .queue
+            .into_iter()
+            .enumerate()
+            .map(|(idx, queued)| {
+                let raw_item = raw_rows.and_then(|rows| rows.get(idx));
+                let explicit_status = raw_item.and_then(|item| {
+                    non_empty_clean_str(item, "status").or_else(|| {
+                        item.get("entry")
+                            .and_then(|entry| non_empty_clean_str(entry, "status"))
+                    })
+                });
+                let pr_number = queued.entry.pr_number;
+                let entry_repo = {
+                    let cleaned = clean_inline_text(&queued.entry.repository);
+                    if cleaned.is_empty() {
+                        repository.clone().unwrap_or_default()
+                    } else {
+                        cleaned
+                    }
+                };
+                let entry_branch = {
+                    let cleaned = clean_inline_text(&queued.entry.target_branch);
+                    if cleaned.is_empty() {
+                        target_branch.clone()
+                    } else {
+                        cleaned
+                    }
+                };
+                MergeTrainEntryView {
+                    position: if queued.position > 0 {
+                        queued.position
+                    } else {
+                        idx + 1
+                    },
+                    pr_number,
+                    repository: entry_repo,
+                    target_branch: entry_branch,
+                    head_sha: clean_inline_text(&queued.entry.head_sha),
+                    change_id: clean_opt_string(queued.entry.change_id),
+                    author: clean_inline_text(&queued.entry.author),
+                    reviewed: queued.entry.reviewed,
+                    status: explicit_status.map(ToOwned::to_owned).unwrap_or_else(|| {
+                        derive_merge_train_entry_status(
+                            pr_number,
+                            &active_batch_prs,
+                            active_batch_is_bisect,
+                            paused,
+                        )
+                    }),
+                    last_green_ms: queued.entry.last_green_ms,
+                    enqueued_at_ms: queued.entry.enqueued_at_ms,
+                }
+            })
+            .collect();
+        return Some(MergeTrainStatusView {
+            schema_version,
+            repository,
+            target_branch,
+            target_base_sha: clean_opt_string(dto.target_base_sha),
+            paused,
+            paused_by: clean_opt_string(dto.paused_by),
+            paused_reason: clean_opt_string(dto.paused_reason),
+            paused_at_ms: dto.paused_at_ms,
+            active_batch_id,
+            active_batch_prs,
+            active_batch_is_bisect,
+            bisect_phase,
+            bisect_root_batch_id,
+            queue,
+            metrics: merge_train_metrics_from_dto(dto.metrics),
+        });
+    }
+
+    let schema_version = obj
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(1);
+    let repository = non_empty_clean_str(value, "repository").map(ToOwned::to_owned);
+    let target_base_sha = non_empty_clean_str(value, "target_base_sha").map(ToOwned::to_owned);
+    let paused_by = non_empty_clean_str(value, "paused_by").map(ToOwned::to_owned);
+    let paused_reason = non_empty_clean_str(value, "paused_reason").map(ToOwned::to_owned);
+    let paused_at_ms = obj.get("paused_at_ms").and_then(Value::as_u64);
+
+    let (active_batch_id, active_batch_prs, active_batch_is_bisect) =
+        parse_merge_train_active_batch(obj.get("active_batch"))?;
+    let (bisect_phase, bisect_root_batch_id) = parse_merge_train_bisect(obj.get("bisect"))?;
 
     let mut queue = Vec::new();
     if let Some(raw_queue) = obj.get("queue") {
         let rows = raw_queue.as_array()?;
         for (idx, item) in rows.iter().enumerate() {
             if !item.is_object() {
+                continue;
+            }
+            if let Ok(queued) = serde_json::from_value::<MergeTrainQueuedEntryDto>(item.clone()) {
+                let pr_number = queued.entry.pr_number;
+                let status = non_empty_clean_str(item, "status")
+                    .or_else(|| {
+                        item.get("entry")
+                            .and_then(|entry| non_empty_clean_str(entry, "status"))
+                    })
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        derive_merge_train_entry_status(
+                            pr_number,
+                            &active_batch_prs,
+                            active_batch_is_bisect,
+                            paused,
+                        )
+                    });
+                queue.push(MergeTrainEntryView {
+                    position: if queued.position > 0 {
+                        queued.position
+                    } else {
+                        idx + 1
+                    },
+                    pr_number,
+                    repository: clean_inline_text(&queued.entry.repository),
+                    target_branch: clean_inline_text(&queued.entry.target_branch),
+                    head_sha: clean_inline_text(&queued.entry.head_sha),
+                    change_id: clean_opt_string(queued.entry.change_id),
+                    author: clean_inline_text(&queued.entry.author),
+                    reviewed: queued.entry.reviewed,
+                    status,
+                    last_green_ms: queued.entry.last_green_ms,
+                    enqueued_at_ms: queued.entry.enqueued_at_ms,
+                });
                 continue;
             }
             let inner = item.get("entry").filter(|v| v.is_object()).unwrap_or(item);
@@ -4204,17 +4502,12 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
                 .or_else(|| non_empty_clean_str(inner, "status"))
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
-                    if active_batch_prs.contains(&pr_number) {
-                        if active_batch_is_bisect {
-                            "bisecting".to_owned()
-                        } else {
-                            "testing".to_owned()
-                        }
-                    } else if paused {
-                        "paused".to_owned()
-                    } else {
-                        "queued".to_owned()
-                    }
+                    derive_merge_train_entry_status(
+                        pr_number,
+                        &active_batch_prs,
+                        active_batch_is_bisect,
+                        paused,
+                    )
                 });
             queue.push(MergeTrainEntryView {
                 position,
@@ -4235,19 +4528,26 @@ pub fn parse_merge_train_status_json(value: &Value) -> Option<MergeTrainStatusVi
     let metrics = match obj.get("metrics") {
         None | Some(Value::Null) => MergeTrainMetricsView::default(),
         Some(raw_metrics) => {
-            let m = raw_metrics.as_object()?;
-            MergeTrainMetricsView {
-                enqueued_total: metric_u64(m, "enqueued_total"),
-                landed_total: metric_u64(m, "landed_total"),
-                auto_dequeued_sync_total: metric_u64(m, "auto_dequeued_sync_total"),
-                mechanical_autofix_total: metric_u64(m, "mechanical_autofix_total"),
-                logic_kickback_total: metric_u64(m, "logic_kickback_total"),
-                batch_ci_runs_total: metric_u64(m, "batch_ci_runs_total"),
-                bisect_ejected_total: metric_u64(m, "bisect_ejected_total"),
-                interacting_pair_ejected_total: metric_u64(m, "interacting_pair_ejected_total"),
-                target_drift_invalidations_total: metric_u64(m, "target_drift_invalidations_total"),
-                total_wait_ms: metric_u64(m, "total_wait_ms"),
-                conflict_iterations_total: metric_u64(m, "conflict_iterations_total"),
+            if let Ok(dto) = serde_json::from_value::<MergeTrainMetricsDto>(raw_metrics.clone()) {
+                merge_train_metrics_from_dto(dto)
+            } else {
+                let m = raw_metrics.as_object()?;
+                MergeTrainMetricsView {
+                    enqueued_total: metric_u64(m, "enqueued_total"),
+                    landed_total: metric_u64(m, "landed_total"),
+                    auto_dequeued_sync_total: metric_u64(m, "auto_dequeued_sync_total"),
+                    mechanical_autofix_total: metric_u64(m, "mechanical_autofix_total"),
+                    logic_kickback_total: metric_u64(m, "logic_kickback_total"),
+                    batch_ci_runs_total: metric_u64(m, "batch_ci_runs_total"),
+                    bisect_ejected_total: metric_u64(m, "bisect_ejected_total"),
+                    interacting_pair_ejected_total: metric_u64(m, "interacting_pair_ejected_total"),
+                    target_drift_invalidations_total: metric_u64(
+                        m,
+                        "target_drift_invalidations_total",
+                    ),
+                    total_wait_ms: metric_u64(m, "total_wait_ms"),
+                    conflict_iterations_total: metric_u64(m, "conflict_iterations_total"),
+                }
             }
         }
     };
@@ -4799,8 +5099,9 @@ fn non_empty_json_string(value: Option<&Value>) -> Option<String> {
 }
 
 /// Parse rich additive [`HerdrPaneMeta`] records directly from `GET /v1/machines/{host}/windows`
-/// JSON, gracefully falling back when talking to legacy servers that only return
-/// `pane_id`, `workspace_id`, and `tab_id`.
+/// JSON, preferring typed [`WireHerdrPane`] deserialization (which omits raw `terminal_title`)
+/// while gracefully falling back when talking to legacy servers that only return
+/// `pane_id`, `workspace_id`, and `tab_id` or older field aliases.
 #[must_use]
 pub fn parse_windows_meta_json(machine: &str, value: &Value) -> Vec<HerdrPaneMeta> {
     let Some(rows) = value
@@ -4813,6 +5114,61 @@ pub fn parse_windows_meta_json(machine: &str, value: &Value) -> Vec<HerdrPaneMet
     rows.iter()
         .filter(|w| w.as_object().is_some())
         .map(|w| {
+            if let Ok(dto) = serde_json::from_value::<WireHerdrPane>(w.clone()) {
+                let pane_id = clean_inline_text(&dto.pane_id);
+                if !pane_id.is_empty() {
+                    let workspace_id = {
+                        let cleaned = clean_inline_text(&dto.workspace_id);
+                        if cleaned.is_empty() {
+                            non_empty_json_string(w.get("workspace")).unwrap_or_default()
+                        } else {
+                            cleaned
+                        }
+                    };
+                    let tab_id = {
+                        let cleaned = clean_inline_text(&dto.tab_id);
+                        if cleaned.is_empty() {
+                            non_empty_json_string(w.get("tab")).unwrap_or_default()
+                        } else {
+                            cleaned
+                        }
+                    };
+                    let agent_status = clean_opt_string(dto.agent_status)
+                        .or_else(|| non_empty_json_string(w.get("status")));
+                    let agent = clean_opt_string(dto.agent)
+                        .or_else(|| non_empty_json_string(w.get("display_agent")));
+                    let seen = dto.seen.unwrap_or_else(|| {
+                        !agent_status
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("done"))
+                    });
+                    let scroll = dto.scroll.map(|s| HerdrScrollMetrics {
+                        offset_from_bottom: u64::from(s.offset_from_bottom),
+                        max_offset_from_bottom: u64::from(s.max_offset_from_bottom),
+                        viewport_rows: u64::from(s.viewport_rows),
+                    });
+                    return HerdrPaneMeta {
+                        machine: machine.to_owned(),
+                        pane_id,
+                        workspace_id,
+                        tab_id,
+                        agent_status,
+                        agent,
+                        name: clean_opt_string(dto.name),
+                        pane_label: clean_opt_string(dto.pane_label),
+                        cwd: clean_opt_string(dto.cwd),
+                        foreground_cwd: clean_opt_string(dto.foreground_cwd),
+                        focused: dto.focused.unwrap_or(false),
+                        seen,
+                        terminal_title: None,
+                        terminal_title_stripped: clean_opt_string(dto.terminal_title_stripped),
+                        scroll,
+                        revision: dto.revision,
+                        terminal_id: clean_opt_string(dto.terminal_id),
+                    };
+                }
+            }
+
             let pane_id = non_empty_json_string(
                 w.get("pane_id")
                     .or_else(|| w.get("id"))
@@ -5181,7 +5537,32 @@ fn clean_string_list(arr: Option<&Vec<Value>>) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// Parse `GET {prefix}/projects` JSON into typed [`ProjectRecordView`] rows.
+const fn project_mode_str(mode: ProjectMode) -> &'static str {
+    match mode {
+        ProjectMode::Observed => "observed",
+        ProjectMode::Dispatchable => "dispatchable",
+    }
+}
+
+const fn project_source_str(source: ProjectSource) -> &'static str {
+    match source {
+        ProjectSource::Static => "static",
+        ProjectSource::Dynamic => "dynamic",
+    }
+}
+
+const fn cairn_stage_str(stage: CairnStage) -> &'static str {
+    match stage {
+        CairnStage::Proposal => "proposal",
+        CairnStage::Design => "design",
+        CairnStage::Tasks => "tasks",
+        CairnStage::Ready => "ready",
+        CairnStage::Archived => "archived",
+    }
+}
+
+/// Parse `GET {prefix}/projects` JSON into typed [`ProjectRecordView`] rows,
+/// preferring [`ProjectRecordDto`] deserialization with graceful legacy fallback.
 /// Returns an empty list on missing/unexpected payloads.
 #[must_use]
 pub fn parse_projects_json(value: &Value) -> Vec<ProjectRecordView> {
@@ -5194,6 +5575,34 @@ pub fn parse_projects_json(value: &Value) -> Vec<ProjectRecordView> {
     };
     arr.iter()
         .filter_map(|item| {
+            if let Ok(dto) = serde_json::from_value::<ProjectRecordDto>(item.clone()) {
+                let repository = clean_inline_text(&dto.repository);
+                if !repository.is_empty() {
+                    let project = {
+                        let cleaned = clean_inline_text(&dto.project);
+                        if cleaned.is_empty() {
+                            repository
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&repository)
+                                .to_owned()
+                        } else {
+                            cleaned
+                        }
+                    };
+                    return Some(ProjectRecordView {
+                        repository,
+                        project,
+                        checkout: clean_opt_string(dto.checkout),
+                        mode: project_mode_str(dto.mode).to_owned(),
+                        source: project_source_str(dto.source).to_owned(),
+                        enabled: dto.enabled,
+                        cairn_detected: dto.cairn_detected,
+                        added_at_ms: dto.added_at_ms,
+                    });
+                }
+                return None;
+            }
             let obj = item.as_object()?;
             let repository = obj
                 .get("repository")
@@ -5251,7 +5660,8 @@ pub fn parse_projects_json(value: &Value) -> Vec<ProjectRecordView> {
         .collect()
 }
 
-/// Parse `GET {prefix}/cairn/changes` JSON into typed [`CairnChangeSummaryView`] rows.
+/// Parse `GET {prefix}/cairn/changes` JSON into typed [`CairnChangeSummaryView`] rows,
+/// preferring [`CairnChangeSummaryDto`] deserialization with graceful legacy fallback.
 /// Returns an empty list on missing/unexpected payloads.
 #[must_use]
 pub fn parse_cairn_changes_json(value: &Value) -> Vec<CairnChangeSummaryView> {
@@ -5264,6 +5674,35 @@ pub fn parse_cairn_changes_json(value: &Value) -> Vec<CairnChangeSummaryView> {
     };
     arr.iter()
         .filter_map(|item| {
+            if let Ok(dto) = serde_json::from_value::<CairnChangeSummaryDto>(item.clone()) {
+                let repository = clean_inline_text(&dto.repository);
+                let change_id = clean_inline_text(&dto.change_id);
+                if repository.is_empty() || change_id.is_empty() {
+                    return None;
+                }
+                let stage = cairn_stage_str(dto.stage).to_owned();
+                let archived = dto.archived || dto.stage == CairnStage::Archived;
+                let depends_on = dto
+                    .depends_on
+                    .into_iter()
+                    .map(|s| clean_inline_text(&s))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                return Some(CairnChangeSummaryView {
+                    repository,
+                    change_id,
+                    stage,
+                    archived,
+                    has_proposal: dto.has_proposal,
+                    has_design: dto.has_design,
+                    has_tasks: dto.has_tasks,
+                    task_done: dto.task_done,
+                    task_total: dto.task_total,
+                    depends_on,
+                    summary: clean_inline_text(&dto.summary),
+                    updated_ms: dto.updated_ms,
+                });
+            }
             let obj = item.as_object()?;
             let repository = obj
                 .get("repository")
@@ -5340,9 +5779,58 @@ pub fn parse_cairn_changes_json(value: &Value) -> Vec<CairnChangeSummaryView> {
         .collect()
 }
 
-/// Parse `GET {prefix}/cairn/detail` JSON into a [`CairnChangeDetailView`].
+/// Parse `GET {prefix}/cairn/detail` JSON into a [`CairnChangeDetailView`],
+/// preferring [`CairnChangeDetailDto`] deserialization with graceful legacy fallback.
 #[must_use]
 pub fn parse_cairn_detail_json(value: &Value) -> Option<CairnChangeDetailView> {
+    if let Ok(dto) = serde_json::from_value::<CairnChangeDetailDto>(value.clone()) {
+        let repository = clean_inline_text(&dto.repository);
+        let change_id = clean_inline_text(&dto.change_id);
+        if repository.is_empty() || change_id.is_empty() {
+            return None;
+        }
+        let stage = cairn_stage_str(dto.stage).to_owned();
+        let archived = dto.archived || dto.stage == CairnStage::Archived;
+        let task_items = dto
+            .task_items
+            .into_iter()
+            .filter_map(|item| {
+                let text = clean_inline_text(&item.text);
+                if text.is_empty() {
+                    return None;
+                }
+                Some(CairnTaskItemView {
+                    index: item.index,
+                    done: item.done,
+                    text,
+                })
+            })
+            .collect();
+        let depends_on = dto
+            .depends_on
+            .into_iter()
+            .map(|s| clean_inline_text(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let specs = dto
+            .specs
+            .into_iter()
+            .map(|s| clean_inline_text(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        return Some(CairnChangeDetailView {
+            repository,
+            change_id,
+            stage,
+            archived,
+            proposal: dto.proposal,
+            design: dto.design,
+            tasks: dto.tasks,
+            task_items,
+            depends_on,
+            specs,
+        });
+    }
     let obj = value.as_object()?;
     let repository = obj
         .get("repository")
@@ -5427,9 +5915,39 @@ pub fn parse_cairn_detail_json(value: &Value) -> Option<CairnChangeDetailView> {
     })
 }
 
-/// Parse `POST {prefix}/cairn/validate` JSON into a [`CairnValidationResultView`].
+/// Parse `POST {prefix}/cairn/validate` JSON into a [`CairnValidationResultView`],
+/// preferring [`CairnValidationResultDto`] deserialization with graceful legacy fallback.
 #[must_use]
 pub fn parse_cairn_validation_json(value: &Value) -> Option<CairnValidationResultView> {
+    if let Ok(dto) = serde_json::from_value::<CairnValidationResultDto>(value.clone()) {
+        let repository = clean_inline_text(&dto.repository);
+        let change_id = clean_inline_text(&dto.change_id);
+        if repository.is_empty() || change_id.is_empty() {
+            return None;
+        }
+        let errors = dto
+            .errors
+            .into_iter()
+            .map(|s| clean_inline_text(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let warnings = dto
+            .warnings
+            .into_iter()
+            .map(|s| clean_inline_text(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        return Some(CairnValidationResultView {
+            repository,
+            change_id,
+            passed: dto.passed,
+            stage: cairn_stage_str(dto.stage).to_owned(),
+            errors,
+            warnings,
+            task_done: dto.task_done,
+            task_total: dto.task_total,
+        });
+    }
     let obj = value.as_object()?;
     let repository = obj
         .get("repository")
@@ -5590,30 +6108,8 @@ pub fn filter_cairn_changes<'a>(
     out
 }
 
-fn validate_repo_slug(raw: &str) -> Result<String, String> {
-    let cleaned = clean_inline_text(raw);
-    let mut parts = cleaned.split('/');
-    let Some(owner) = parts.next() else {
-        return Err("Repository must be in 'owner/repo' format.".to_owned());
-    };
-    let Some(repo) = parts.next() else {
-        return Err("Repository must be in 'owner/repo' format.".to_owned());
-    };
-    if parts.next().is_some()
-        || owner.is_empty()
-        || repo.is_empty()
-        || owner.contains("..")
-        || repo.contains("..")
-        || !owner
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        || !repo
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-    {
-        return Err("Repository must be in 'owner/repo' format.".to_owned());
-    }
-    Ok(cleaned)
+fn validate_repo_slug(raw: &str) -> Result<RepoSlug, String> {
+    RepoSlug::parse(raw.trim())
 }
 
 fn validate_project_slug(raw: &str) -> Result<String, String> {
@@ -5654,30 +6150,33 @@ fn validate_project_checkout(raw: Option<&str>) -> Result<Option<String>, String
     Ok(Some(cleaned.to_owned()))
 }
 
-fn validate_cairn_change_id(raw: &str) -> Result<String, String> {
-    let cleaned = clean_inline_text(raw);
-    if cleaned.is_empty() || cleaned.len() > MAX_CAIRN_CHANGE_ID_CHARS {
-        return Err(format!(
-            "Change ID must be 1..={MAX_CAIRN_CHANGE_ID_CHARS} kebab-case characters."
-        ));
+fn validate_cairn_change_id(raw: &str) -> Result<CairnChangeId, String> {
+    CairnChangeId::parse(raw.trim())
+}
+
+fn parse_project_mode(raw: &str) -> Result<ProjectMode, String> {
+    match clean_inline_text(raw).to_ascii_lowercase().as_str() {
+        "observed" => Ok(ProjectMode::Observed),
+        "dispatchable" => Ok(ProjectMode::Dispatchable),
+        _ => Err("Project mode must be 'observed' or 'dispatchable'.".to_owned()),
     }
-    let bytes = cleaned.as_bytes();
-    let starts_ok = bytes
-        .first()
-        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    let ends_ok = bytes
-        .last()
-        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if !starts_ok
-        || !ends_ok
-        || cleaned.contains("--")
-        || !cleaned
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-    {
-        return Err("Change ID must be kebab-case (lowercase a-z, 0-9, single '-').".to_owned());
+}
+
+fn parse_cairn_artifact_kind(raw: &str) -> Result<CairnArtifactKind, String> {
+    match clean_inline_text(raw).to_ascii_lowercase().as_str() {
+        "proposal" => Ok(CairnArtifactKind::Proposal),
+        "design" => Ok(CairnArtifactKind::Design),
+        "tasks" => Ok(CairnArtifactKind::Tasks),
+        _ => Err("Artifact must be 'proposal', 'design', or 'tasks'.".to_owned()),
     }
-    Ok(cleaned)
+}
+
+fn parse_cairn_depend_action(raw: &str) -> Result<CairnDependAction, String> {
+    match clean_inline_text(raw).to_ascii_lowercase().as_str() {
+        "add" => Ok(CairnDependAction::Add),
+        "remove" => Ok(CairnDependAction::Remove),
+        _ => Err("Dependency action must be 'add' or 'remove'.".to_owned()),
+    }
 }
 
 /// Build the relative API subpath for `GET {prefix}/cairn/detail`.
@@ -5690,20 +6189,20 @@ pub fn build_cairn_detail_subpath(
     let cid = validate_cairn_change_id(change_id)?;
     Ok(format!(
         "/cairn/detail?repository={}&change={}&archived={archived}",
-        percent_encode_query_component(&repo),
-        percent_encode_query_component(&cid),
+        percent_encode_query_component(repo.as_str()),
+        percent_encode_query_component(cid.as_str()),
     ))
 }
 
 /// Validate the View 5 `+ ENROLL PROJECT` form and build [`PendingMutation::EnrollProject`].
 pub fn validate_project_enroll_form(form: &ProjectEnrollForm) -> Result<PendingMutation, String> {
-    let repository = validate_repo_slug(&form.repository)?;
+    let repository = validate_repo_slug(&form.repository)?.into_inner();
     let project = validate_project_slug(&form.project)?;
     let checkout = validate_project_checkout(Some(&form.checkout))?;
     let mode = if form.dispatchable {
-        "dispatchable".to_owned()
+        project_mode_str(ProjectMode::Dispatchable).to_owned()
     } else {
-        "observed".to_owned()
+        project_mode_str(ProjectMode::Observed).to_owned()
     };
     Ok(PendingMutation::EnrollProject {
         repository,
@@ -5715,8 +6214,8 @@ pub fn validate_project_enroll_form(form: &ProjectEnrollForm) -> Result<PendingM
 
 /// Validate the View 5 `+ NEW CAIRN CHANGE` form and build [`PendingMutation::CairnCreate`].
 pub fn validate_cairn_create_form(form: &CairnCreateForm) -> Result<PendingMutation, String> {
-    let repository = validate_repo_slug(&form.repository)?;
-    let change_id = validate_cairn_change_id(&form.change_id)?;
+    let repository = validate_repo_slug(&form.repository)?.into_inner();
+    let change_id = validate_cairn_change_id(&form.change_id)?.into_inner();
     if form
         .request
         .chars()
@@ -5756,28 +6255,10 @@ pub fn validate_cairn_promote_inputs(
     permitted_paths_raw: &str,
     budget_attempts_raw: &str,
 ) -> Result<PendingMutation, String> {
-    let repo = validate_repo_slug(repository)?;
-    let cid = validate_cairn_change_id(change_id)?;
-    let prio_u64: u64 = priority_raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("Priority must be an integer (1..={MAX_WORK_PRIORITY})."))?;
-    if prio_u64 == 0 || prio_u64 > MAX_WORK_PRIORITY {
-        return Err(format!(
-            "Priority must be between 1 and {MAX_WORK_PRIORITY}."
-        ));
-    }
-    let priority = u8::try_from(prio_u64)
-        .map_err(|_| format!("Priority must be between 1 and {MAX_WORK_PRIORITY}."))?;
-    let budget_attempts: u32 = budget_attempts_raw
-        .trim()
-        .parse()
-        .map_err(|_| "Budget attempts must be a positive integer.".to_owned())?;
-    if budget_attempts == 0 || budget_attempts > MAX_WORK_BUDGET_ATTEMPTS {
-        return Err(format!(
-            "Budget attempts must be between 1 and {MAX_WORK_BUDGET_ATTEMPTS}."
-        ));
-    }
+    let repo = validate_repo_slug(repository)?.into_inner();
+    let cid = validate_cairn_change_id(change_id)?.into_inner();
+    let priority = WorkPriority::parse(priority_raw)?.get();
+    let budget_attempts = AttemptBudget::parse(budget_attempts_raw)?.get();
     let permitted_paths: Vec<String> = permitted_paths_raw
         .split(',')
         .map(clean_inline_text)
@@ -5798,47 +6279,66 @@ pub fn validate_cairn_promote_inputs(
     })
 }
 
+/// Build validated typed [`ProjectEnrollRequest`] for `POST {prefix}/projects/enroll`.
+pub fn build_enroll_project_request(
+    repository: &str,
+    project: &str,
+    checkout: Option<&str>,
+    mode: &str,
+) -> Result<ProjectEnrollRequest, String> {
+    let repo = validate_repo_slug(repository)?;
+    let slug = validate_project_slug(project)?;
+    let checkout_val = validate_project_checkout(checkout)?;
+    let mode_val = parse_project_mode(mode)?;
+    Ok(ProjectEnrollRequest {
+        repository: repo,
+        project: Some(slug),
+        checkout: checkout_val,
+        mode: mode_val,
+    })
+}
+
 /// Build validated JSON payload for `POST {prefix}/projects/enroll`.
+#[cfg(test)]
 pub fn build_enroll_project_payload(
     repository: &str,
     project: &str,
     checkout: Option<&str>,
     mode: &str,
 ) -> Result<Value, String> {
+    let req = build_enroll_project_request(repository, project, checkout, mode)?;
+    serialize_wire_request(&req)
+}
+
+/// Build validated typed [`ProjectRemoveRequest`] for `POST {prefix}/projects/remove`.
+pub fn build_remove_project_request(
+    repository: &str,
+    cancel_queued_work: bool,
+) -> Result<ProjectRemoveRequest, String> {
     let repo = validate_repo_slug(repository)?;
-    let slug = validate_project_slug(project)?;
-    let checkout_val = validate_project_checkout(checkout)?;
-    let mode_norm = clean_inline_text(mode).to_ascii_lowercase();
-    if !matches!(mode_norm.as_str(), "observed" | "dispatchable") {
-        return Err("Project mode must be 'observed' or 'dispatchable'.".to_owned());
-    }
-    Ok(serde_json::json!({
-        "repository": repo,
-        "project": slug,
-        "checkout": checkout_val,
-        "mode": mode_norm,
-    }))
+    Ok(ProjectRemoveRequest {
+        repository: repo,
+        cancel_queued_work,
+    })
 }
 
 /// Build validated JSON payload for `POST {prefix}/projects/remove`.
+#[cfg(test)]
 pub fn build_remove_project_payload(
     repository: &str,
     cancel_queued_work: bool,
 ) -> Result<Value, String> {
-    let repo = validate_repo_slug(repository)?;
-    Ok(serde_json::json!({
-        "repository": repo,
-        "cancel_queued_work": cancel_queued_work,
-    }))
+    let req = build_remove_project_request(repository, cancel_queued_work)?;
+    serialize_wire_request(&req)
 }
 
-/// Build validated JSON payload for `POST {prefix}/cairn/create`.
-pub fn build_cairn_create_payload(
+/// Build validated typed [`CairnCreateRequest`] for `POST {prefix}/cairn/create`.
+pub fn build_cairn_create_request(
     repository: &str,
     change_id: &str,
     request: &str,
     domain: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<CairnCreateRequest, String> {
     let form = CairnCreateForm {
         repository: repository.to_owned(),
         change_id: change_id.to_owned(),
@@ -5854,27 +6354,24 @@ pub fn build_cairn_create_payload(
     else {
         return Err("unexpected validation result".to_owned());
     };
-    Ok(serde_json::json!({
-        "repository": repository,
-        "change_id": change_id,
-        "request": request,
-        "domain": domain,
-    }))
+    Ok(CairnCreateRequest {
+        repository: RepoSlug::parse(&repository)?,
+        change_id: CairnChangeId::parse(&change_id)?,
+        request,
+        domain,
+    })
 }
 
-/// Build validated JSON payload for `POST {prefix}/cairn/artifact`.
-pub fn build_cairn_artifact_payload(
+/// Build validated typed [`CairnArtifactRequest`] for `POST {prefix}/cairn/artifact`.
+pub fn build_cairn_artifact_request(
     repository: &str,
     change_id: &str,
     artifact: &str,
     content: &str,
-) -> Result<Value, String> {
+) -> Result<CairnArtifactRequest, String> {
     let repo = validate_repo_slug(repository)?;
     let cid = validate_cairn_change_id(change_id)?;
-    let art = clean_inline_text(artifact).to_ascii_lowercase();
-    if !matches!(art.as_str(), "proposal" | "design" | "tasks") {
-        return Err("Artifact must be 'proposal', 'design', or 'tasks'.".to_owned());
-    }
+    let art = parse_cairn_artifact_kind(artifact)?;
     if content.contains('\0') {
         return Err("Artifact content must not contain NUL bytes.".to_owned());
     }
@@ -5886,58 +6383,89 @@ pub fn build_cairn_artifact_payload(
             "Artifact content exceeds {MAX_CAIRN_ARTIFACT_BYTES} bytes."
         ));
     }
-    Ok(serde_json::json!({
-        "repository": repo,
-        "change_id": cid,
-        "artifact": art,
-        "content": content,
-    }))
+    Ok(CairnArtifactRequest {
+        repository: repo,
+        change_id: cid,
+        artifact: art,
+        content: content.to_owned(),
+    })
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/artifact`.
+#[cfg(test)]
+pub fn build_cairn_artifact_payload(
+    repository: &str,
+    change_id: &str,
+    artifact: &str,
+    content: &str,
+) -> Result<Value, String> {
+    let req = build_cairn_artifact_request(repository, change_id, artifact, content)?;
+    serialize_wire_request(&req)
+}
+
+/// Build validated typed [`CairnValidateRequest`] for `POST {prefix}/cairn/validate`.
+pub fn build_cairn_validate_request(
+    repository: &str,
+    change_id: &str,
+) -> Result<CairnValidateRequest, String> {
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    Ok(CairnValidateRequest {
+        repository: repo,
+        change_id: cid,
+    })
 }
 
 /// Build validated JSON payload for `POST {prefix}/cairn/validate`.
+#[cfg(test)]
 pub fn build_cairn_validate_payload(repository: &str, change_id: &str) -> Result<Value, String> {
-    let repo = validate_repo_slug(repository)?;
-    let cid = validate_cairn_change_id(change_id)?;
-    Ok(serde_json::json!({
-        "repository": repo,
-        "change_id": cid,
-    }))
+    let req = build_cairn_validate_request(repository, change_id)?;
+    serialize_wire_request(&req)
 }
 
-/// Build validated JSON payload for `POST {prefix}/cairn/depend`.
-pub fn build_cairn_depend_payload(
+/// Build validated typed [`CairnDependRequest`] for `POST {prefix}/cairn/depend`.
+pub fn build_cairn_depend_request(
     repository: &str,
     change_id: &str,
     dependency: &str,
     action: &str,
-) -> Result<Value, String> {
+) -> Result<CairnDependRequest, String> {
     let repo = validate_repo_slug(repository)?;
     let cid = validate_cairn_change_id(change_id)?;
     let dep = validate_cairn_change_id(dependency)?;
     if cid == dep {
         return Err("A Cairn change cannot depend on itself.".to_owned());
     }
-    let act = clean_inline_text(action).to_ascii_lowercase();
-    if !matches!(act.as_str(), "add" | "remove") {
-        return Err("Dependency action must be 'add' or 'remove'.".to_owned());
-    }
-    Ok(serde_json::json!({
-        "repository": repo,
-        "change_id": cid,
-        "dependency": dep,
-        "action": act,
-    }))
+    let act = parse_cairn_depend_action(action)?;
+    Ok(CairnDependRequest {
+        repository: repo,
+        change_id: cid,
+        dependency: dep,
+        action: act,
+    })
 }
 
-/// Build validated JSON payload for `POST {prefix}/cairn/promote`.
-pub fn build_cairn_promote_payload(
+/// Build validated JSON payload for `POST {prefix}/cairn/depend`.
+#[cfg(test)]
+pub fn build_cairn_depend_payload(
+    repository: &str,
+    change_id: &str,
+    dependency: &str,
+    action: &str,
+) -> Result<Value, String> {
+    let req = build_cairn_depend_request(repository, change_id, dependency, action)?;
+    serialize_wire_request(&req)
+}
+
+/// Build validated typed [`CairnPromoteRequest`] for `POST {prefix}/cairn/promote`.
+pub fn build_cairn_promote_request(
     repository: &str,
     change_id: &str,
     priority: u8,
     interactive: bool,
     permitted_paths: &[String],
     budget_attempts: u32,
-) -> Result<Value, String> {
+) -> Result<CairnPromoteRequest, String> {
     let PendingMutation::CairnPromote {
         repository,
         change_id,
@@ -5956,22 +6484,43 @@ pub fn build_cairn_promote_payload(
     else {
         return Err("unexpected validation result".to_owned());
     };
-    Ok(serde_json::json!({
-        "repository": repository,
-        "change_id": change_id,
-        "priority": priority,
-        "interactive": interactive,
-        "permitted_paths": permitted_paths,
-        "budget_attempts": budget_attempts,
-    }))
+    Ok(CairnPromoteRequest {
+        repository: RepoSlug::parse(&repository)?,
+        change_id: CairnChangeId::parse(&change_id)?,
+        priority: WorkPriority::new(priority)?,
+        interactive,
+        permitted_paths,
+        budget_attempts: AttemptBudget::new(budget_attempts)?,
+    })
 }
 
-/// Build validated JSON payload for `POST {prefix}/cairn/archive`.
-pub fn build_cairn_archive_payload(
+/// Build validated JSON payload for `POST {prefix}/cairn/promote`.
+#[cfg(test)]
+pub fn build_cairn_promote_payload(
+    repository: &str,
+    change_id: &str,
+    priority: u8,
+    interactive: bool,
+    permitted_paths: &[String],
+    budget_attempts: u32,
+) -> Result<Value, String> {
+    let req = build_cairn_promote_request(
+        repository,
+        change_id,
+        priority,
+        interactive,
+        permitted_paths,
+        budget_attempts,
+    )?;
+    serialize_wire_request(&req)
+}
+
+/// Build validated typed [`CairnArchiveRequest`] for `POST {prefix}/cairn/archive`.
+pub fn build_cairn_archive_request(
     repository: &str,
     change_id: &str,
     reason: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<CairnArchiveRequest, String> {
     let repo = validate_repo_slug(repository)?;
     let cid = validate_cairn_change_id(change_id)?;
     let reason_val = match reason {
@@ -5992,11 +6541,22 @@ pub fn build_cairn_archive_payload(
             }
         }
     };
-    Ok(serde_json::json!({
-        "repository": repo,
-        "change_id": cid,
-        "reason": reason_val,
-    }))
+    Ok(CairnArchiveRequest {
+        repository: repo,
+        change_id: cid,
+        reason: reason_val,
+    })
+}
+
+/// Build validated JSON payload for `POST {prefix}/cairn/archive`.
+#[cfg(test)]
+pub fn build_cairn_archive_payload(
+    repository: &str,
+    change_id: &str,
+    reason: Option<&str>,
+) -> Result<Value, String> {
+    let req = build_cairn_archive_request(repository, change_id, reason)?;
+    serialize_wire_request(&req)
 }
 
 #[cfg(test)]
@@ -8671,6 +9231,8 @@ mod tests {
 
     #[test]
     fn builds_work_and_window_mutation_payloads_and_resolves_hc_addresses() {
+        let valid_work_id = "0123456789abcdef".repeat(4);
+
         // Positive payload builders.
         let admit = build_admit_work_payload(
             "onixresearch/kiln",
@@ -8686,39 +9248,39 @@ mod tests {
         assert_eq!(admit.get("interactive"), Some(&serde_json::json!(true)));
 
         let (prio_path, prio_body) =
-            build_reprioritize_work_request("work-123", 90).unwrap_or_else(|_| unreachable!());
-        assert_eq!(prio_path, "/work/work-123/priority");
+            build_reprioritize_work_request(&valid_work_id, 90).unwrap_or_else(|_| unreachable!());
+        assert_eq!(prio_path, format!("/work/{valid_work_id}/priority"));
         assert_eq!(prio_body, serde_json::json!({ "priority": 90 }));
 
         let (reset_path, reset_body) =
-            build_reset_work_budget_request("work-123", 2).unwrap_or_else(|_| unreachable!());
-        assert_eq!(reset_path, "/work/work-123/reset-budget");
+            build_reset_work_budget_request(&valid_work_id, 2).unwrap_or_else(|_| unreachable!());
+        assert_eq!(reset_path, format!("/work/{valid_work_id}/reset-budget"));
         assert_eq!(reset_body, serde_json::json!({ "add_attempts": 2 }));
 
-        let (promote_path, promote_body) =
-            build_promote_work_fleet_request("work-123", true).unwrap_or_else(|_| unreachable!());
-        assert_eq!(promote_path, "/work/work-123/promote-fleet");
+        let (promote_path, promote_body) = build_promote_work_fleet_request(&valid_work_id, true)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(promote_path, format!("/work/{valid_work_id}/promote-fleet"));
         assert_eq!(promote_body, serde_json::json!({ "interactive": true }));
 
-        let (cancel_path, cancel_body) =
-            build_cancel_work_request("work-123", "superseded").unwrap_or_else(|_| unreachable!());
-        assert_eq!(cancel_path, "/work/work-123/cancel");
+        let (cancel_path, cancel_body) = build_cancel_work_request(&valid_work_id, "superseded")
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(cancel_path, format!("/work/{valid_work_id}/cancel"));
         assert_eq!(cancel_body, serde_json::json!({ "reason": "superseded" }));
 
-        let (send_path, send_body) = build_window_send_request("britton-desktop", "pane-1", "ls\n")
+        let (send_path, send_body) = build_window_send_request("britton-desktop", "w1:p1", "ls\n")
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(send_path, "/machines/britton-desktop/windows/pane-1/send");
+        assert_eq!(send_path, "/machines/britton-desktop/windows/w1:p1/send");
         assert_eq!(send_body, serde_json::json!({ "text": "ls\n" }));
 
         let (keys_path, keys_body) =
-            build_window_keys_request("aspen3", "pane-2", &["Escape".to_owned()])
+            build_window_keys_request("aspen3", "t2p", &["Escape".to_owned()])
                 .unwrap_or_else(|_| unreachable!());
-        assert_eq!(keys_path, "/machines/aspen3/windows/pane-2/keys");
+        assert_eq!(keys_path, "/machines/aspen3/windows/t2p/keys");
         assert_eq!(keys_body, serde_json::json!({ "keys": ["Escape"] }));
 
         let (int_path, int_body) =
-            build_window_interrupt_request("aspen3", "pane-2").unwrap_or_else(|_| unreachable!());
-        assert_eq!(int_path, "/machines/aspen3/windows/pane-2/interrupt");
+            build_window_interrupt_request("aspen3", "t2p").unwrap_or_else(|_| unreachable!());
+        assert_eq!(int_path, "/machines/aspen3/windows/t2p/interrupt");
         assert_eq!(int_body, serde_json::json!({}));
 
         // PendingMutation summaries for all new work & window mutations.
@@ -8737,7 +9299,7 @@ mod tests {
         );
         assert!(
             PendingMutation::ReprioritizeWork {
-                work_id: "w1".to_owned(),
+                work_id: valid_work_id.clone(),
                 title: "t".to_owned(),
                 priority: 90,
             }
@@ -8746,7 +9308,7 @@ mod tests {
         );
         assert!(
             PendingMutation::ResetWorkBudget {
-                work_id: "w1".to_owned(),
+                work_id: valid_work_id.clone(),
                 title: "t".to_owned(),
                 add_attempts: 2,
             }
@@ -8755,7 +9317,7 @@ mod tests {
         );
         assert!(
             PendingMutation::PromoteWorkFleet {
-                work_id: "w1".to_owned(),
+                work_id: valid_work_id.clone(),
                 title: "t".to_owned(),
                 interactive: true,
             }
@@ -8764,7 +9326,7 @@ mod tests {
         );
         assert!(
             PendingMutation::CancelWork {
-                work_id: "w1".to_owned(),
+                work_id: valid_work_id.clone(),
                 title: "t".to_owned(),
                 reason: "done".to_owned(),
             }
@@ -8774,7 +9336,7 @@ mod tests {
         assert!(
             PendingMutation::SendWindowText {
                 machine: "aspen3".to_owned(),
-                pane_id: "p1".to_owned(),
+                pane_id: "t2p".to_owned(),
                 text: "ls".to_owned(),
             }
             .summary()
@@ -8783,7 +9345,7 @@ mod tests {
         assert!(
             PendingMutation::SendWindowKeys {
                 machine: "aspen3".to_owned(),
-                pane_id: "p1".to_owned(),
+                pane_id: "t2p".to_owned(),
                 keys: vec!["Escape".to_owned()],
             }
             .summary()
@@ -8792,7 +9354,7 @@ mod tests {
         assert!(
             PendingMutation::InterruptWindow {
                 machine: "aspen3".to_owned(),
-                pane_id: "p1".to_owned(),
+                pane_id: "t2p".to_owned(),
             }
             .summary()
             .contains("INTERRUPT")
@@ -8800,12 +9362,16 @@ mod tests {
 
         // Negative cases fail closed.
         assert!(build_reprioritize_work_request("../bad", 50).is_err());
-        assert!(build_reprioritize_work_request("work-1", 0).is_err());
-        assert!(build_reset_work_budget_request("work-1", 0).is_err());
-        assert!(build_cancel_work_request("work-1", "   ").is_err());
-        assert!(build_window_send_request("bad host", "pane-1", "hi").is_err());
-        assert!(build_window_send_request("host", "pane-1", "   ").is_err());
-        assert!(build_window_keys_request("host", "pane-1", &[]).is_err());
+        assert!(build_reprioritize_work_request("work-123", 50).is_err());
+        assert!(build_reprioritize_work_request(&valid_work_id, 0).is_err());
+        assert!(build_reprioritize_work_request(&valid_work_id, 256).is_err());
+        assert!(build_reset_work_budget_request(&valid_work_id, 0).is_err());
+        assert!(build_reset_work_budget_request(&valid_work_id, 11).is_err());
+        assert!(build_cancel_work_request(&valid_work_id, "   ").is_err());
+        assert!(build_window_send_request("bad host", "w1:p1", "hi").is_err());
+        assert!(build_window_send_request("host", "pane-1", "hi").is_err());
+        assert!(build_window_send_request("host", "w1:p1", "   ").is_err());
+        assert!(build_window_keys_request("host", "t2p", &[]).is_err());
 
         // hc target address resolution.
         assert_eq!(
@@ -9135,5 +9701,375 @@ mod tests {
         assert!(build_cairn_depend_payload("a/b", "same-id", "other-id", "replace").is_err());
         assert!(build_cairn_promote_payload("a/b", "good-id", 0, true, &[], 3).is_err());
         assert!(build_cairn_promote_payload("a/b", "good-id", 80, true, &[], 0).is_err());
+    }
+
+    #[test]
+    fn shared_wire_types_requests_serialize_and_roundtrip_all_18_dtos() {
+        fn roundtrip<T>(dto: &T) -> T
+        where
+            T: Serialize + for<'de> Deserialize<'de>,
+        {
+            let json = serde_json::to_string(dto).unwrap_or_else(|_| unreachable!());
+            serde_json::from_str::<T>(&json).unwrap_or_else(|_| unreachable!())
+        }
+
+        let work_id = "0123456789abcdef".repeat(4);
+
+        // 1. WorkAdmitRequest (also verifies RepoSlug lowercase canonicalization)
+        let admit: WorkAdmitRequest = build_admit_work_request(
+            "OnixResearch/Kiln",
+            "Ship typed DTOs",
+            "Compile-time parity",
+            85,
+            &["src/core.rs".to_owned()],
+            true,
+            4,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(admit.repository.as_str(), "onixresearch/kiln");
+        assert_eq!(admit.priority.get(), 85);
+        assert_eq!(admit.budget_attempts.get(), 4);
+        assert_eq!(roundtrip(&admit), admit);
+
+        // 2. WorkPriorityRequest
+        let (prio_path, prio_req): (String, WorkPriorityRequest) =
+            build_reprioritize_work_typed(&work_id, 120).unwrap_or_else(|_| unreachable!());
+        assert_eq!(prio_path, format!("/work/{work_id}/priority"));
+        assert_eq!(roundtrip(&prio_req), prio_req);
+
+        // 3. WorkResetBudgetRequest
+        let (budget_path, budget_req): (String, WorkResetBudgetRequest) =
+            build_reset_work_budget_typed(&work_id, 10).unwrap_or_else(|_| unreachable!());
+        assert_eq!(budget_path, format!("/work/{work_id}/reset-budget"));
+        assert_eq!(roundtrip(&budget_req), budget_req);
+
+        // 4. WorkPromoteFleetRequest
+        let (promote_path, promote_req): (String, WorkPromoteFleetRequest) =
+            build_promote_work_fleet_typed(&work_id, false).unwrap_or_else(|_| unreachable!());
+        assert_eq!(promote_path, format!("/work/{work_id}/promote-fleet"));
+        assert_eq!(roundtrip(&promote_req), promote_req);
+
+        // 5. WorkCancelRequest
+        let (cancel_path, cancel_req): (String, WorkCancelRequest) =
+            build_cancel_work_typed(&work_id, "obsolete").unwrap_or_else(|_| unreachable!());
+        assert_eq!(cancel_path, format!("/work/{work_id}/cancel"));
+        assert_eq!(roundtrip(&cancel_req), cancel_req);
+
+        // 6. ProjectEnrollRequest
+        let enroll_req: ProjectEnrollRequest = build_enroll_project_request(
+            "OnixResearch/Kiln",
+            "kiln",
+            Some("/home/brittonr/git/OnixResearch/kiln"),
+            "dispatchable",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(enroll_req.repository.as_str(), "onixresearch/kiln");
+        assert_eq!(enroll_req.mode, ProjectMode::Dispatchable);
+        assert_eq!(roundtrip(&enroll_req), enroll_req);
+
+        // 7. ProjectRemoveRequest
+        let remove_req: ProjectRemoveRequest =
+            build_remove_project_request("OnixResearch/Kiln", true)
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(remove_req.repository.as_str(), "onixresearch/kiln");
+        assert_eq!(roundtrip(&remove_req), remove_req);
+
+        // 8. CairnCreateRequest
+        let cairn_create: CairnCreateRequest = build_cairn_create_request(
+            "onixresearch/kiln",
+            "typed-wire-dtos",
+            "Share wire types",
+            Some("fleet"),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(roundtrip(&cairn_create), cairn_create);
+
+        // 9. CairnArtifactRequest
+        let cairn_artifact: CairnArtifactRequest = build_cairn_artifact_request(
+            "onixresearch/kiln",
+            "typed-wire-dtos",
+            "design",
+            "# Design\nShared crate",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(cairn_artifact.artifact, CairnArtifactKind::Design);
+        assert_eq!(roundtrip(&cairn_artifact), cairn_artifact);
+
+        // 10. CairnValidateRequest
+        let cairn_validate: CairnValidateRequest =
+            build_cairn_validate_request("onixresearch/kiln", "typed-wire-dtos")
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(roundtrip(&cairn_validate), cairn_validate);
+
+        // 11. CairnDependRequest
+        let cairn_depend: CairnDependRequest = build_cairn_depend_request(
+            "onixresearch/kiln",
+            "typed-wire-dtos",
+            "wire-routes",
+            "add",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(cairn_depend.action, CairnDependAction::Add);
+        assert_eq!(roundtrip(&cairn_depend), cairn_depend);
+
+        // 12. CairnPromoteRequest
+        let cairn_promote: CairnPromoteRequest = build_cairn_promote_request(
+            "onixresearch/kiln",
+            "typed-wire-dtos",
+            255,
+            true,
+            &["src/client.rs".to_owned()],
+            1,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(cairn_promote.priority.get(), 255);
+        assert_eq!(cairn_promote.budget_attempts.get(), 1);
+        assert_eq!(roundtrip(&cairn_promote), cairn_promote);
+
+        // 13. CairnArchiveRequest
+        let cairn_archive: CairnArchiveRequest =
+            build_cairn_archive_request("onixresearch/kiln", "typed-wire-dtos", Some("landed"))
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(roundtrip(&cairn_archive), cairn_archive);
+
+        // 14. MergeTrainPauseRequest
+        let mt_pause: MergeTrainPauseRequest =
+            build_merge_train_pause_request(Some("brittonr"), Some("maintenance"));
+        assert_eq!(roundtrip(&mt_pause), mt_pause);
+
+        // 15. MergeTrainResumeRequest
+        let mt_resume: MergeTrainResumeRequest = build_merge_train_resume_request(Some("brittonr"));
+        assert_eq!(roundtrip(&mt_resume), mt_resume);
+
+        // 16. MergeTrainDequeueRequest
+        let mt_dequeue: MergeTrainDequeueRequest =
+            build_merge_train_dequeue_request(42, None, Some("operator dequeue"));
+        assert_eq!(roundtrip(&mt_dequeue), mt_dequeue);
+
+        // 17. WindowSendTextRequest
+        let (send_path, send_req): (String, WindowSendTextRequest) =
+            build_window_send_typed("britton-desktop", "t2p", "cargo test\n")
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(send_path, "/machines/britton-desktop/windows/t2p/send");
+        assert_eq!(roundtrip(&send_req), send_req);
+
+        // 18. WindowSendKeysRequest
+        let (keys_path, keys_req): (String, WindowSendKeysRequest) =
+            build_window_keys_typed("aspen3", "ws_1:p2", &["ctrl+c".to_owned()])
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(keys_path, "/machines/aspen3/windows/ws_1:p2/keys");
+        assert_eq!(roundtrip(&keys_req), keys_req);
+    }
+
+    #[test]
+    fn shared_bounded_newtypes_reject_out_of_range_and_malformed_inputs() {
+        let work_id = "0123456789abcdef".repeat(4);
+
+        // Out-of-range WorkPriority (0, 256)
+        assert!(build_admit_work_request("a/b", "t", "o", 0, &[], true, 2).is_err());
+        assert!(build_admit_work_request("a/b", "t", "o", 256, &[], true, 2).is_err());
+        assert!(build_reprioritize_work_typed(&work_id, 0).is_err());
+        assert!(build_reprioritize_work_typed(&work_id, 256).is_err());
+        assert!(build_cairn_promote_request("a/b", "ok-id", 0, true, &[], 2).is_err());
+        assert!(validate_cairn_promote_inputs("a/b", "ok-id", "256", true, "", "2").is_err());
+
+        // Out-of-range AttemptBudget (0, 11)
+        assert!(build_admit_work_request("a/b", "t", "o", 50, &[], true, 0).is_err());
+        assert!(build_admit_work_request("a/b", "t", "o", 50, &[], true, 11).is_err());
+        assert!(build_reset_work_budget_typed(&work_id, 0).is_err());
+        assert!(build_reset_work_budget_typed(&work_id, 11).is_err());
+        assert!(build_cairn_promote_request("a/b", "ok-id", 50, true, &[], 0).is_err());
+        assert!(build_cairn_promote_request("a/b", "ok-id", 50, true, &[], 11).is_err());
+
+        // Invalid RepoSlug
+        let oversized_repo = format!("owner/{}", "a".repeat(RepoSlug::MAX_BYTES));
+        for bad_repo in [
+            "",
+            "no-slash",
+            "a/b/c",
+            "../escape",
+            "owner/..repo",
+            ".hidden/repo",
+            "owner/.hidden",
+            "owner/repo.",
+            "owner/re po",
+            "owner\\repo",
+            "owner/\0repo",
+            oversized_repo.as_str(),
+        ] {
+            assert!(
+                build_admit_work_request(bad_repo, "t", "o", 50, &[], true, 2).is_err(),
+                "expected RepoSlug reject for {bad_repo:?}"
+            );
+            assert!(
+                build_remove_project_request(bad_repo, false).is_err(),
+                "expected RepoSlug reject for {bad_repo:?}"
+            );
+            assert!(
+                build_cairn_validate_request(bad_repo, "ok-id").is_err(),
+                "expected RepoSlug reject for {bad_repo:?}"
+            );
+        }
+
+        // Invalid CairnChangeId (including 97-byte overflow above CairnChangeId::MAX_BYTES = 96)
+        let max_valid_cid = "a".repeat(CairnChangeId::MAX_BYTES);
+        assert!(build_cairn_validate_request("a/b", &max_valid_cid).is_ok());
+        let oversized_cid = "a".repeat(CairnChangeId::MAX_BYTES + 1);
+        for bad_cid in [
+            "",
+            "-leading",
+            "UpperCase",
+            "a/b",
+            "a\\b",
+            "..",
+            "a..b",
+            "a_b",
+            "a b",
+            "a\nb",
+            oversized_cid.as_str(),
+        ] {
+            assert!(
+                build_cairn_validate_request("a/b", bad_cid).is_err(),
+                "expected CairnChangeId reject for {bad_cid:?}"
+            );
+        }
+
+        // Invalid PaneHandle and MachineLabel
+        for bad_pane in [
+            "", "-flag", "--help", "pane-1", "w1/p1", "w1\\p1", "w1..p1", "w1:p", ":p1",
+            "w1:p1:p2", "t2 p",
+        ] {
+            assert!(
+                build_window_send_typed("aspen3", bad_pane, "hi").is_err(),
+                "expected PaneHandle reject for {bad_pane:?}"
+            );
+            assert!(
+                build_pane_capture_ansi_subpath("aspen3", bad_pane, 100).is_err(),
+                "expected PaneHandle reject for {bad_pane:?}"
+            );
+        }
+        for bad_machine in ["", "-bad", "Aspen3", "bad_host", "a/b", "a.b"] {
+            assert!(
+                build_window_send_typed(bad_machine, "t2p", "hi").is_err(),
+                "expected MachineLabel reject for {bad_machine:?}"
+            );
+        }
+
+        // Invalid HexIdentity
+        let upper_hex = "0123456789ABCDEF".repeat(4);
+        let short_hex = "a".repeat(HexIdentity::LEN - 1);
+        for bad_id in [
+            "",
+            "work-123",
+            "../bad",
+            upper_hex.as_str(),
+            short_hex.as_str(),
+        ] {
+            assert!(
+                build_reprioritize_work_typed(bad_id, 50).is_err(),
+                "expected HexIdentity reject for {bad_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_response_dtos_omit_raw_terminal_title_and_classify_terminal_attempts() {
+        // WireHerdrPane drops raw `terminal_title` while preserving `terminal_title_stripped`.
+        let payload = serde_json::json!({
+            "windows": [{
+                "pane_id": "t2p",
+                "workspace_id": "ws-1",
+                "tab_id": "tab-1",
+                "agent_status": "working",
+                "terminal_title": "SECRET RAW TITLE",
+                "terminal_title_stripped": "safe stripped title",
+                "scroll": {
+                    "offset_from_bottom": 3,
+                    "max_offset_from_bottom": 50,
+                    "viewport_rows": 24
+                }
+            }]
+        });
+        let metas = parse_windows_meta_json("aspen3", &payload);
+        assert_eq!(metas.len(), 1);
+        let meta = metas.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(meta.terminal_title, None);
+        assert_eq!(
+            meta.terminal_title_stripped.as_deref(),
+            Some("safe stripped title")
+        );
+
+        // AttemptLifecycleState marks all wire terminal states as inactive while keeping active/unknown active.
+        for terminal_state in [
+            "terminal",
+            "verified",
+            "blocked",
+            "failed",
+            "cancelled",
+            "superseded",
+        ] {
+            let row = AttemptRow {
+                state: terminal_state.to_owned(),
+                ..AttemptRow::default()
+            };
+            assert!(
+                !is_attempt_active(&row),
+                "expected state '{terminal_state}' to be inactive"
+            );
+        }
+        for active_or_legacy in ["active", "claimed", "executing", "verifying", ""] {
+            let row = AttemptRow {
+                state: active_or_legacy.to_owned(),
+                ..AttemptRow::default()
+            };
+            assert!(
+                is_attempt_active(&row),
+                "expected state '{active_or_legacy}' to be active"
+            );
+        }
+
+        // Full MergeTrainStatusDto round-trip parses cleanly through parse_merge_train_status_json.
+        let dto = MergeTrainStatusDto {
+            schema_version: 1,
+            repository: Some("onixresearch/kiln".to_owned()),
+            target_branch: "dev".to_owned(),
+            target_base_sha: Some("deadbeef".to_owned()),
+            paused: true,
+            paused_by: Some("brittonr".to_owned()),
+            paused_reason: Some("deploy window".to_owned()),
+            paused_at_ms: Some(1234),
+            active_batch: None,
+            bisect: None,
+            queue: vec![MergeTrainQueuedEntryDto {
+                position: 1,
+                entry: kiln_fleet_core::wire_types::MergeTrainEntryDto {
+                    pr_number: 77,
+                    repository: "onixresearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "cafebabe".to_owned(),
+                    change_id: Some("typed-wire".to_owned()),
+                    author: "brittonr".to_owned(),
+                    reviewed: true,
+                    last_green_ms: 100,
+                    enqueued_at_ms: 101,
+                },
+            }],
+            metrics: MergeTrainMetricsDto {
+                enqueued_total: 9,
+                landed_total: 4,
+                ..MergeTrainMetricsDto::default()
+            },
+        };
+        let encoded = serde_json::to_value(&dto).unwrap_or_else(|_| unreachable!());
+        let parsed = parse_merge_train_status_json(&encoded).unwrap_or_else(|| unreachable!());
+        assert!(parsed.paused);
+        assert_eq!(parsed.queue.len(), 1);
+        assert_eq!(parsed.queue.first().map(|e| e.pr_number), Some(77));
+        assert_eq!(
+            parsed.queue.first().map(|e| e.status.as_str()),
+            Some("paused")
+        );
+        assert_eq!(parsed.metrics.enqueued_total, 9);
+        assert_eq!(parsed.metrics.landed_total, 4);
     }
 }
