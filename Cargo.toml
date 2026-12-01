@@ -8,9 +8,9 @@ description = "Native iced desktop GUI Steering Cockpit for Kiln Factory"
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "advanced", "canvas"] }
-kiln-fleet-core = { path = "../kiln/crates/kiln-fleet-core" }
-kiln-rio-terminal = { git = "https://github.com/OnixResearch/kiln.git", rev = "2581241492a23b5d79e8161430cd911105adc18b" }
-kiln-ui-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "2581241492a23b5d79e8161430cd911105adc18b" }
+kiln-fleet-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "76e3cfd51efde480f09588bb90b6bb83bd7091f8" }
+kiln-rio-terminal = { git = "https://github.com/OnixResearch/kiln.git", rev = "76e3cfd51efde480f09588bb90b6bb83bd7091f8" }
+kiln-ui-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "76e3cfd51efde480f09588bb90b6bb83bd7091f8" }
 portable-pty = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
