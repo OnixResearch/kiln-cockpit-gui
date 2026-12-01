@@ -14,28 +14,29 @@ mod theme;
 
 use std::time::{Duration, Instant};
 
-use iced::font::{Family, Weight};
+use iced::font::{Family, Style as FontStyle, Weight};
 use iced::futures::channel::oneshot;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
-    Space, button, column, container, horizontal_rule, horizontal_space, progress_bar, row,
-    scrollable, text, text_editor, text_input, vertical_rule,
+    Space, button, column, container, horizontal_rule, horizontal_space, progress_bar, rich_text,
+    row, scrollable, span, text, text_editor, text_input, vertical_rule,
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task, Theme, window};
 
 use crate::client::{MutationOutcome, PaneCaptureResult, WatchStepOutcome};
 use crate::core::{
-    AutoscaleDecisionView, COCKPIT_TABS, CockpitSnapshot, CockpitTab, ComputeScaleInput,
-    DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID,
-    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_AUTOSCALE_PROVIDER, DEFAULT_FORCE_CLEAR_REASON,
-    DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DeltaApplyOutcome,
-    GaugeAnimator, LivePolicyView, MAX_MACHINE_SLOT_CAP, PendingMutation, RemediationPreview,
-    SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, abbreviate_id,
-    apply_watch_batch, build_compute_scale_payload, check_freshness, classify_egglog_output,
-    classify_work_badge, condition_signal_tone, finalizer_clearable_keys,
-    format_condition_badge_label, format_endpoint_label, format_machine_conditions_summary,
-    format_pane_subtitle, format_plain_snapshot, format_work_secondary_meta,
-    machine_matches_filter, matches_filter, normalize_attempt_prompt, normalize_force_clear_reason,
+    AnsiRgb, AutoscaleDecisionView, CATPPUCCIN_MOCHA_TEXT, COCKPIT_TABS, CockpitSnapshot,
+    CockpitTab, ComputeScaleInput, DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS,
+    DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_AUTOSCALE_PROVIDER,
+    DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
+    DeltaApplyOutcome, GaugeAnimator, LivePolicyView, MAX_MACHINE_SLOT_CAP, PendingMutation,
+    RemediationPreview, SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS,
+    abbreviate_id, apply_watch_batch, build_compute_scale_payload, build_panes_view_model,
+    check_freshness, classify_egglog_output, classify_herdr_pane_badge, classify_work_badge,
+    condition_signal_tone, finalizer_clearable_keys, format_condition_badge_label,
+    format_endpoint_label, format_herdr_pane_subtitle, format_machine_conditions_summary,
+    format_plain_snapshot, format_work_secondary_meta, machine_matches_filter, matches_filter,
+    normalize_attempt_prompt, normalize_force_clear_reason, parse_ansi_styled_lines,
     summarize_work_queue, tab_label, verify_egglog_offline, work_matches_filter, work_meta_key,
 };
 use crate::theme::{
@@ -43,6 +44,8 @@ use crate::theme::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PANE_CAPTURE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const TERMINAL_CAPTURE_VIEW_LINES: usize = 200;
 /// Run a full snapshot refresh every N poll ticks (~10s) so live telemetry gauges,
 /// panes, attempts, dispatch state, tokens, and approvals stay fresh alongside
 /// 2-second incremental `/v1/watch` control-plane deltas.
@@ -54,6 +57,17 @@ const FONT_MONO_BOLD: Font = Font {
     weight: Weight::Bold,
     ..Font::MONOSPACE
 };
+const FONT_MONO_ITALIC: Font = Font {
+    family: Family::Monospace,
+    style: FontStyle::Italic,
+    ..Font::MONOSPACE
+};
+const FONT_MONO_BOLD_ITALIC: Font = Font {
+    family: Family::Monospace,
+    weight: Weight::Bold,
+    style: FontStyle::Italic,
+    ..Font::MONOSPACE
+};
 const FONT_SANS_BOLD: Font = Font {
     weight: Weight::Bold,
     ..Font::DEFAULT
@@ -62,6 +76,15 @@ const FONT_SANS_SEMI: Font = Font {
     weight: Weight::Semibold,
     ..Font::DEFAULT
 };
+
+fn ansi_rgb_to_color(rgb: AnsiRgb, dim: bool) -> Color {
+    Color {
+        r: f32::from(rgb.r) / 255.0,
+        g: f32::from(rgb.g) / 255.0,
+        b: f32::from(rgb.b) / 255.0,
+        a: if dim { 0.62 } else { 1.0 },
+    }
+}
 
 fn filter_input_id() -> text_input::Id {
     text_input::Id::new("cockpit-filter-input")
@@ -146,6 +169,8 @@ struct CockpitApp {
     notice: Option<String>,
     loading: bool,
     pane_capture: Option<PaneCaptureResult>,
+    pane_capture_live: bool,
+    pane_capture_inflight: bool,
     remediation_preview: Option<RemediationPreview>,
     live_policy: Option<LivePolicyView>,
     autoscale_decision: Option<AutoscaleDecisionView>,
@@ -179,7 +204,9 @@ enum Message {
     PlanComputeScale,
     ComputeScalePlanned(u64, Result<AutoscaleDecisionView, String>),
     CapturePane(String, String),
-    PaneCaptured(u64, Result<PaneCaptureResult, String>),
+    CapturePollTick,
+    TogglePaneCaptureLive,
+    PaneCaptured(u64, bool, Result<PaneCaptureResult, String>),
     ClearPaneCapture,
     EgglogEdited(text_editor::Action),
     LoadEgglogSample(&'static str),
@@ -217,6 +244,8 @@ impl CockpitApp {
             notice: None,
             loading: true,
             pane_capture: None,
+            pane_capture_live: true,
+            pane_capture_inflight: false,
             remediation_preview: None,
             live_policy: None,
             autoscale_decision: None,
@@ -255,6 +284,13 @@ impl CockpitApp {
             iced::time::every(POLL_INTERVAL).map(|_| Message::Tick),
             keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers))),
         ];
+        // Live Herdr ANSI capture polling: runs ONLY while View 2 has an open capture
+        // and the operator hasn't paused live auto-refresh.
+        if self.tab == CockpitTab::Panes && self.pane_capture.is_some() && self.pane_capture_live {
+            subs.push(
+                iced::time::every(PANE_CAPTURE_POLL_INTERVAL).map(|_| Message::CapturePollTick),
+            );
+        }
         // Demand-driven 60 FPS frame stream: active ONLY while gauges are easing;
         // completely dormant (0% idle CPU) once settled!
         if self.gauges.is_animating() {
@@ -495,6 +531,7 @@ impl CockpitApp {
                 self.pending = None;
                 self.notice = None;
                 self.pane_capture = None;
+                self.pane_capture_inflight = false;
                 self.remediation_preview = None;
                 self.live_policy = None;
                 self.autoscale_decision = None;
@@ -690,29 +727,64 @@ impl CockpitApp {
             Message::CapturePane(machine, pane_id) => {
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
+                self.pane_capture_inflight = true;
                 self.notice = Some(format!("Capturing {machine}:{pane_id}..."));
                 off_thread_task(
                     move || client::capture_pane(&url, &machine, &pane_id),
-                    move |res| Message::PaneCaptured(ep_gen, res),
+                    move |res| Message::PaneCaptured(ep_gen, false, res),
                 )
             }
-            Message::PaneCaptured(ep_gen, res) => {
+            Message::CapturePollTick => {
+                if self.tab != CockpitTab::Panes
+                    || !self.pane_capture_live
+                    || self.pane_capture_inflight
+                {
+                    return Task::none();
+                }
+                let Some(cap) = &self.pane_capture else {
+                    return Task::none();
+                };
+                let url = self.url.clone();
+                let machine = cap.machine.clone();
+                let pane_id = cap.pane_id.clone();
+                let ep_gen = self.endpoint_gen;
+                self.pane_capture_inflight = true;
+                off_thread_task(
+                    move || client::capture_pane(&url, &machine, &pane_id),
+                    move |res| Message::PaneCaptured(ep_gen, true, res),
+                )
+            }
+            Message::TogglePaneCaptureLive => {
+                self.pane_capture_live = !self.pane_capture_live;
+                Task::none()
+            }
+            Message::PaneCaptured(ep_gen, is_poll, res) => {
                 if ep_gen != self.endpoint_gen {
                     return Task::none();
                 }
+                self.pane_capture_inflight = false;
                 match res {
                     Ok(cap) => {
-                        self.notice = Some(format!("Captured {}", cap.label));
-                        self.pane_capture = Some(cap);
+                        if !is_poll {
+                            self.notice = Some(format!("Captured {}", cap.label));
+                            self.pane_capture = Some(cap);
+                        } else if self.pane_capture.as_ref().is_some_and(|cur| {
+                            cur.machine == cap.machine && cur.pane_id == cap.pane_id
+                        }) {
+                            self.pane_capture = Some(cap);
+                        }
                     }
                     Err(err) => {
-                        self.notice = Some(format!("Capture failed: {err}"));
+                        if !is_poll {
+                            self.notice = Some(format!("Capture failed: {err}"));
+                        }
                     }
                 }
                 Task::none()
             }
             Message::ClearPaneCapture => {
                 self.pane_capture = None;
+                self.pane_capture_inflight = false;
                 Task::none()
             }
             Message::EgglogEdited(action) => {
@@ -2629,115 +2701,299 @@ impl CockpitApp {
         .width(Length::Fill)
         .style(theme::framed_panel_style(p));
 
+        let model = build_panes_view_model(
+            &self.snapshot.attempts,
+            &self.snapshot.panes,
+            &self.snapshot.pane_meta,
+            &self.filter,
+        );
+
+        let mut blocked_count = 0usize;
+        let mut working_count = 0usize;
+        let mut done_count = 0usize;
+        let mut visible_pane_count = 0usize;
+        for group in &model.groups {
+            for item in &group.items {
+                visible_pane_count += 1;
+                let (label, _) = classify_herdr_pane_badge(
+                    item.meta.and_then(|m| m.agent_status.as_deref()),
+                    item.meta.is_none_or(|m| m.seen),
+                );
+                match label {
+                    "● BLOCKED" => blocked_count += 1,
+                    "● WORKING" => working_count += 1,
+                    "● DONE" => done_count += 1,
+                    _ => {}
+                }
+            }
+        }
+        let header_right = if visible_pane_count == 0 && model.unlinked_attempts.is_empty() {
+            "STEERING & CAPTURE".to_owned()
+        } else {
+            format!(
+                "{blocked_count} BLK · {working_count} WRK · {done_count} DONE · {visible_pane_count} PANES"
+            )
+        };
+
         let mut list_rows = column![
-            panel_header(p, "LIVE ATTEMPTS & HERDR PANES", "STEERING & CAPTURE"),
+            panel_header(p, "LIVE ATTEMPTS & HERDR PANES", header_right),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
         ];
 
-        let mut row_count = 0usize;
-        for a in &self.snapshot.attempts {
-            if !matches_filter(&self.filter, &a.repository)
-                && !matches_filter(&self.filter, &a.machine)
-                && !matches_filter(&self.filter, &a.agent_name)
-            {
-                continue;
-            }
-            if row_count > 0 {
+        let mut section_count = 0usize;
+
+        for group in &model.groups {
+            if section_count > 0 {
                 list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
             }
-            row_count += 1;
-            let nudge = self.nudge_text.clone();
-            let attempt_row = row![
-                column![
+            section_count += 1;
+
+            let mut group_path_parts = vec![group.machine.clone()];
+            if !group.workspace_id.is_empty() {
+                group_path_parts.push(group.workspace_id.clone());
+            }
+            if !group.tab_id.is_empty() {
+                group_path_parts.push(group.tab_id.clone());
+            }
+            let group_heading = group_path_parts.join("  /  ");
+            let group_count_label = if group.items.len() == 1 {
+                "1 PANE".to_owned()
+            } else {
+                format!("{} PANES", group.items.len())
+            };
+
+            list_rows = list_rows.push(
+                container(
                     row![
-                        text(&a.agent_name)
+                        text(group_heading)
                             .font(FONT_MONO_BOLD)
-                            .size(13)
+                            .size(11)
                             .color(p.foreground),
-                        signal_badge(p, SignalTone::Info, a.phase.to_uppercase()),
-                        text(format!("{}@{}  #{}", a.kind, a.machine, a.fence))
+                        horizontal_space(),
+                        text(group_count_label)
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 16])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
+            );
+
+            for item in &group.items {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+
+                let pane = item.pane;
+                let meta = item.meta;
+                let (badge_label, badge_tone) = classify_herdr_pane_badge(
+                    meta.and_then(|m| m.agent_status.as_deref()),
+                    meta.is_none_or(|m| m.seen),
+                );
+                let is_captured = self
+                    .pane_capture
+                    .as_ref()
+                    .is_some_and(|cap| cap.machine == pane.machine && cap.pane_id == pane.pane_id);
+
+                let primary_label = item
+                    .attempt
+                    .map(|a| a.agent_name.clone())
+                    .or_else(|| meta.and_then(|m| m.name.clone()))
+                    .or_else(|| meta.and_then(|m| m.pane_label.clone()))
+                    .unwrap_or_else(|| pane.pane_id.clone());
+
+                let mut title_row = row![
+                    signal_badge(p, badge_tone, badge_label.to_owned()),
+                    text(primary_label.clone())
+                        .font(FONT_MONO_BOLD)
+                        .size(13)
+                        .color(p.foreground),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if primary_label != pane.pane_id {
+                    title_row = title_row.push(
+                        text(&pane.pane_id)
                             .font(FONT_MONO)
                             .size(11)
                             .color(p.muted_foreground),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    text(&a.repository)
-                        .font(FONT_MONO)
-                        .size(11)
-                        .color(p.muted_foreground),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
-                    .style(theme::primary_button_style(p))
-                    .padding([5, 10])
-                    .on_press(Message::RequestMutation(PendingMutation::PromptAttempt {
-                        attempt_id: a.attempt_id.clone(),
-                        agent_name: a.agent_name.clone(),
-                        message: nudge,
-                    })),
-                button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
-                    .style(theme::danger_button_style(p))
-                    .padding([5, 10])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::InterruptAttempt {
-                            attempt_id: a.attempt_id.clone(),
-                            agent_name: a.agent_name.clone(),
-                        }
-                    )),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+                    );
+                }
 
-            list_rows =
-                list_rows.push(container(attempt_row).padding([10, 16]).width(Length::Fill));
-        }
+                if let Some(a) = item.attempt {
+                    title_row = title_row
+                        .push(signal_badge(p, SignalTone::Info, a.phase.to_uppercase()))
+                        .push(
+                            text(format!("{}  #{}", a.kind, a.fence))
+                                .font(FONT_MONO)
+                                .size(11)
+                                .color(p.muted_foreground),
+                        );
+                }
 
-        for pane in &self.snapshot.panes {
-            if !matches_filter(&self.filter, &pane.machine)
-                && !matches_filter(&self.filter, &pane.pane_id)
-                && !matches_filter(&self.filter, &pane.title)
-            {
-                continue;
-            }
-            if row_count > 0 {
-                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
-            }
-            row_count += 1;
+                if let Some(m) = meta {
+                    if m.focused {
+                        title_row =
+                            title_row.push(signal_badge(p, SignalTone::Info, "FOCUSED".to_owned()));
+                    }
+                    if let Some(scroll) = &m.scroll
+                        && scroll.offset_from_bottom > 0
+                    {
+                        title_row = title_row.push(signal_badge(
+                            p,
+                            SignalTone::Queued,
+                            format!("↑{}", scroll.offset_from_bottom),
+                        ));
+                    }
+                }
 
-            let pane_row = row![
-                column![
-                    row![
-                        text(format!("{}:{}", pane.machine, pane.pane_id))
+                let subtitle = format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
+                let mut left_col = column![title_row].spacing(4).width(Length::Fill);
+                if let Some(a) = item.attempt {
+                    left_col = left_col.push(
+                        text(format!("{}  ·  {subtitle}", a.repository))
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    );
+                } else {
+                    left_col = left_col.push(
+                        text(subtitle)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    );
+                }
+
+                let mut action_row = row![left_col].spacing(8).align_y(Alignment::Center);
+
+                if let Some(a) = item.attempt {
+                    let nudge = self.nudge_text.clone();
+                    action_row = action_row
+                        .push(
+                            button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
+                                .style(theme::primary_button_style(p))
+                                .padding([5, 10])
+                                .on_press(Message::RequestMutation(
+                                    PendingMutation::PromptAttempt {
+                                        attempt_id: a.attempt_id.clone(),
+                                        agent_name: a.agent_name.clone(),
+                                        message: nudge,
+                                    },
+                                )),
+                        )
+                        .push(
+                            button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
+                                .style(theme::danger_button_style(p))
+                                .padding([5, 10])
+                                .on_press(Message::RequestMutation(
+                                    PendingMutation::InterruptAttempt {
+                                        attempt_id: a.attempt_id.clone(),
+                                        agent_name: a.agent_name.clone(),
+                                    },
+                                )),
+                        );
+                }
+
+                action_row = action_row.push(
+                    button(
+                        text(if is_captured { "CAPTURING" } else { "CAPTURE" })
                             .font(FONT_MONO_BOLD)
-                            .size(13)
-                            .color(p.foreground),
-                        signal_badge(p, SignalTone::Queued, "PANE".to_owned()),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    text(format_pane_subtitle(&pane.command, &pane.title))
-                        .size(12)
-                        .color(p.muted_foreground),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                button(text("CAPTURE").font(FONT_MONO_BOLD).size(11))
-                    .style(theme::secondary_button_style(p))
+                            .size(11),
+                    )
+                    .style(theme::action_button_style(p, is_captured))
                     .padding([5, 10])
                     .on_press(Message::CapturePane(
                         pane.machine.clone(),
                         pane.pane_id.clone(),
                     )),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+                );
 
-            list_rows = list_rows.push(container(pane_row).padding([10, 16]).width(Length::Fill));
+                list_rows =
+                    list_rows.push(container(action_row).padding([10, 16]).width(Length::Fill));
+            }
         }
 
-        if row_count == 0 {
+        if !model.unlinked_attempts.is_empty() {
+            if section_count > 0 {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
+            section_count += 1;
+
+            list_rows = list_rows.push(
+                container(
+                    row![
+                        text("UNLINKED ACTIVE ATTEMPTS")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        horizontal_space(),
+                        text(format!("{} ATTEMPTS", model.unlinked_attempts.len()))
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 16])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
+            );
+
+            for a in &model.unlinked_attempts {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+                let nudge = self.nudge_text.clone();
+                let attempt_row = row![
+                    column![
+                        row![
+                            text(&a.agent_name)
+                                .font(FONT_MONO_BOLD)
+                                .size(13)
+                                .color(p.foreground),
+                            signal_badge(p, SignalTone::Info, a.phase.to_uppercase()),
+                            text(format!("{}@{}  #{}", a.kind, a.machine, a.fence))
+                                .font(FONT_MONO)
+                                .size(11)
+                                .color(p.muted_foreground),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(&a.repository)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
+                        .style(theme::primary_button_style(p))
+                        .padding([5, 10])
+                        .on_press(Message::RequestMutation(PendingMutation::PromptAttempt {
+                            attempt_id: a.attempt_id.clone(),
+                            agent_name: a.agent_name.clone(),
+                            message: nudge,
+                        })),
+                    button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
+                        .style(theme::danger_button_style(p))
+                        .padding([5, 10])
+                        .on_press(Message::RequestMutation(
+                            PendingMutation::InterruptAttempt {
+                                attempt_id: a.attempt_id.clone(),
+                                agent_name: a.agent_name.clone(),
+                            }
+                        )),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                list_rows =
+                    list_rows.push(container(attempt_row).padding([10, 16]).width(Length::Fill));
+            }
+        }
+
+        if section_count == 0 {
             list_rows = list_rows.push(
                 container(
                     text("No active attempts or matching Herdr panes.")
@@ -2758,24 +3014,80 @@ impl CockpitApp {
         .spacing(12);
 
         if let Some(cap) = &self.pane_capture {
-            let mut preview = column![
-                row![
-                    text(format!("TERMINAL CAPTURE · {}", cap.label))
-                        .font(FONT_MONO_BOLD)
-                        .size(11)
-                        .color(EDITOR_FG),
-                    horizontal_space(),
-                    text("OSC 7501")
+            let mut header_row = row![
+                text(format!("TERMINAL CAPTURE · {}", cap.label))
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .color(EDITOR_FG),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let (Some(cols), Some(rows)) = (cap.columns, cap.rows) {
+                header_row = header_row.push(
+                    text(format!("{cols}×{rows}"))
                         .font(FONT_MONO)
                         .size(10)
                         .color(EDITOR_MUTED),
+                );
+            }
+
+            header_row = header_row.push(
+                text(cap.format.to_uppercase())
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(EDITOR_MUTED),
+            );
+
+            if cap.truncated {
+                header_row =
+                    header_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+            }
+
+            header_row = header_row.push(horizontal_space());
+
+            if cap.osc_summary.is_some() {
+                header_row =
+                    header_row.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
+            }
+
+            header_row = header_row
+                .push(signal_badge(
+                    p,
+                    if self.pane_capture_live {
+                        SignalTone::Success
+                    } else {
+                        SignalTone::Queued
+                    },
+                    if self.pane_capture_live {
+                        "LIVE · 3s".to_owned()
+                    } else {
+                        "PAUSED".to_owned()
+                    },
+                ))
+                .push(
+                    button(
+                        text(if self.pane_capture_live {
+                            "PAUSE"
+                        } else {
+                            "RESUME"
+                        })
+                        .font(FONT_MONO_BOLD)
+                        .size(10),
+                    )
+                    .style(theme::sidebar_control_button_style())
+                    .padding([3, 8])
+                    .on_press(Message::TogglePaneCaptureLive),
+                )
+                .push(
                     button(text("CLOSE").font(FONT_MONO_BOLD).size(10))
                         .style(theme::sidebar_control_button_style())
                         .padding([3, 8])
                         .on_press(Message::ClearPaneCapture),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                );
+
+            let mut preview = column![
+                header_row,
                 horizontal_rule(1).style(theme::sidebar_rule_style()),
             ]
             .spacing(6);
@@ -2783,21 +3095,48 @@ impl CockpitApp {
             if let Some(osc) = &cap.osc_summary {
                 preview = preview.push(text(osc).font(FONT_MONO_BOLD).size(11).color(BRAND_RED));
             }
-            let tail: String = cap
-                .text
-                .lines()
-                .rev()
-                .take(40)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
-            preview = preview.push(
-                scrollable(text(tail).font(FONT_MONO).size(11).color(EDITOR_FG))
-                    .height(Length::Fixed(240.0)),
-            );
+
+            let styled_lines = parse_ansi_styled_lines(&cap.text, TERMINAL_CAPTURE_VIEW_LINES);
+            let mut terminal_col = column![].spacing(1).width(Length::Fill);
+            if styled_lines.is_empty() {
+                terminal_col = terminal_col.push(
+                    text("(empty pane capture)")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(EDITOR_MUTED),
+                );
+            } else {
+                for line in styled_lines {
+                    if line.is_empty() {
+                        terminal_col =
+                            terminal_col.push(text(" ").font(FONT_MONO).size(11).color(EDITOR_FG));
+                    } else {
+                        let spans: Vec<iced::widget::text::Span<'_, Message, Font>> = line
+                            .into_iter()
+                            .map(|seg| {
+                                let fg = ansi_rgb_to_color(
+                                    seg.fg.unwrap_or(CATPPUCCIN_MOCHA_TEXT),
+                                    seg.dim,
+                                );
+                                let font = match (seg.bold, seg.italic) {
+                                    (true, true) => FONT_MONO_BOLD_ITALIC,
+                                    (true, false) => FONT_MONO_BOLD,
+                                    (false, true) => FONT_MONO_ITALIC,
+                                    (false, false) => FONT_MONO,
+                                };
+                                let mut sp = span(seg.text).color(fg).font(font);
+                                if let Some(bg) = seg.bg {
+                                    sp = sp.background(ansi_rgb_to_color(bg, false));
+                                }
+                                sp
+                            })
+                            .collect();
+                        terminal_col = terminal_col.push(rich_text(spans).font(FONT_MONO).size(11));
+                    }
+                }
+            }
+
+            preview = preview.push(scrollable(terminal_col).height(Length::Fixed(300.0)));
 
             col = col.push(
                 container(preview)
@@ -2912,7 +3251,11 @@ fn live_scale_observation(snap: &CockpitSnapshot) -> (u32, u32, u32, u16) {
     (queue_depth, active_workers, idle_workers, pressure_permille)
 }
 
-fn panel_header<'a, M: 'a>(p: KilnPalette, title: &'a str, subtitle: &'a str) -> Element<'a, M> {
+fn panel_header<'a, M: 'a>(
+    p: KilnPalette,
+    title: &'a str,
+    subtitle: impl text::IntoFragment<'a>,
+) -> Element<'a, M> {
     container(
         row![
             text(title)

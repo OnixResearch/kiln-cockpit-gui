@@ -1,5 +1,6 @@
 //! Thin imperative HTTP + SSE client shell for `kiln-cockpit-gui`.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,15 +9,17 @@ use serde_json::Value;
 
 use crate::core::{
     ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CockpitSnapshot, ComputeScaleInput,
-    DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL, LivePolicyView,
-    PendingMutation, PrApprovalView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch,
-    WorkloadIdentityView, api_prefix, build_attempt_prompt_payload, build_compute_scale_payload,
-    build_force_clear_request, build_pane_capture_subpath, enrich_work_meta_with_fallbacks,
-    parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json, parse_claims_json,
-    parse_live_policy_json, parse_machines_json, parse_reconcile_plan_json,
+    DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL,
+    HerdrPaneMeta, LivePolicyView, PendingMutation, PrApprovalView, ReconcilePlanSummary,
+    RemediationPreview, WatchPollBatch, WorkloadIdentityView, api_prefix,
+    build_attempt_prompt_payload, build_compute_scale_payload, build_force_clear_request,
+    build_pane_capture_ansi_subpath, build_pane_capture_subpath, enrich_work_meta_with_fallbacks,
+    pane_meta_key, parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json,
+    parse_claims_json, parse_live_policy_json, parse_machines_json, parse_reconcile_plan_json,
     parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
-    parse_windows_json, parse_work_json, parse_work_meta_and_summary, parse_workload_identity_json,
-    resolve_egglog_url, sanitize_bearer_token, summarize_pane_osc7501,
+    parse_windows_json, parse_windows_meta_json, parse_work_json, parse_work_meta_and_summary,
+    parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
+    summarize_pane_osc7501,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -171,8 +174,9 @@ fn fetch_panes_for_machines(
     base_url: &str,
     prefix: &str,
     machines: &[crate::core::MachineRow],
-) -> Vec<crate::core::PaneRow> {
+) -> (Vec<crate::core::PaneRow>, BTreeMap<String, HerdrPaneMeta>) {
     let mut panes = Vec::new();
+    let mut pane_meta = BTreeMap::new();
     for m in machines {
         if m.health == "available"
             && let Ok(win_val) = fetch_json(
@@ -181,9 +185,12 @@ fn fetch_panes_for_machines(
             )
         {
             panes.extend(parse_windows_json(&m.name, &win_val));
+            for meta in parse_windows_meta_json(&m.name, &win_val) {
+                pane_meta.insert(pane_meta_key(&meta.machine, &meta.pane_id), meta);
+            }
         }
     }
-    panes
+    (panes, pane_meta)
 }
 
 fn fetch_dispatch_status(client: &ureq::Agent, base_url: &str, prefix: &str) -> Option<Value> {
@@ -355,7 +362,7 @@ fn fetch_legacy_snapshot(
                 .as_ref()
                 .map(parse_attempts_json)
                 .unwrap_or_default();
-            let panes = fetch_panes_for_machines(client, base_url, prefix, &machines);
+            let (panes, pane_meta) = fetch_panes_for_machines(client, base_url, prefix, &machines);
             CockpitSnapshot {
                 machines,
                 claims,
@@ -364,6 +371,7 @@ fn fetch_legacy_snapshot(
                 work_summary,
                 attempts,
                 panes,
+                pane_meta,
                 dispatch_state,
                 error: None,
                 observed_at_ms: now_ms,
@@ -404,7 +412,10 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
                     None,
                     dispatch_val.as_ref(),
                 );
-                snap.panes = fetch_panes_for_machines(client, base_url, prefix, &snap.machines);
+                let (panes, pane_meta) =
+                    fetch_panes_for_machines(client, base_url, prefix, &snap.machines);
+                snap.panes = panes;
+                snap.pane_meta = pane_meta;
                 snap.reconcile_plan = fetch_reconcile_plan(base_url).ok();
                 if let Some(tokens) = fetch_tokens(client, base_url, prefix) {
                     snap.tokens = tokens;
@@ -782,11 +793,54 @@ pub fn execute_mutation(
     Ok(MutationOutcome::text(label))
 }
 
+enum PostJsonFallbackOutcome {
+    Ok(Value),
+    Unsupported,
+    Err(String),
+}
+
+fn post_json_value_allow_400_404(
+    client: &ureq::Agent,
+    base_url: &str,
+    url: &str,
+    payload: Value,
+) -> PostJsonFallbackOutcome {
+    match apply_auth(
+        client
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Origin", base_url),
+    )
+    .send_json(payload)
+    {
+        Ok(resp) => match resp.into_json::<Value>() {
+            Ok(val) => PostJsonFallbackOutcome::Ok(val),
+            Err(err) => PostJsonFallbackOutcome::Err(format!("decode {url}: {err}")),
+        },
+        Err(ureq::Error::Status(400 | 404, _)) => PostJsonFallbackOutcome::Unsupported,
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            if detail.is_empty() {
+                PostJsonFallbackOutcome::Err(format!("POST {url}: HTTP {code}"))
+            } else {
+                PostJsonFallbackOutcome::Err(format!("POST {url} (HTTP {code}): {detail}"))
+            }
+        }
+        Err(err) => PostJsonFallbackOutcome::Err(format!("POST {url}: {err}")),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PaneCaptureResult {
     pub label: String,
+    pub machine: String,
+    pub pane_id: String,
     pub text: String,
     pub osc_summary: Option<String>,
+    pub columns: Option<u16>,
+    pub rows: Option<u16>,
+    pub truncated: bool,
+    pub format: String,
 }
 
 pub fn capture_pane(
@@ -796,21 +850,66 @@ pub fn capture_pane(
 ) -> Result<PaneCaptureResult, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
-    let subpath = build_pane_capture_subpath(machine, pane_id, DEFAULT_PANE_CAPTURE_LINES)?;
-    let url = format!("{base_url}{prefix}{subpath}");
-    let val = post_json_value(client, base_url, &url, serde_json::json!({}))?;
-    let text = val
-        .get("text")
-        .or_else(|| val.get("ansi"))
+    let ansi_subpath =
+        build_pane_capture_ansi_subpath(machine, pane_id, DEFAULT_ANSI_CAPTURE_LINES)?;
+    let ansi_url = format!("{base_url}{prefix}{ansi_subpath}");
+
+    let (val, used_ansi_request) =
+        match post_json_value_allow_400_404(client, base_url, &ansi_url, serde_json::json!({})) {
+            PostJsonFallbackOutcome::Ok(val) => (val, true),
+            PostJsonFallbackOutcome::Unsupported => {
+                let legacy_subpath =
+                    build_pane_capture_subpath(machine, pane_id, DEFAULT_PANE_CAPTURE_LINES)?;
+                let legacy_url = format!("{base_url}{prefix}{legacy_subpath}");
+                let val = post_json_value(client, base_url, &legacy_url, serde_json::json!({}))?;
+                (val, false)
+            }
+            PostJsonFallbackOutcome::Err(err) => return Err(err),
+        };
+
+    let raw_payload = val
+        .get("ansi")
+        .or_else(|| val.get("text"))
         .or_else(|| val.get("output"))
+        .and_then(Value::as_str);
+
+    // Extract OSC 7501 directly on the raw ANSI payload BEFORE any escape stripping.
+    let osc_summary = raw_payload.and_then(summarize_pane_osc7501);
+    let text = raw_payload.unwrap_or("(empty pane capture)").to_owned();
+    let columns = val
+        .get("columns")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok());
+    let rows = val
+        .get("rows")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok());
+    let truncated = val
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let format = val
+        .get("format")
         .and_then(Value::as_str)
-        .unwrap_or("(empty pane capture)")
-        .to_owned();
-    let osc_summary = summarize_pane_osc7501(&text);
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if used_ansi_request || val.get("ansi").is_some() {
+                "ansi".to_owned()
+            } else {
+                "text".to_owned()
+            }
+        });
+
     Ok(PaneCaptureResult {
         label: format!("{machine}:{pane_id}"),
+        machine: machine.to_owned(),
+        pane_id: pane_id.to_owned(),
         text,
         osc_summary,
+        columns,
+        rows,
+        truncated,
+        format,
     })
 }
 

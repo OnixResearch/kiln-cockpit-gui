@@ -151,6 +151,47 @@ pub struct AttemptRow {
     pub agent_name: String,
     pub kind: String,
     pub fence: u64,
+    #[serde(default)]
+    pub pane_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// Herdr pane scrollback viewport metrics returned by `GET /v1/machines/{host}/windows`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HerdrScrollMetrics {
+    pub offset_from_bottom: u64,
+    pub max_offset_from_bottom: u64,
+    pub viewport_rows: u64,
+}
+
+/// Rich additive Herdr pane metadata parsed from `GET /v1/machines/{host}/windows`
+/// alongside the base `kiln_ui_core::PaneSnapshot` (`PaneRow`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HerdrPaneMeta {
+    pub machine: String,
+    pub pane_id: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub agent_status: Option<String>,
+    pub agent: Option<String>,
+    pub name: Option<String>,
+    pub pane_label: Option<String>,
+    pub cwd: Option<String>,
+    pub foreground_cwd: Option<String>,
+    pub focused: bool,
+    pub seen: bool,
+    pub terminal_title: Option<String>,
+    pub terminal_title_stripped: Option<String>,
+    pub scroll: Option<HerdrScrollMetrics>,
+    pub revision: Option<u64>,
+    pub terminal_id: Option<String>,
+}
+
+/// Canonical lookup key for [`HerdrPaneMeta`] in [`CockpitSnapshot::pane_meta`].
+#[must_use]
+pub fn pane_meta_key(machine: &str, pane_id: &str) -> String {
+    format!("{machine}\0{pane_id}")
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -348,6 +389,8 @@ pub struct CockpitSnapshot {
     pub work_summary: WorkQueueSummary,
     pub attempts: Vec<AttemptRow>,
     pub panes: Vec<PaneRow>,
+    #[serde(default)]
+    pub pane_meta: BTreeMap<String, HerdrPaneMeta>,
     pub dispatch_state: String,
     pub error: Option<String>,
     pub observed_at_ms: u64,
@@ -707,8 +750,10 @@ pub fn sanitize_bearer_token(raw: &str) -> Option<String> {
 
 /// Maximum UTF-8 byte length for an operator prompt message sent to an attempt.
 pub const MAX_ATTEMPT_PROMPT_BYTES: usize = 4_096;
-/// Default number of terminal lines requested when capturing a Herdr pane.
+/// Default number of terminal lines requested when capturing a Herdr pane (legacy plain text).
 pub const DEFAULT_PANE_CAPTURE_LINES: u16 = 40;
+/// Default number of terminal lines requested for ANSI visible pane capture.
+pub const DEFAULT_ANSI_CAPTURE_LINES: u16 = 500;
 /// Maximum number of terminal lines requested when capturing a Herdr pane.
 pub const MAX_PANE_CAPTURE_LINES: u16 = 500;
 
@@ -802,6 +847,30 @@ pub fn build_pane_capture_subpath(
     pane_id: &str,
     lines: u16,
 ) -> Result<String, String> {
+    let (m, p, clamped_lines) = validate_pane_capture_args(machine, pane_id, lines)?;
+    Ok(format!(
+        "/machines/{m}/windows/{p}/capture?lines={clamped_lines}"
+    ))
+}
+
+/// Build the validated subpath + query for ANSI visible capture:
+/// `POST {prefix}/machines/{machine}/windows/{pane}/capture?lines=<n>&format=ansi&source=visible`.
+pub fn build_pane_capture_ansi_subpath(
+    machine: &str,
+    pane_id: &str,
+    lines: u16,
+) -> Result<String, String> {
+    let (m, p, clamped_lines) = validate_pane_capture_args(machine, pane_id, lines)?;
+    Ok(format!(
+        "/machines/{m}/windows/{p}/capture?lines={clamped_lines}&format=ansi&source=visible"
+    ))
+}
+
+fn validate_pane_capture_args<'a>(
+    machine: &'a str,
+    pane_id: &'a str,
+    lines: u16,
+) -> Result<(&'a str, &'a str, u16), String> {
     let m = machine.trim();
     let p = pane_id.trim();
     if m.is_empty() || m.contains('/') || m.chars().any(|ch| ch.is_control() || ch.is_whitespace())
@@ -812,10 +881,7 @@ pub fn build_pane_capture_subpath(
     {
         return Err("invalid pane id for pane capture".to_owned());
     }
-    let clamped_lines = lines.clamp(1, MAX_PANE_CAPTURE_LINES);
-    Ok(format!(
-        "/machines/{m}/windows/{p}/capture?lines={clamped_lines}"
-    ))
+    Ok((m, p, lines.clamp(1, MAX_PANE_CAPTURE_LINES)))
 }
 
 /// Format a clean subtitle for a Herdr pane row without emitting empty `" — "` separators.
@@ -832,6 +898,846 @@ pub fn format_pane_subtitle(command: &str, title: &str) -> String {
         (None, Some(t)) => t,
         (None, None) => "Observed Herdr pane (click CAPTURE for live output)".to_owned(),
     }
+}
+
+/// Classify a Herdr pane's `(agent_status, seen)` pair into Herdr app's exact 5-state
+/// status dot/label and semantic tone:
+/// - `Blocked` -> `● BLOCKED` (`SignalTone::Danger`)
+/// - `Working` -> `● WORKING` (`SignalTone::Warning`)
+/// - `Idle` + `seen == false` (or `Done`) -> `● DONE` (`SignalTone::Info`)
+/// - `Idle` + `seen == true` -> `○ IDLE` (`SignalTone::Success`)
+/// - `Unknown` / shell -> `· SHELL` (`SignalTone::Queued`)
+#[must_use]
+pub fn classify_herdr_pane_badge(status: Option<&str>, seen: bool) -> (&'static str, SignalTone) {
+    match normalized_herdr_status(status, seen) {
+        HerdrStatusKind::Blocked => ("● BLOCKED", SignalTone::Danger),
+        HerdrStatusKind::Working => ("● WORKING", SignalTone::Warning),
+        HerdrStatusKind::Done => ("● DONE", SignalTone::Info),
+        HerdrStatusKind::Idle => ("○ IDLE", SignalTone::Success),
+        HerdrStatusKind::Shell => ("· SHELL", SignalTone::Queued),
+    }
+}
+
+/// Attention-priority sort rank matching Herdr's agent sidebar:
+/// `blocked (0) -> working (1) -> done (2) -> idle (3) -> shell (4)`.
+#[must_use]
+pub fn herdr_attention_rank(status: Option<&str>, seen: bool) -> u8 {
+    match normalized_herdr_status(status, seen) {
+        HerdrStatusKind::Blocked => 0,
+        HerdrStatusKind::Working => 1,
+        HerdrStatusKind::Done => 2,
+        HerdrStatusKind::Idle => 3,
+        HerdrStatusKind::Shell => 4,
+    }
+}
+
+/// Lowercase canonical filter keyword for a Herdr pane's 5-state status.
+#[must_use]
+pub fn herdr_status_filter_token(status: Option<&str>, seen: bool) -> &'static str {
+    match normalized_herdr_status(status, seen) {
+        HerdrStatusKind::Blocked => "blocked",
+        HerdrStatusKind::Working => "working",
+        HerdrStatusKind::Done => "done",
+        HerdrStatusKind::Idle => "idle",
+        HerdrStatusKind::Shell => "shell",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HerdrStatusKind {
+    Blocked,
+    Working,
+    Done,
+    Idle,
+    Shell,
+}
+
+fn normalized_herdr_status(status: Option<&str>, seen: bool) -> HerdrStatusKind {
+    let Some(raw) = status else {
+        return HerdrStatusKind::Shell;
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("blocked") || trimmed.eq_ignore_ascii_case("needs_attention") {
+        HerdrStatusKind::Blocked
+    } else if trimmed.eq_ignore_ascii_case("working") || trimmed.eq_ignore_ascii_case("running") {
+        HerdrStatusKind::Working
+    } else if trimmed.eq_ignore_ascii_case("done") {
+        HerdrStatusKind::Done
+    } else if trimmed.eq_ignore_ascii_case("idle") {
+        if seen {
+            HerdrStatusKind::Idle
+        } else {
+            HerdrStatusKind::Done
+        }
+    } else {
+        HerdrStatusKind::Shell
+    }
+}
+
+/// Shorten a filesystem path for compact Herdr pane subtitles (`/home/user/...` -> `~/...`).
+#[must_use]
+pub fn shorten_display_path(raw: &str) -> String {
+    let clean = clean_inline_text(raw);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let home_short = if let Some(rest) = clean.strip_prefix("/home/") {
+        if let Some((_, tail)) = rest.split_once('/') {
+            format!("~/{tail}")
+        } else {
+            "~".to_owned()
+        }
+    } else if let Some(rest) = clean.strip_prefix("/Users/") {
+        if let Some((_, tail)) = rest.split_once('/') {
+            format!("~/{tail}")
+        } else {
+            "~".to_owned()
+        }
+    } else {
+        clean
+    };
+    let segments: Vec<&str> = home_short.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() <= 3 {
+        return home_short;
+    }
+    let lead = if home_short.starts_with("~/") {
+        "~/…"
+    } else {
+        "…"
+    };
+    let tail: Vec<&str> = segments
+        .iter()
+        .rev()
+        .take(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{lead}/{}", tail.join("/"))
+}
+
+/// Format a rich Herdr pane subtitle combining `terminal_title_stripped` / `pane_label`,
+/// shortened `foreground_cwd` / `cwd`, `agent` kind, `FOCUSED`, and `↑N` scrollback indicator.
+#[must_use]
+pub fn format_herdr_pane_subtitle(
+    meta: Option<&HerdrPaneMeta>,
+    fallback_cmd: &str,
+    fallback_title: &str,
+) -> String {
+    let Some(m) = meta else {
+        return format_pane_subtitle(fallback_cmd, fallback_title);
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+
+    let title_candidate = m
+        .terminal_title_stripped
+        .as_deref()
+        .or(m.pane_label.as_deref())
+        .or(m.terminal_title.as_deref())
+        .or(m.name.as_deref())
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty() && s != "?")
+        .or_else(|| {
+            let t = clean_inline_text(fallback_title);
+            (!t.is_empty() && t != "?").then_some(t)
+        });
+    if let Some(title) = title_candidate {
+        parts.push(title);
+    }
+
+    let agent_candidate = m
+        .agent
+        .as_deref()
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty() && s != "?")
+        .or_else(|| {
+            let c = clean_inline_text(fallback_cmd);
+            (!c.is_empty() && c != "?").then_some(c)
+        });
+    if let Some(agent) = agent_candidate
+        && !parts.iter().any(|existing| existing == &agent)
+    {
+        parts.push(agent);
+    }
+
+    if let Some(cwd_raw) = m.foreground_cwd.as_deref().or(m.cwd.as_deref()) {
+        let short = shorten_display_path(cwd_raw);
+        if !short.is_empty() {
+            parts.push(short);
+        }
+    }
+
+    if m.focused {
+        parts.push("FOCUSED".to_owned());
+    }
+
+    if let Some(scroll) = &m.scroll
+        && scroll.offset_from_bottom > 0
+    {
+        parts.push(format!("↑{}", scroll.offset_from_bottom));
+    }
+
+    if parts.is_empty() {
+        format_pane_subtitle(fallback_cmd, fallback_title)
+    } else {
+        parts.join("  ·  ")
+    }
+}
+
+/// One Herdr pane entry optionally linked to an active Kiln [`AttemptRow`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkedPaneItem<'a> {
+    pub pane: &'a PaneRow,
+    pub meta: Option<&'a HerdrPaneMeta>,
+    pub attempt: Option<&'a AttemptRow>,
+}
+
+/// Panes grouped by `(machine, workspace_id, tab_id)` and ordered by Herdr attention priority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HerdrPaneGroup<'a> {
+    pub machine: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub items: Vec<LinkedPaneItem<'a>>,
+}
+
+/// Complete View 2 model combining linked Attempt+Pane rows, standalone Herdr panes,
+/// and any unlinked active attempts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanesViewModel<'a> {
+    pub groups: Vec<HerdrPaneGroup<'a>>,
+    pub unlinked_attempts: Vec<&'a AttemptRow>,
+}
+
+/// Returns `true` when an [`AttemptRow`] matches the live cockpit filter query.
+#[must_use]
+pub fn attempt_matches_filter(filter: &str, attempt: &AttemptRow) -> bool {
+    let trimmed = filter.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches_filter(trimmed, &attempt.repository)
+        || matches_filter(trimmed, &attempt.machine)
+        || matches_filter(trimmed, &attempt.agent_name)
+        || matches_filter(trimmed, &attempt.kind)
+        || matches_filter(trimmed, &attempt.phase)
+        || matches_filter(trimmed, &attempt.attempt_id)
+        || attempt
+            .pane_id
+            .as_deref()
+            .is_some_and(|p| matches_filter(trimmed, p))
+        || attempt
+            .workspace_id
+            .as_deref()
+            .is_some_and(|w| matches_filter(trimmed, w))
+}
+
+/// Returns `true` when a Herdr pane (plus its optional rich metadata and linked attempt)
+/// matches the View 2 filter query across `workspace_id`, `tab_id`, `agent`, `agent_status`
+/// (`blocked`/`working`/`done`/`idle`/`shell`), `cwd`, `terminal_title_stripped`, and attempt fields.
+#[must_use]
+pub fn pane_item_matches_filter(
+    filter: &str,
+    pane: &PaneRow,
+    meta: Option<&HerdrPaneMeta>,
+    attempt: Option<&AttemptRow>,
+) -> bool {
+    let trimmed = filter.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches_filter(trimmed, &pane.machine)
+        || matches_filter(trimmed, &pane.pane_id)
+        || matches_filter(trimmed, &pane.title)
+        || matches_filter(trimmed, &pane.command)
+    {
+        return true;
+    }
+    if let Some(m) = meta {
+        let status_tok = herdr_status_filter_token(m.agent_status.as_deref(), m.seen);
+        if matches_filter(trimmed, &m.workspace_id)
+            || matches_filter(trimmed, &m.tab_id)
+            || matches_filter(trimmed, status_tok)
+            || m.agent_status
+                .as_deref()
+                .is_some_and(|v| matches_filter(trimmed, v))
+            || m.agent
+                .as_deref()
+                .is_some_and(|v| matches_filter(trimmed, v))
+            || m.name
+                .as_deref()
+                .is_some_and(|v| matches_filter(trimmed, v))
+            || m.pane_label
+                .as_deref()
+                .is_some_and(|v| matches_filter(trimmed, v))
+            || m.cwd.as_deref().is_some_and(|v| matches_filter(trimmed, v))
+            || m.foreground_cwd
+                .as_deref()
+                .is_some_and(|v| matches_filter(trimmed, v))
+            || m.terminal_title
+                .as_deref()
+                .is_some_and(|v| matches_filter(trimmed, v))
+            || m.terminal_title_stripped
+                .as_deref()
+                .is_some_and(|v| matches_filter(trimmed, v))
+        {
+            return true;
+        }
+    }
+    if let Some(a) = attempt
+        && attempt_matches_filter(trimmed, a)
+    {
+        return true;
+    }
+    false
+}
+
+fn pane_matches_attempt_agent_name(
+    attempt: &AttemptRow,
+    pane: &PaneRow,
+    meta: Option<&HerdrPaneMeta>,
+) -> bool {
+    let name = attempt.agent_name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("agent") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let contains_name = |haystack: &str| haystack.to_ascii_lowercase().contains(&lower);
+    if contains_name(&pane.title) || contains_name(&pane.pane_id) {
+        return true;
+    }
+    let Some(m) = meta else {
+        return false;
+    };
+    m.name.as_deref().is_some_and(contains_name)
+        || m.pane_label.as_deref().is_some_and(contains_name)
+        || m.terminal_title_stripped
+            .as_deref()
+            .is_some_and(contains_name)
+        || m.terminal_title.as_deref().is_some_and(contains_name)
+}
+
+/// Purely link active [`AttemptRow`]s to Herdr panes by `(machine, pane_id)`,
+/// `(machine, workspace_id)`, or unique `agent_name`, then filter and group panes
+/// cleanly by `(machine, workspace_id, tab_id)` ordered by Herdr attention priority.
+#[must_use]
+pub fn build_panes_view_model<'a>(
+    attempts: &'a [AttemptRow],
+    panes: &'a [PaneRow],
+    pane_meta: &'a BTreeMap<String, HerdrPaneMeta>,
+    filter: &str,
+) -> PanesViewModel<'a> {
+    let mut linked_attempt_for_pane: Vec<Option<usize>> = vec![None; panes.len()];
+    let mut attempt_claimed: Vec<bool> = vec![false; attempts.len()];
+
+    // Pass 1: exact (machine, pane_id) match.
+    for (p_idx, pane) in panes.iter().enumerate() {
+        if let Some((a_idx, _)) = attempts.iter().enumerate().find(|(a_idx, a)| {
+            !attempt_claimed.get(*a_idx).copied().unwrap_or(true)
+                && a.machine == pane.machine
+                && a.pane_id.as_deref() == Some(pane.pane_id.as_str())
+        }) {
+            if let Some(slot) = linked_attempt_for_pane.get_mut(p_idx) {
+                *slot = Some(a_idx);
+            }
+            if let Some(flag) = attempt_claimed.get_mut(a_idx) {
+                *flag = true;
+            }
+        }
+    }
+
+    // Pass 2: exact (machine, workspace_id) match when pane isn't linked yet.
+    for (p_idx, pane) in panes.iter().enumerate() {
+        if linked_attempt_for_pane
+            .get(p_idx)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            continue;
+        }
+        let meta = pane_meta.get(&pane_meta_key(&pane.machine, &pane.pane_id));
+        let Some(ws_id) = meta
+            .map(|m| m.workspace_id.as_str())
+            .filter(|w| !w.is_empty())
+        else {
+            continue;
+        };
+        if let Some((a_idx, _)) = attempts.iter().enumerate().find(|(a_idx, a)| {
+            !attempt_claimed.get(*a_idx).copied().unwrap_or(true)
+                && a.machine == pane.machine
+                && a.workspace_id.as_deref() == Some(ws_id)
+        }) {
+            if let Some(slot) = linked_attempt_for_pane.get_mut(p_idx) {
+                *slot = Some(a_idx);
+            }
+            if let Some(flag) = attempt_claimed.get_mut(a_idx) {
+                *flag = true;
+            }
+        }
+    }
+
+    // Pass 3: agent_name match on the same machine.
+    for (p_idx, pane) in panes.iter().enumerate() {
+        if linked_attempt_for_pane
+            .get(p_idx)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            continue;
+        }
+        let meta = pane_meta.get(&pane_meta_key(&pane.machine, &pane.pane_id));
+        if let Some((a_idx, _)) = attempts.iter().enumerate().find(|(a_idx, a)| {
+            !attempt_claimed.get(*a_idx).copied().unwrap_or(true)
+                && a.machine == pane.machine
+                && pane_matches_attempt_agent_name(a, pane, meta)
+        }) {
+            if let Some(slot) = linked_attempt_for_pane.get_mut(p_idx) {
+                *slot = Some(a_idx);
+            }
+            if let Some(flag) = attempt_claimed.get_mut(a_idx) {
+                *flag = true;
+            }
+        }
+    }
+
+    let mut grouped: BTreeMap<(String, String, String), Vec<LinkedPaneItem<'a>>> = BTreeMap::new();
+    for (p_idx, pane) in panes.iter().enumerate() {
+        let meta = pane_meta.get(&pane_meta_key(&pane.machine, &pane.pane_id));
+        let attempt = linked_attempt_for_pane
+            .get(p_idx)
+            .copied()
+            .flatten()
+            .and_then(|a_idx| attempts.get(a_idx));
+        if !pane_item_matches_filter(filter, pane, meta, attempt) {
+            continue;
+        }
+        let workspace_id = meta.map(|m| m.workspace_id.clone()).unwrap_or_default();
+        let tab_id = meta.map(|m| m.tab_id.clone()).unwrap_or_default();
+        grouped
+            .entry((pane.machine.clone(), workspace_id, tab_id))
+            .or_default()
+            .push(LinkedPaneItem {
+                pane,
+                meta,
+                attempt,
+            });
+    }
+
+    let mut groups: Vec<HerdrPaneGroup<'a>> = grouped
+        .into_iter()
+        .map(|((machine, workspace_id, tab_id), mut items)| {
+            items.sort_by(|a, b| {
+                let rank_a = herdr_attention_rank(
+                    a.meta.and_then(|m| m.agent_status.as_deref()),
+                    a.meta.is_none_or(|m| m.seen),
+                );
+                let rank_b = herdr_attention_rank(
+                    b.meta.and_then(|m| m.agent_status.as_deref()),
+                    b.meta.is_none_or(|m| m.seen),
+                );
+                rank_a
+                    .cmp(&rank_b)
+                    .then_with(|| a.attempt.is_none().cmp(&b.attempt.is_none()))
+                    .then_with(|| {
+                        let fa = a.meta.is_some_and(|m| m.focused);
+                        let fb = b.meta.is_some_and(|m| m.focused);
+                        fb.cmp(&fa)
+                    })
+                    .then_with(|| a.pane.pane_id.cmp(&b.pane.pane_id))
+            });
+            HerdrPaneGroup {
+                machine,
+                workspace_id,
+                tab_id,
+                items,
+            }
+        })
+        .collect();
+
+    groups.sort_by(|a, b| {
+        let best_a = a
+            .items
+            .iter()
+            .map(|item| {
+                herdr_attention_rank(
+                    item.meta.and_then(|m| m.agent_status.as_deref()),
+                    item.meta.is_none_or(|m| m.seen),
+                )
+            })
+            .min()
+            .unwrap_or(4);
+        let best_b = b
+            .items
+            .iter()
+            .map(|item| {
+                herdr_attention_rank(
+                    item.meta.and_then(|m| m.agent_status.as_deref()),
+                    item.meta.is_none_or(|m| m.seen),
+                )
+            })
+            .min()
+            .unwrap_or(4);
+        best_a
+            .cmp(&best_b)
+            .then_with(|| a.machine.cmp(&b.machine))
+            .then_with(|| a.workspace_id.cmp(&b.workspace_id))
+            .then_with(|| a.tab_id.cmp(&b.tab_id))
+    });
+
+    let unlinked_attempts = attempts
+        .iter()
+        .enumerate()
+        .filter(|(idx, a)| {
+            !attempt_claimed.get(*idx).copied().unwrap_or(false)
+                && attempt_matches_filter(filter, a)
+        })
+        .map(|(_, a)| a)
+        .collect();
+
+    PanesViewModel {
+        groups,
+        unlinked_attempts,
+    }
+}
+
+/// 24-bit sRGB color produced by the pure ANSI SGR parser.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnsiRgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl AnsiRgb {
+    #[must_use]
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+/// Catppuccin Mocha default terminal foreground text color (`#cdd6f4`), matching Herdr.
+pub const CATPPUCCIN_MOCHA_TEXT: AnsiRgb = AnsiRgb::new(205, 214, 244);
+
+/// Catppuccin Mocha 16-color ANSI palette matching Herdr's dark terminal aesthetic.
+const CATPPUCCIN_ANSI_16: [AnsiRgb; 16] = [
+    AnsiRgb::new(69, 71, 90),    // 0: black (surface1)
+    AnsiRgb::new(243, 139, 168), // 1: red
+    AnsiRgb::new(166, 227, 161), // 2: green
+    AnsiRgb::new(249, 226, 175), // 3: yellow
+    AnsiRgb::new(137, 180, 250), // 4: blue
+    AnsiRgb::new(203, 166, 247), // 5: magenta (mauve)
+    AnsiRgb::new(148, 226, 213), // 6: cyan (teal)
+    AnsiRgb::new(166, 173, 200), // 7: white (subtext0)
+    AnsiRgb::new(108, 112, 134), // 8: bright black (overlay0)
+    AnsiRgb::new(243, 119, 153), // 9: bright red
+    AnsiRgb::new(137, 216, 139), // 10: bright green
+    AnsiRgb::new(235, 211, 145), // 11: bright yellow
+    AnsiRgb::new(116, 168, 252), // 12: bright blue
+    AnsiRgb::new(245, 194, 231), // 13: bright magenta (pink)
+    AnsiRgb::new(107, 215, 202), // 14: bright cyan
+    AnsiRgb::new(205, 214, 244), // 15: bright white (text)
+];
+
+const XTERM_CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+const MAX_CSI_SEQUENCE_CHARS: usize = 256;
+const MAX_OSC_SEQUENCE_CHARS: usize = 8_192;
+
+/// One styled run of visible text parsed from an ANSI terminal capture stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StyledSpan {
+    pub text: String,
+    pub fg: Option<AnsiRgb>,
+    pub bg: Option<AnsiRgb>,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct AnsiStyleState {
+    fg: Option<AnsiRgb>,
+    bg: Option<AnsiRgb>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+}
+
+impl AnsiStyleState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[must_use]
+fn ansi_color_256(index: u8) -> AnsiRgb {
+    if let Some(base) = CATPPUCCIN_ANSI_16.get(usize::from(index)) {
+        return *base;
+    }
+    if index < 232 {
+        let cube = index.saturating_sub(16);
+        let r_idx = usize::from(cube / 36);
+        let g_idx = usize::from((cube % 36) / 6);
+        let b_idx = usize::from(cube % 6);
+        return AnsiRgb::new(
+            XTERM_CUBE_LEVELS.get(r_idx).copied().unwrap_or(0),
+            XTERM_CUBE_LEVELS.get(g_idx).copied().unwrap_or(0),
+            XTERM_CUBE_LEVELS.get(b_idx).copied().unwrap_or(0),
+        );
+    }
+    let level = index
+        .saturating_sub(232)
+        .saturating_mul(10)
+        .saturating_add(8);
+    AnsiRgb::new(level, level, level)
+}
+
+fn parse_u8_param(raw: Option<&str>) -> Option<u8> {
+    raw.and_then(|s| s.parse::<u16>().ok())
+        .map(|v| u8::try_from(v.min(255)).unwrap_or(255))
+}
+
+fn apply_colon_extended_color(part: &str, style: &mut AnsiStyleState) {
+    let mut sub = part.split(':');
+    let Some(lead) = sub.next() else {
+        return;
+    };
+    let is_fg = match lead {
+        "38" => true,
+        "48" => false,
+        _ => return,
+    };
+    let Some(mode) = sub.next() else {
+        return;
+    };
+    let resolved = match mode {
+        "5" => parse_u8_param(sub.next()).map(ansi_color_256),
+        "2" => {
+            let rest: Vec<&str> = sub.collect();
+            let (r, g, b) = if rest.len() >= 4 {
+                // ITU T.416 optional colorspace id in slot 0: `38:2:cs:r:g:b`
+                (
+                    parse_u8_param(rest.get(1).copied()),
+                    parse_u8_param(rest.get(2).copied()),
+                    parse_u8_param(rest.get(3).copied()),
+                )
+            } else {
+                (
+                    parse_u8_param(rest.first().copied()),
+                    parse_u8_param(rest.get(1).copied()),
+                    parse_u8_param(rest.get(2).copied()),
+                )
+            };
+            match (r, g, b) {
+                (Some(r), Some(g), Some(b)) => Some(AnsiRgb::new(r, g, b)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some(color) = resolved {
+        if is_fg {
+            style.fg = Some(color);
+        } else {
+            style.bg = Some(color);
+        }
+    }
+}
+
+fn apply_sgr_params(params: &str, style: &mut AnsiStyleState) {
+    if params.is_empty() {
+        style.reset();
+        return;
+    }
+    let mut iter = params.split(';');
+    while let Some(part) = iter.next() {
+        if part.contains(':') {
+            apply_colon_extended_color(part, style);
+            continue;
+        }
+        let code = if part.is_empty() {
+            0u16
+        } else {
+            match part.parse::<u16>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            }
+        };
+        match code {
+            0 => style.reset(),
+            1 => style.bold = true,
+            2 => style.dim = true,
+            3 => style.italic = true,
+            22 => {
+                style.bold = false;
+                style.dim = false;
+            }
+            23 => style.italic = false,
+            30..=37 => {
+                style.fg = CATPPUCCIN_ANSI_16.get(usize::from(code - 30)).copied();
+            }
+            39 => style.fg = None,
+            40..=47 => {
+                style.bg = CATPPUCCIN_ANSI_16.get(usize::from(code - 40)).copied();
+            }
+            49 => style.bg = None,
+            90..=97 => {
+                style.fg = CATPPUCCIN_ANSI_16.get(usize::from(code - 90 + 8)).copied();
+            }
+            100..=107 => {
+                style.bg = CATPPUCCIN_ANSI_16.get(usize::from(code - 100 + 8)).copied();
+            }
+            38 | 48 => {
+                let is_fg = code == 38;
+                let Some(mode) = iter.next() else {
+                    break;
+                };
+                let resolved = match mode {
+                    "5" => parse_u8_param(iter.next()).map(ansi_color_256),
+                    "2" => {
+                        let r = parse_u8_param(iter.next());
+                        let g = parse_u8_param(iter.next());
+                        let b = parse_u8_param(iter.next());
+                        match (r, g, b) {
+                            (Some(r), Some(g), Some(b)) => Some(AnsiRgb::new(r, g, b)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(color) = resolved {
+                    if is_fg {
+                        style.fg = Some(color);
+                    } else {
+                        style.bg = Some(color);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_styled_char(line: &mut Vec<StyledSpan>, style: AnsiStyleState, ch: char) {
+    if let Some(last) = line.last_mut()
+        && last.fg == style.fg
+        && last.bg == style.bg
+        && last.bold == style.bold
+        && last.dim == style.dim
+        && last.italic == style.italic
+    {
+        last.text.push(ch);
+        return;
+    }
+    let mut text = String::new();
+    text.push(ch);
+    line.push(StyledSpan {
+        text,
+        fg: style.fg,
+        bg: style.bg,
+        bold: style.bold,
+        dim: style.dim,
+        italic: style.italic,
+    });
+}
+
+fn consume_osc_or_st_string<I: Iterator<Item = char>>(iter: &mut std::iter::Peekable<I>) {
+    for _ in 0..MAX_OSC_SEQUENCE_CHARS {
+        let Some(ch) = iter.next() else {
+            break;
+        };
+        if ch == '\x07' {
+            break;
+        }
+        if ch == '\x1b' && iter.peek().copied() == Some('\\') {
+            let _ = iter.next();
+            break;
+        }
+    }
+}
+
+/// Pure, panic-free ANSI SGR parser mapping standard 16-color, bright, 256-color,
+/// and 24-bit RGB escapes plus bold/dim/italic/reset to Herdr's Catppuccin dark
+/// terminal palette while safely stripping all non-SGR control and OSC sequences
+/// (including OSC 7501).
+#[must_use]
+pub fn parse_ansi_styled_lines(raw: &str, max_lines: usize) -> Vec<Vec<StyledSpan>> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
+    let mut current_line: Vec<StyledSpan> = Vec::new();
+    let mut style = AnsiStyleState::default();
+    let mut chars = raw.chars().peekable();
+    let mut saw_any = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\n' => {
+                lines.push(std::mem::take(&mut current_line));
+                saw_any = false;
+            }
+            '\r' => {}
+            '\t' => {
+                saw_any = true;
+                for _ in 0..4 {
+                    push_styled_char(&mut current_line, style, ' ');
+                }
+            }
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    let mut params = String::new();
+                    let mut final_byte = None;
+                    for _ in 0..MAX_CSI_SEQUENCE_CHARS {
+                        let Some(c) = chars.next() else {
+                            break;
+                        };
+                        let code = c as u32;
+                        if (0x40..=0x7E).contains(&code) {
+                            final_byte = Some(c);
+                            break;
+                        }
+                        params.push(c);
+                    }
+                    if final_byte == Some('m') {
+                        apply_sgr_params(&params, &mut style);
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    consume_osc_or_st_string(&mut chars);
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    let _ = chars.next();
+                    consume_osc_or_st_string(&mut chars);
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            },
+            c if c.is_control() => {}
+            printable => {
+                saw_any = true;
+                push_styled_char(&mut current_line, style, printable);
+            }
+        }
+    }
+
+    if saw_any || !current_line.is_empty() {
+        lines.push(current_line);
+    }
+
+    let drop_count = lines.len().saturating_sub(max_lines);
+    lines.into_iter().skip(drop_count).collect()
 }
 
 /// Classify a work item into its View 3 status badge label and semantic tone.
@@ -1470,6 +2376,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         work_summary,
         attempts,
         panes: base.panes,
+        pane_meta: BTreeMap::new(),
         dispatch_state,
         error: base.error,
         observed_at_ms: base.observed_at_ms,
@@ -2525,6 +3432,91 @@ pub fn parse_windows_json(machine: &str, value: &Value) -> Vec<PaneRow> {
     fleet_snapshot::parse_windows_json(machine, &value.to_string())
 }
 
+fn non_empty_json_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse rich additive [`HerdrPaneMeta`] records directly from `GET /v1/machines/{host}/windows`
+/// JSON, gracefully falling back when talking to legacy servers that only return
+/// `pane_id`, `workspace_id`, and `tab_id`.
+#[must_use]
+pub fn parse_windows_meta_json(machine: &str, value: &Value) -> Vec<HerdrPaneMeta> {
+    let Some(rows) = value
+        .get("windows")
+        .or_else(|| value.get("panes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|w| w.as_object().is_some())
+        .map(|w| {
+            let pane_id = non_empty_json_string(w.get("pane_id").or_else(|| w.get("id")))
+                .unwrap_or_else(|| "pane".to_owned());
+            let workspace_id =
+                non_empty_json_string(w.get("workspace_id").or_else(|| w.get("workspace")))
+                    .unwrap_or_default();
+            let tab_id =
+                non_empty_json_string(w.get("tab_id").or_else(|| w.get("tab"))).unwrap_or_default();
+            let agent_status =
+                non_empty_json_string(w.get("agent_status").or_else(|| w.get("status")));
+            let agent = non_empty_json_string(w.get("agent").or_else(|| w.get("display_agent")));
+            let name = non_empty_json_string(w.get("name"));
+            let pane_label = non_empty_json_string(w.get("pane_label").or_else(|| w.get("label")));
+            let cwd = non_empty_json_string(w.get("cwd"));
+            let foreground_cwd = non_empty_json_string(w.get("foreground_cwd"));
+            let focused = w.get("focused").and_then(Value::as_bool).unwrap_or(false);
+            let seen = w.get("seen").and_then(Value::as_bool).unwrap_or_else(|| {
+                !agent_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("done"))
+            });
+            let terminal_title =
+                non_empty_json_string(w.get("terminal_title").or_else(|| w.get("title")));
+            let terminal_title_stripped = non_empty_json_string(w.get("terminal_title_stripped"));
+            let scroll = w
+                .get("scroll")
+                .and_then(Value::as_object)
+                .map(|s| HerdrScrollMetrics {
+                    offset_from_bottom: s
+                        .get("offset_from_bottom")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    max_offset_from_bottom: s
+                        .get("max_offset_from_bottom")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    viewport_rows: s.get("viewport_rows").and_then(Value::as_u64).unwrap_or(0),
+                });
+            let revision = w.get("revision").and_then(Value::as_u64);
+            let terminal_id = non_empty_json_string(w.get("terminal_id"));
+
+            HerdrPaneMeta {
+                machine: machine.to_owned(),
+                pane_id,
+                workspace_id,
+                tab_id,
+                agent_status,
+                agent,
+                name,
+                pane_label,
+                cwd,
+                foreground_cwd,
+                focused,
+                seen,
+                terminal_title,
+                terminal_title_stripped,
+                scroll,
+                revision,
+                terminal_id,
+            }
+        })
+        .collect()
+}
+
 #[must_use]
 pub fn parse_attempts_json(value: &Value) -> Vec<AttemptRow> {
     let Some(rows) = value.get("attempts").and_then(Value::as_array) else {
@@ -2563,6 +3555,18 @@ pub fn parse_attempts_json(value: &Value) -> Vec<AttemptRow> {
                 .and_then(Value::as_str)
                 .unwrap_or("agent")
                 .to_owned();
+            let pane_id = non_empty_json_string(
+                a.pointer("/session/workspace/pane")
+                    .or_else(|| a.pointer("/session/pane_id"))
+                    .or_else(|| a.pointer("/session/pane"))
+                    .or_else(|| a.get("pane_id"))
+                    .or_else(|| a.get("pane")),
+            );
+            let workspace_id = non_empty_json_string(
+                a.pointer("/session/workspace/herdr_workspace")
+                    .or_else(|| a.pointer("/session/workspace_id"))
+                    .or_else(|| a.get("workspace_id")),
+            );
             AttemptRow {
                 attempt_id,
                 repository,
@@ -2571,6 +3575,8 @@ pub fn parse_attempts_json(value: &Value) -> Vec<AttemptRow> {
                 agent_name,
                 kind,
                 fence,
+                pane_id,
+                workspace_id,
             }
         })
         .collect()
@@ -4467,5 +5473,427 @@ mod tests {
             legacy_def.deferral_reason.as_deref(),
             Some("all available machines are draining")
         );
+    }
+
+    #[test]
+    fn herdr_five_state_badges_and_attention_ranking_match_herdr_app() {
+        assert_eq!(
+            classify_herdr_pane_badge(Some("blocked"), true),
+            ("● BLOCKED", SignalTone::Danger)
+        );
+        assert_eq!(
+            classify_herdr_pane_badge(Some("Blocked"), false),
+            ("● BLOCKED", SignalTone::Danger)
+        );
+        assert_eq!(
+            classify_herdr_pane_badge(Some("working"), true),
+            ("● WORKING", SignalTone::Warning)
+        );
+        assert_eq!(
+            classify_herdr_pane_badge(Some("idle"), false),
+            ("● DONE", SignalTone::Info)
+        );
+        assert_eq!(
+            classify_herdr_pane_badge(Some("done"), true),
+            ("● DONE", SignalTone::Info)
+        );
+        assert_eq!(
+            classify_herdr_pane_badge(Some("idle"), true),
+            ("○ IDLE", SignalTone::Success)
+        );
+        assert_eq!(
+            classify_herdr_pane_badge(Some("unknown"), true),
+            ("· SHELL", SignalTone::Queued)
+        );
+        assert_eq!(
+            classify_herdr_pane_badge(None, true),
+            ("· SHELL", SignalTone::Queued)
+        );
+
+        let ranks = [
+            herdr_attention_rank(Some("blocked"), true),
+            herdr_attention_rank(Some("working"), true),
+            herdr_attention_rank(Some("idle"), false),
+            herdr_attention_rank(Some("done"), true),
+            herdr_attention_rank(Some("idle"), true),
+            herdr_attention_rank(Some("unknown"), true),
+            herdr_attention_rank(None, true),
+        ];
+        assert_eq!(ranks, [0, 1, 2, 2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn parses_rich_herdr_pane_meta_and_legacy_three_field_fallback() {
+        let rich_json = serde_json::json!({
+            "machine": "aspen3",
+            "windows": [
+                {
+                    "pane_id": "w1:p1",
+                    "workspace_id": "ws-kiln",
+                    "tab_id": "tab-build",
+                    "agent_status": "working",
+                    "agent": "codex",
+                    "name": "kiln-worker-1",
+                    "pane_label": "Build runner",
+                    "cwd": "/home/brittonr/git/OnixResearch/kiln",
+                    "foreground_cwd": "/home/brittonr/git/OnixResearch/kiln/crates/kiln-fleet",
+                    "focused": true,
+                    "seen": true,
+                    "terminal_title_stripped": "cargo test -p kiln-fleet",
+                    "scroll": {
+                        "offset_from_bottom": 18,
+                        "max_offset_from_bottom": 400,
+                        "viewport_rows": 42
+                    },
+                    "revision": 77,
+                    "terminal_id": "term-9"
+                },
+                {
+                    "pane_id": "w1:p2",
+                    "workspace_id": "ws-kiln",
+                    "tab_id": "tab-build",
+                    "label": "Reviewer pane",
+                    "agent_status": "idle",
+                    "seen": false
+                },
+                {
+                    "pane_id": "w2:p1",
+                    "workspace_id": "ws-legacy",
+                    "tab_id": "tab-0"
+                }
+            ]
+        });
+
+        let parsed = parse_windows_meta_json("aspen3", &rich_json);
+        assert_eq!(parsed.len(), 3);
+
+        let Some(first) = parsed.first() else {
+            assert_eq!(parsed.len(), 3);
+            return;
+        };
+        assert_eq!(first.machine, "aspen3");
+        assert_eq!(first.pane_id, "w1:p1");
+        assert_eq!(first.workspace_id, "ws-kiln");
+        assert_eq!(first.tab_id, "tab-build");
+        assert_eq!(first.agent_status.as_deref(), Some("working"));
+        assert_eq!(first.agent.as_deref(), Some("codex"));
+        assert_eq!(first.name.as_deref(), Some("kiln-worker-1"));
+        assert_eq!(first.pane_label.as_deref(), Some("Build runner"));
+        assert!(first.focused);
+        assert!(first.seen);
+        assert_eq!(first.revision, Some(77));
+        assert_eq!(first.terminal_id.as_deref(), Some("term-9"));
+        assert_eq!(
+            first.scroll,
+            Some(HerdrScrollMetrics {
+                offset_from_bottom: 18,
+                max_offset_from_bottom: 400,
+                viewport_rows: 42,
+            })
+        );
+
+        let subtitle = format_herdr_pane_subtitle(Some(first), "", "");
+        assert!(subtitle.contains("cargo test -p kiln-fleet"));
+        assert!(subtitle.contains("codex"));
+        assert!(subtitle.contains("~/…/crates/kiln-fleet"));
+        assert!(subtitle.contains("FOCUSED"));
+        assert!(subtitle.contains("↑18"));
+
+        // Label alias + unseen idle => DONE.
+        let Some(second) = parsed.get(1) else {
+            assert_eq!(parsed.len(), 3);
+            return;
+        };
+        assert_eq!(second.pane_label.as_deref(), Some("Reviewer pane"));
+        assert!(!second.seen);
+        assert_eq!(
+            classify_herdr_pane_badge(second.agent_status.as_deref(), second.seen),
+            ("● DONE", SignalTone::Info)
+        );
+
+        // Legacy 3-field fallback defaults to seen=true and SHELL badge.
+        let Some(legacy) = parsed.get(2) else {
+            assert_eq!(parsed.len(), 3);
+            return;
+        };
+        assert_eq!(legacy.workspace_id, "ws-legacy");
+        assert_eq!(legacy.tab_id, "tab-0");
+        assert!(legacy.seen);
+        assert!(!legacy.focused);
+        assert_eq!(legacy.agent_status, None);
+        assert_eq!(
+            classify_herdr_pane_badge(legacy.agent_status.as_deref(), legacy.seen),
+            ("· SHELL", SignalTone::Queued)
+        );
+        assert_eq!(
+            format_herdr_pane_subtitle(Some(legacy), "", ""),
+            "Observed Herdr pane (click CAPTURE for live output)"
+        );
+    }
+
+    #[test]
+    fn ansi_sgr_parser_handles_colors_styles_osc7501_stripping_and_malformed_escapes() {
+        assert_eq!(
+            build_pane_capture_ansi_subpath("aspen3", "w1:p1", DEFAULT_ANSI_CAPTURE_LINES),
+            Ok(
+                "/machines/aspen3/windows/w1:p1/capture?lines=500&format=ansi&source=visible"
+                    .to_owned()
+            )
+        );
+        assert!(build_pane_capture_ansi_subpath("bad/host", "w1:p1", 500).is_err());
+
+        // Raw ANSI stream carrying OSC 7501 + 16-color + 256-color + 24-bit RGB + styles + CSI cursor ops.
+        let raw = concat!(
+            "\x1b]7501;app=codex:state=working:msg=Y29tcGlsaW5n\x1b\\",
+            "\x1b[?25l\x1b[1;31mERR\x1b[0m ",
+            "\x1b[2;3;38;5;196mhot\x1b[0m ",
+            "\x1b[38;2;10;20;30;48;2;40;50;60mrgb\x1b[m\n",
+            "\x1b]0;Window Title\x07\x1b[92mOK\x1b[0m"
+        );
+
+        // OSC 7501 must extract cleanly from the raw ANSI stream BEFORE escape stripping.
+        assert_eq!(
+            summarize_pane_osc7501(raw),
+            Some("OSC 7501: codex:working (compiling)".to_owned())
+        );
+
+        let lines = parse_ansi_styled_lines(raw, 40);
+        assert_eq!(lines.len(), 2);
+
+        let Some(line0) = lines.first() else {
+            assert_eq!(lines.len(), 2);
+            return;
+        };
+        let plain0: String = line0.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(plain0, "ERR hot rgb");
+        assert!(!plain0.contains("7501"));
+        assert!(!plain0.contains("?25l"));
+
+        let Some(err_span) = line0.first() else {
+            assert!(!line0.is_empty());
+            return;
+        };
+        assert_eq!(err_span.text, "ERR");
+        assert!(err_span.bold);
+        assert_eq!(err_span.fg, Some(AnsiRgb::new(243, 139, 168)));
+
+        let Some(hot_span) = line0.get(2) else {
+            assert!(line0.len() >= 5);
+            return;
+        };
+        assert_eq!(hot_span.text, "hot");
+        assert!(hot_span.dim);
+        assert!(hot_span.italic);
+        assert_eq!(hot_span.fg, Some(AnsiRgb::new(255, 0, 0)));
+
+        let Some(rgb_span) = line0.get(4) else {
+            assert!(line0.len() >= 5);
+            return;
+        };
+        assert_eq!(rgb_span.text, "rgb");
+        assert_eq!(rgb_span.fg, Some(AnsiRgb::new(10, 20, 30)));
+        assert_eq!(rgb_span.bg, Some(AnsiRgb::new(40, 50, 60)));
+
+        let Some(line1) = lines.get(1) else {
+            assert_eq!(lines.len(), 2);
+            return;
+        };
+        let Some(ok_span) = line1.first() else {
+            assert!(!line1.is_empty());
+            return;
+        };
+        assert_eq!(ok_span.text, "OK");
+        assert_eq!(ok_span.fg, Some(AnsiRgb::new(137, 216, 139)));
+
+        // Colon-separated RGB and 256-color grayscale + max_lines tail truncation.
+        let tail_lines =
+            parse_ansi_styled_lines("l1\nl2\n\x1b[38:2:12:34:56mcol\x1b[38;5;240mgray", 2);
+        assert_eq!(tail_lines.len(), 2);
+        let Some(last_line) = tail_lines.get(1) else {
+            assert_eq!(tail_lines.len(), 2);
+            return;
+        };
+        assert_eq!(
+            last_line.first().and_then(|s| s.fg),
+            Some(AnsiRgb::new(12, 34, 56))
+        );
+        assert_eq!(
+            last_line.get(1).and_then(|s| s.fg),
+            Some(AnsiRgb::new(88, 88, 88))
+        );
+
+        // Malformed / unterminated escapes must never panic.
+        for malformed in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[38;2;255",
+            "\x1b[38;5",
+            "\x1b[99999999999999999999mhi",
+            "\x1b]7501;unterminated",
+            "\x1bPdcsterminatorless",
+            "\x1b(",
+        ] {
+            let _ = parse_ansi_styled_lines(malformed, 10);
+        }
+        assert!(parse_ansi_styled_lines("abc", 0).is_empty());
+    }
+
+    #[test]
+    fn links_attempts_to_panes_groups_by_hierarchy_orders_by_attention_and_filters() {
+        let attempts = parse_attempts_json(&serde_json::json!({
+            "attempts": [
+                {
+                    "attempt": "att-pane-direct",
+                    "repository": "onixresearch/kiln",
+                    "phase": "running",
+                    "fence": 11,
+                    "session": {
+                        "machine": "aspen3",
+                        "agent_name": "kiln-alpha",
+                        "kind": "codex",
+                        "workspace": {
+                            "herdr_workspace": "ws-kiln",
+                            "pane": "w1:p2"
+                        }
+                    }
+                },
+                {
+                    "attempt": "att-name-link",
+                    "repository": "onixresearch/herdr",
+                    "phase": "blocked",
+                    "fence": 12,
+                    "session": {
+                        "machine": "aspen3",
+                        "agent_name": "kiln-beta",
+                        "kind": "claude"
+                    }
+                },
+                {
+                    "attempt": "att-unlinked",
+                    "repository": "onixresearch/lattice",
+                    "phase": "starting",
+                    "fence": 13,
+                    "session": {
+                        "machine": "aspen4",
+                        "agent_name": "kiln-gamma",
+                        "kind": "codex"
+                    }
+                }
+            ]
+        }));
+
+        let windows_json = serde_json::json!({
+            "windows": [
+                {
+                    "pane_id": "w1:p1",
+                    "workspace_id": "ws-kiln",
+                    "tab_id": "tab-main",
+                    "agent_status": "idle",
+                    "seen": true,
+                    "cwd": "/home/brittonr/git/OnixResearch/kiln",
+                    "terminal_title_stripped": "zsh shell"
+                },
+                {
+                    "pane_id": "w1:p2",
+                    "workspace_id": "ws-kiln",
+                    "tab_id": "tab-main",
+                    "agent_status": "working",
+                    "agent": "codex",
+                    "seen": true,
+                    "cwd": "/home/brittonr/git/OnixResearch/kiln",
+                    "terminal_title_stripped": "cargo clippy"
+                },
+                {
+                    "pane_id": "w2:p1",
+                    "workspace_id": "ws-herdr",
+                    "tab_id": "tab-ui",
+                    "agent_status": "blocked",
+                    "agent": "claude",
+                    "name": "kiln-beta",
+                    "seen": false,
+                    "cwd": "/home/brittonr/git/herdr",
+                    "terminal_title_stripped": "approval needed"
+                }
+            ]
+        });
+
+        let panes = parse_windows_json("aspen3", &windows_json);
+        let mut pane_meta = BTreeMap::new();
+        for m in parse_windows_meta_json("aspen3", &windows_json) {
+            pane_meta.insert(pane_meta_key(&m.machine, &m.pane_id), m);
+        }
+
+        let model = build_panes_view_model(&attempts, &panes, &pane_meta, "");
+        assert_eq!(model.groups.len(), 2);
+        assert_eq!(model.unlinked_attempts.len(), 1);
+        assert_eq!(
+            model
+                .unlinked_attempts
+                .first()
+                .map(|a| a.attempt_id.as_str()),
+            Some("att-unlinked")
+        );
+
+        // Group with BLOCKED pane must sort ahead of group with WORKING/IDLE panes.
+        let Some(first_group) = model.groups.first() else {
+            assert_eq!(model.groups.len(), 2);
+            return;
+        };
+        assert_eq!(first_group.machine, "aspen3");
+        assert_eq!(first_group.workspace_id, "ws-herdr");
+        assert_eq!(first_group.tab_id, "tab-ui");
+        assert_eq!(
+            first_group
+                .items
+                .first()
+                .and_then(|i| i.attempt)
+                .map(|a| a.attempt_id.as_str()),
+            Some("att-name-link")
+        );
+
+        // Within ws-kiln/tab-main, WORKING linked pane (w1:p2) sorts before IDLE pane (w1:p1).
+        let Some(second_group) = model.groups.get(1) else {
+            assert_eq!(model.groups.len(), 2);
+            return;
+        };
+        assert_eq!(second_group.workspace_id, "ws-kiln");
+        assert_eq!(second_group.items.len(), 2);
+        assert_eq!(
+            second_group.items.first().map(|i| i.pane.pane_id.as_str()),
+            Some("w1:p2")
+        );
+        assert_eq!(
+            second_group
+                .items
+                .first()
+                .and_then(|i| i.attempt)
+                .map(|a| a.attempt_id.as_str()),
+            Some("att-pane-direct")
+        );
+        assert_eq!(
+            second_group.items.get(1).map(|i| i.pane.pane_id.as_str()),
+            Some("w1:p1")
+        );
+        assert!(second_group.items.get(1).and_then(|i| i.attempt).is_none());
+
+        // Filter by workspace_id, tab_id, agent, agent_status, cwd, and terminal_title_stripped.
+        for (query, expected_pane) in [
+            ("ws-herdr", "w2:p1"),
+            ("tab-ui", "w2:p1"),
+            ("claude", "w2:p1"),
+            ("blocked", "w2:p1"),
+            ("approval needed", "w2:p1"),
+            ("cargo clippy", "w1:p2"),
+            ("git/herdr", "w2:p1"),
+            ("idle", "w1:p1"),
+        ] {
+            let filtered = build_panes_view_model(&attempts, &panes, &pane_meta, query);
+            let matched: Vec<&str> = filtered
+                .groups
+                .iter()
+                .flat_map(|g| g.items.iter().map(|i| i.pane.pane_id.as_str()))
+                .collect();
+            assert_eq!(matched, vec![expected_pane], "filter query={query}");
+        }
     }
 }
