@@ -9,12 +9,14 @@ use iced::{Alignment, Element, Length};
 use crate::core::{
     CairnArtifactTab, CairnStageFilter, DEFAULT_CAIRN_ARCHIVE_REASON,
     DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS, DEFAULT_CAIRN_PROMOTE_PRIORITY, MAX_TOP_CAIRN_REPOS,
-    PendingMutation, abbreviate_id, classify_cairn_stage_tone, filter_cairn_changes,
-    format_viewing_indicator, project_matches_filter, summarize_cairn_repos,
-    summarize_cairn_stages, viewers_for_cairn_change,
+    PendingMutation, SLURM_CAIRN_DAG_AGENTS, SLURM_CAIRN_DAG_PARTITIONS, abbreviate_id,
+    classify_cairn_stage_tone, filter_cairn_changes, format_viewing_indicator,
+    project_matches_filter, slurm_cairn_dag_candidate_changes, slurm_cairn_dag_candidate_repos,
+    slurm_mutation_allowed, summarize_cairn_repos, summarize_cairn_stages,
+    viewers_for_cairn_change,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, panel_header, signal_badge};
+use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, chip_strip, panel_header, signal_badge};
 use crate::{CockpitApp, Message};
 
 impl CockpitApp {
@@ -292,17 +294,52 @@ impl CockpitApp {
             ),
         ];
 
-        let mut action_row = row![].spacing(6).align_y(Alignment::Center);
+        let mut stage_row = row![].spacing(6).align_y(Alignment::Center);
         for (stage_kind, label) in stage_pills {
             let active = self.cairn_stage_filter == stage_kind;
-            action_row = action_row.push(
-                button(text(label).font(FONT_MONO_BOLD).size(10))
-                    .style(theme::action_button_style(p, active))
-                    .padding([5, 9])
-                    .on_press(Message::SetCairnStageFilter(stage_kind)),
+            stage_row = stage_row.push(
+                button(
+                    text(label)
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([5, 9])
+                .on_press(Message::SetCairnStageFilter(stage_kind)),
             );
         }
-        action_row = action_row.push(horizontal_space()).push(
+        let action_row = row![
+            chip_strip(p, stage_row),
+            button(
+                text(if self.cairn_sync_inflight {
+                    "SYNCING…"
+                } else {
+                    "SYNC ALL CAIRNS"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press_maybe(
+                (perms.can_mutate_work && !self.cairn_sync_inflight)
+                    .then_some(Message::SyncAllCairns),
+            ),
+            button(
+                text(if self.slurm_cairn_dag_open {
+                    "CLOSE SLURM DAG"
+                } else {
+                    "SLURM AGENT DAG"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(p, self.slurm_cairn_dag_open))
+            .padding([5, 10])
+            .on_press(Message::ToggleSlurmCairnDagPanel),
             button(
                 text(if self.cairn_show_create_form {
                     "CLOSE NEW CHANGE"
@@ -310,7 +347,8 @@ impl CockpitApp {
                     "+ NEW CAIRN CHANGE"
                 })
                 .font(FONT_MONO_BOLD)
-                .size(10),
+                .size(10)
+                .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(p, !self.cairn_show_create_form))
             .padding([5, 11])
@@ -319,13 +357,17 @@ impl CockpitApp {
                     .can_write_cairn
                     .then_some(Message::ToggleCairnCreateForm),
             ),
-        );
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         let mut repo_chips = row![
             button(
                 text(format!("ALL REPOS ({})", self.snapshot.cairn_changes.len()))
                     .font(FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(
                 p,
@@ -343,7 +385,8 @@ impl CockpitApp {
                 button(
                     text(format!("{short_repo} ({count})"))
                         .font(FONT_MONO)
-                        .size(10),
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, active))
                 .padding([4, 8])
@@ -361,10 +404,16 @@ impl CockpitApp {
         let mut rows = column![
             panel_header(p, "CAIRN LIFECYCLE", subtitle),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
-            container(column![action_row, repo_chips].spacing(8))
+            container(column![action_row, chip_strip(p, repo_chips)].spacing(8))
                 .padding([9, 16])
                 .width(Length::Fill),
         ];
+
+        if self.slurm_cairn_dag_open {
+            rows = rows
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(self.view_slurm_cairn_dag_panel(p));
+        }
 
         if self.cairn_show_create_form {
             let form = &self.cairn_create_form;
@@ -423,23 +472,33 @@ impl CockpitApp {
             .spacing(8);
 
             if !self.snapshot.projects.is_empty() {
-                let mut quick_repos = row![
-                    text("REPOS:")
-                        .font(FONT_MONO)
-                        .size(10)
-                        .color(p.muted_foreground),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center);
-                for proj in self.snapshot.projects.iter().take(MAX_TOP_CAIRN_REPOS) {
-                    quick_repos = quick_repos.push(
-                        button(text(proj.project.as_str()).font(FONT_MONO).size(10))
-                            .style(theme::ghost_button_style(p))
-                            .padding([3, 7])
-                            .on_press(Message::CairnCreateRepoChanged(proj.repository.clone())),
+                let mut quick_repo_chips = row![].spacing(6).align_y(Alignment::Center);
+                for proj in &self.snapshot.projects {
+                    quick_repo_chips = quick_repo_chips.push(
+                        button(
+                            text(proj.project.as_str())
+                                .font(FONT_MONO)
+                                .size(10)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::ghost_button_style(p))
+                        .padding([3, 7])
+                        .on_press(Message::CairnCreateRepoChanged(proj.repository.clone())),
                     );
                 }
-                create_col = create_col.push(quick_repos);
+                create_col = create_col.push(
+                    row![
+                        text("REPOS:")
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None),
+                        chip_strip(p, quick_repo_chips),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                );
             }
 
             rows = rows
@@ -571,7 +630,9 @@ impl CockpitApp {
                         title_row.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
                 }
 
-                let mut info_col = column![title_row, stepper].spacing(6).width(Length::Fill);
+                let mut info_col = column![title_row, chip_strip(p, stepper)]
+                    .spacing(6)
+                    .width(Length::Fill);
 
                 if !change.summary.is_empty() {
                     info_col = info_col.push(
@@ -586,7 +647,8 @@ impl CockpitApp {
                 let inspect_btn = button(
                     text(if is_inspected { "CLOSE" } else { "INSPECT" })
                         .font(FONT_MONO_BOLD)
-                        .size(10),
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, is_inspected))
                 .padding([5, 9])
@@ -596,38 +658,53 @@ impl CockpitApp {
                     change.archived,
                 ));
 
-                let validate_btn = button(text("VALIDATE").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 9])
-                    .on_press(Message::ValidateCairnNow(
-                        change.repository.clone(),
-                        change.change_id.clone(),
-                    ));
+                let validate_btn = button(
+                    text("VALIDATE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 9])
+                .on_press(Message::ValidateCairnNow(
+                    change.repository.clone(),
+                    change.change_id.clone(),
+                ));
 
-                let promote_btn = button(text("PROMOTE").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::primary_button_style(p))
-                    .padding([5, 9])
-                    .on_press_maybe((!change.archived && perms.can_write_cairn).then(|| {
-                        Message::RequestMutation(PendingMutation::CairnPromote {
-                            repository: change.repository.clone(),
-                            change_id: change.change_id.clone(),
-                            priority: DEFAULT_CAIRN_PROMOTE_PRIORITY,
-                            interactive: true,
-                            permitted_paths: Vec::new(),
-                            budget_attempts: DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
-                        })
-                    }));
+                let promote_btn = button(
+                    text("PROMOTE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::primary_button_style(p))
+                .padding([5, 9])
+                .on_press_maybe((!change.archived && perms.can_write_cairn).then(|| {
+                    Message::RequestMutation(PendingMutation::CairnPromote {
+                        repository: change.repository.clone(),
+                        change_id: change.change_id.clone(),
+                        priority: DEFAULT_CAIRN_PROMOTE_PRIORITY,
+                        interactive: true,
+                        permitted_paths: Vec::new(),
+                        budget_attempts: DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
+                    })
+                }));
 
-                let archive_btn = button(text("ARCHIVE").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::danger_button_style(p))
-                    .padding([5, 9])
-                    .on_press_maybe((!change.archived && perms.can_write_cairn).then(|| {
-                        Message::RequestMutation(PendingMutation::CairnArchive {
-                            repository: change.repository.clone(),
-                            change_id: change.change_id.clone(),
-                            reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
-                        })
-                    }));
+                let archive_btn = button(
+                    text("ARCHIVE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::danger_button_style(p))
+                .padding([5, 9])
+                .on_press_maybe((!change.archived && perms.can_write_cairn).then(|| {
+                    Message::RequestMutation(PendingMutation::CairnArchive {
+                        repository: change.repository.clone(),
+                        change_id: change.change_id.clone(),
+                        reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
+                    })
+                }));
 
                 let card_row = row![
                     info_col,
@@ -648,6 +725,366 @@ impl CockpitApp {
         container(rows)
             .width(Length::Fill)
             .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn view_slurm_cairn_dag_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
+        let can_launch = slurm_mutation_allowed(perms) && !self.slurm_cairn_dag_inflight;
+        let form = &self.slurm_cairn_dag_form;
+        let candidate_repos =
+            slurm_cairn_dag_candidate_repos(&self.snapshot.projects, &self.snapshot.cairn_changes);
+        let candidate_changes =
+            slurm_cairn_dag_candidate_changes(&self.snapshot.cairn_changes, form.repository.trim());
+
+        let mut repo_chips = row![].spacing(6).align_y(Alignment::Center);
+        if candidate_repos.is_empty() {
+            repo_chips = repo_chips.push(
+                text("no enrolled repos")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+            );
+        } else {
+            for repo in candidate_repos {
+                let active = form.repository.trim().eq_ignore_ascii_case(&repo);
+                let short_repo = repo.rsplit('/').next().unwrap_or(&repo).to_owned();
+                repo_chips = repo_chips.push(
+                    button(
+                        text(short_repo)
+                            .font(if active { FONT_MONO_BOLD } else { FONT_MONO })
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::action_button_style(p, active))
+                    .padding([4, 8])
+                    .on_press(Message::SlurmCairnDagRepoSelected(repo)),
+                );
+            }
+        }
+
+        let mut root_chips = row![
+            button(
+                text("ALL READY")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(p, form.root_change_id.is_none()))
+            .padding([4, 8])
+            .on_press(Message::SlurmCairnDagRootSelected(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for cid in candidate_changes {
+            let active = form.root_change_id.as_deref() == Some(cid.as_str());
+            root_chips = root_chips.push(
+                button(
+                    text(cid.clone())
+                        .font(if active { FONT_MONO_BOLD } else { FONT_MONO })
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([4, 8])
+                .on_press(Message::SlurmCairnDagRootSelected(Some(cid))),
+            );
+        }
+
+        let mut config_chips = row![].spacing(6).align_y(Alignment::Center);
+        for agent in SLURM_CAIRN_DAG_AGENTS {
+            let active = form.agent_kind.trim().eq_ignore_ascii_case(agent);
+            config_chips = config_chips.push(
+                button(
+                    text(agent.to_ascii_uppercase())
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([4, 9])
+                .on_press(Message::SlurmCairnDagAgentSelected(agent.to_owned())),
+            );
+        }
+        config_chips = config_chips.push(Space::with_width(8)).push(
+            text("PARTITION:")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+        );
+        let mut partitions: Vec<String> = SLURM_CAIRN_DAG_PARTITIONS
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect();
+        if let Some(slurm) = &self.snapshot.slurm_status {
+            for part in &slurm.partitions {
+                if !partitions
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&part.name))
+                {
+                    partitions.push(part.name.clone());
+                }
+            }
+        }
+        for part in partitions {
+            let active = form.partition.trim().eq_ignore_ascii_case(&part);
+            config_chips = config_chips.push(
+                button(
+                    text(part.to_ascii_uppercase())
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([4, 9])
+                .on_press(Message::SlurmCairnDagPartitionSelected(part)),
+            );
+        }
+
+        let mut panel_col = column![
+            row![
+                text("SLURM AGENT DAG LAUNCHER")
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .color(p.foreground)
+                    .wrapping(text::Wrapping::None),
+                horizontal_space(),
+                text("POST /v1/slurm/cairn-dag/launch")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text("REPO:")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+                chip_strip(p, repo_chips),
+                text_input("owner/repo", &form.repository)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmCairnDagRepoSelected)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(210.0)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            row![
+                text("ROOT:")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+                chip_strip(p, root_chips),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            row![
+                text("AGENT:")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+                chip_strip(p, config_chips),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            row![
+                text("CPUS:")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+                text_input("4", &form.cpus)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmCairnDagCpusChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(56.0)),
+                button(
+                    text(if form.dry_run {
+                        "DRY RUN: ON"
+                    } else {
+                        "DRY RUN: OFF"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, form.dry_run))
+                .padding([5, 9])
+                .on_press(Message::ToggleSlurmCairnDagDryRun),
+                horizontal_space(),
+                button(
+                    text(if self.slurm_cairn_dag_inflight {
+                        "PREVIEWING…"
+                    } else {
+                        "PREVIEW DAG (DRY RUN)"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 11])
+                .on_press_maybe(can_launch.then_some(Message::RunSlurmCairnDag { dry_run: true })),
+                button(
+                    text("LAUNCH ON SLURM")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::primary_button_style(p))
+                .padding([5, 12])
+                .on_press_maybe(
+                    can_launch.then_some(Message::RunSlurmCairnDag { dry_run: false }),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        ]
+        .spacing(8);
+
+        if let Some(wave) = &form.last_wave {
+            let mode_tone = if wave.dry_run {
+                SignalTone::Info
+            } else {
+                SignalTone::Success
+            };
+            let mode_label = if wave.dry_run { "DRY RUN" } else { "LAUNCHED" };
+            let submitted_label = if wave.dry_run {
+                format!("PLANNED {}", wave.submitted_count)
+            } else {
+                format!("SUBMITTED {}", wave.submitted_count)
+            };
+            let skipped_tone = if wave.skipped_count > 0 {
+                SignalTone::Warning
+            } else {
+                SignalTone::Queued
+            };
+            let summary_strip = row![
+                signal_badge(p, mode_tone, mode_label.to_owned()),
+                text(format!("WAVE {}", wave.wave_id))
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .color(p.foreground)
+                    .wrapping(text::Wrapping::None),
+                signal_badge(p, SignalTone::Success, submitted_label),
+                signal_badge(p, skipped_tone, format!("SKIPPED {}", wave.skipped_count)),
+                text(format!(
+                    "{} · {} · {}",
+                    wave.repository, wave.agent_kind, wave.partition
+                ))
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let mut receipt_col = column![chip_strip(p, summary_strip)].spacing(6);
+            if wave.nodes.is_empty() {
+                receipt_col = receipt_col.push(
+                    text("No eligible Cairn nodes in wave.")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground),
+                );
+            } else {
+                for (idx, node) in wave.nodes.iter().enumerate() {
+                    let mut node_strip = row![
+                        text(format!("{:02}", idx + 1))
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None),
+                        signal_badge(
+                            p,
+                            classify_cairn_stage_tone(&node.stage, false),
+                            node.stage.to_uppercase(),
+                        ),
+                        text(&node.change_id)
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::None),
+                        text("->")
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+
+                    if let Some(job_id) = node.slurm_job_id.as_deref().filter(|s| !s.is_empty()) {
+                        node_strip = node_strip.push(signal_badge(
+                            p,
+                            SignalTone::Success,
+                            format!("JOB {job_id}"),
+                        ));
+                    } else if let Some(reason) =
+                        node.skipped_reason.as_deref().filter(|s| !s.is_empty())
+                    {
+                        node_strip = node_strip.push(signal_badge(
+                            p,
+                            SignalTone::Warning,
+                            format!("SKIPPED: {reason}"),
+                        ));
+                    } else if wave.dry_run {
+                        node_strip = node_strip.push(signal_badge(
+                            p,
+                            SignalTone::Info,
+                            "DRY-RUN READY".to_owned(),
+                        ));
+                    } else {
+                        node_strip = node_strip.push(signal_badge(
+                            p,
+                            SignalTone::Queued,
+                            "PENDING".to_owned(),
+                        ));
+                    }
+
+                    if let Some(dep_expr) = node
+                        .dependency_expr
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        node_strip =
+                            node_strip.push(signal_badge(p, SignalTone::Info, dep_expr.to_owned()));
+                    } else if !node.depends_on.is_empty() {
+                        node_strip = node_strip.push(
+                            text(format!("deps: {}", node.depends_on.join(", ")))
+                                .font(FONT_MONO)
+                                .size(10)
+                                .color(p.muted_foreground)
+                                .wrapping(text::Wrapping::None),
+                        );
+                    }
+
+                    receipt_col = receipt_col.push(chip_strip(p, node_strip));
+                }
+            }
+
+            panel_col = panel_col
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(receipt_col);
+        }
+
+        container(panel_col)
+            .padding([10, 16])
+            .width(Length::Fill)
+            .style(theme::table_head_style(p))
             .into()
     }
 
@@ -720,7 +1157,7 @@ impl CockpitApp {
             CairnArtifactTab::Design,
             CairnArtifactTab::Tasks,
         ];
-        let mut tab_bar = row![
+        let mut tab_left = row![
             signal_badge(p, stage_tone, stage_label),
             Space::with_width(6),
         ]
@@ -728,11 +1165,16 @@ impl CockpitApp {
         .align_y(Alignment::Center);
         for tab_kind in artifact_tabs {
             let active = self.cairn_artifact_tab == tab_kind;
-            tab_bar = tab_bar.push(
-                button(text(tab_kind.label()).font(FONT_MONO_BOLD).size(10))
-                    .style(theme::action_button_style(p, active))
-                    .padding([5, 10])
-                    .on_press(Message::SelectCairnArtifactTab(tab_kind)),
+            tab_left = tab_left.push(
+                button(
+                    text(tab_kind.label())
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([5, 10])
+                .on_press(Message::SelectCairnArtifactTab(tab_kind)),
             );
         }
         let inspector_viewers = viewers_for_cairn_change(
@@ -742,33 +1184,49 @@ impl CockpitApp {
             self.snapshot.whoami.as_ref(),
         );
         if let Some(viewing_label) = format_viewing_indicator(&inspector_viewers) {
-            tab_bar = tab_bar.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
+            tab_left = tab_left.push(
+                text(viewing_label)
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.info)
+                    .wrapping(text::Wrapping::None),
+            );
         }
         if !detail.specs.is_empty() {
-            tab_bar = tab_bar.push(
+            tab_left = tab_left.push(
                 text(format!("SPECS: {}", detail.specs.join(", ")))
                     .font(FONT_MONO)
                     .size(10)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
             );
         }
-        tab_bar = tab_bar
-            .push(horizontal_space())
-            .push(
-                button(text("SAVE ARTIFACT").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::primary_button_style(p))
-                    .padding([5, 12])
-                    .on_press_maybe(
-                        (!detail.archived && perms.can_write_cairn)
-                            .then_some(Message::SaveCairnArtifact),
-                    ),
+        let tab_bar = row![
+            chip_strip(p, tab_left),
+            button(
+                text("SAVE ARTIFACT")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
             )
-            .push(
-                button(text("CLOSE").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 10])
-                    .on_press(Message::CloseCairnInspector),
-            );
+            .style(theme::primary_button_style(p))
+            .padding([5, 12])
+            .on_press_maybe(
+                (!detail.archived && perms.can_write_cairn).then_some(Message::SaveCairnArtifact),
+            ),
+            button(
+                text("CLOSE")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::CloseCairnInspector),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         let editor = text_editor(&self.cairn_artifact_editor)
             .on_action(Message::CairnArtifactEdited)
@@ -818,38 +1276,43 @@ impl CockpitApp {
         }
 
         // Dependencies row (depends_on) with + ADD DEP input/button and per-dep × remove button.
-        let mut deps_row = row![
-            text("DEPENDENCIES:")
-                .font(FONT_MONO_BOLD)
-                .size(10)
-                .color(p.muted_foreground),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mut dep_chips = row![].spacing(6).align_y(Alignment::Center);
         if detail.depends_on.is_empty() {
-            deps_row = deps_row.push(
+            dep_chips = dep_chips.push(
                 text("none")
                     .font(FONT_MONO)
                     .size(11)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
             );
         } else {
             for dep in &detail.depends_on {
-                deps_row = deps_row.push(
+                dep_chips = dep_chips.push(
                     container(
                         row![
-                            text(dep).font(FONT_MONO_BOLD).size(10).color(p.foreground),
-                            button(text("×").font(FONT_MONO_BOLD).size(10))
-                                .style(theme::ghost_button_style(p))
-                                .padding([1, 5])
-                                .on_press_maybe(perms.can_write_cairn.then(|| {
+                            text(dep)
+                                .font(FONT_MONO_BOLD)
+                                .size(10)
+                                .color(p.foreground)
+                                .wrapping(text::Wrapping::None),
+                            button(
+                                text("×")
+                                    .font(FONT_MONO_BOLD)
+                                    .size(10)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::ghost_button_style(p))
+                            .padding([1, 5])
+                            .on_press_maybe(
+                                perms.can_write_cairn.then(|| {
                                     Message::RequestMutation(PendingMutation::CairnDepend {
                                         repository: detail.repository.clone(),
                                         change_id: detail.change_id.clone(),
                                         dependency: dep.clone(),
                                         action: "remove".to_owned(),
                                     })
-                                })),
+                                })
+                            ),
                         ]
                         .spacing(4)
                         .align_y(Alignment::Center),
@@ -859,22 +1322,32 @@ impl CockpitApp {
                 );
             }
         }
-        deps_row = deps_row
-            .push(horizontal_space())
-            .push(
-                text_input("dep change-id", &self.cairn_depend_input)
-                    .style(theme::input_style(p))
-                    .on_input(Message::CairnDependInputChanged)
-                    .padding([5, 8])
-                    .size(11)
-                    .width(Length::Fixed(180.0)),
+        let deps_row = row![
+            text("DEPENDENCIES:")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+            chip_strip(p, dep_chips),
+            text_input("dep change-id", &self.cairn_depend_input)
+                .style(theme::input_style(p))
+                .on_input(Message::CairnDependInputChanged)
+                .padding([5, 8])
+                .size(11)
+                .width(Length::Fixed(180.0)),
+            button(
+                text("+ ADD DEP")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
             )
-            .push(
-                button(text("+ ADD DEP").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 10])
-                    .on_press_maybe(perms.can_write_cairn.then_some(Message::AddCairnDependency)),
-            );
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press_maybe(perms.can_write_cairn.then_some(Message::AddCairnDependency)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         // Live Gate Validation box.
         let mut validation_col = column![
@@ -986,28 +1459,38 @@ impl CockpitApp {
                     "LATTICE"
                 })
                 .font(FONT_MONO_BOLD)
-                .size(10),
+                .size(10)
+                .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(p, pform.interactive))
             .padding([5, 10])
             .on_press(Message::ToggleCairnPromoteInteractive),
-            button(text("PROMOTE TO WORK QUEUE").font(FONT_MONO_BOLD).size(10),)
-                .style(theme::primary_button_style(p))
-                .padding([5, 12])
-                .on_press_maybe(
-                    (!detail.archived && perms.can_write_cairn)
-                        .then_some(Message::SubmitCairnPromote),
-                ),
-            button(text("ARCHIVE CHANGE").font(FONT_MONO_BOLD).size(10))
-                .style(theme::danger_button_style(p))
-                .padding([5, 11])
-                .on_press_maybe((!detail.archived && perms.can_write_cairn).then(|| {
-                    Message::RequestMutation(PendingMutation::CairnArchive {
-                        repository: detail.repository.clone(),
-                        change_id: detail.change_id.clone(),
-                        reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
-                    })
-                })),
+            button(
+                text("PROMOTE TO WORK QUEUE")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([5, 12])
+            .on_press_maybe(
+                (!detail.archived && perms.can_write_cairn).then_some(Message::SubmitCairnPromote),
+            ),
+            button(
+                text("ARCHIVE CHANGE")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::danger_button_style(p))
+            .padding([5, 11])
+            .on_press_maybe((!detail.archived && perms.can_write_cairn).then(|| {
+                Message::RequestMutation(PendingMutation::CairnArchive {
+                    repository: detail.repository.clone(),
+                    change_id: detail.change_id.clone(),
+                    reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
+                })
+            })),
         ]
         .spacing(8)
         .align_y(Alignment::Center);

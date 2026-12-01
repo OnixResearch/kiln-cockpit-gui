@@ -28,7 +28,7 @@ use crate::core::{
     normalize_merge_train_dequeue_reason, project_merge_queue_rows,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, panel_header, signal_badge};
+use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, chip_strip, panel_header, signal_badge};
 use crate::{CockpitApp, Message};
 
 const CANVAS_HEIGHT_SINGLE_LANE: f32 = 152.0;
@@ -1103,18 +1103,23 @@ impl CockpitApp {
             _ => format!("CONFLICT-AWARE · SKIPS<={max_fifo_skips}"),
         };
 
-        let mut top_row = row![
+        let top_left = row![
             text(format!("{repo_label} -> {}", mt.target_branch))
                 .font(FONT_MONO_BOLD)
                 .size(13)
-                .color(p.foreground),
+                .color(p.foreground)
+                .wrapping(text::Wrapping::None),
             signal_badge(p, SignalTone::Queued, format!("BASE {base_sha}")),
             status_badge,
             signal_badge(p, SignalTone::Info, policy_label),
-            horizontal_space(),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+
+        let mut top_row = row![chip_strip(p, top_left)]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
         if !can_mutate {
             top_row = top_row.push(signal_badge(p, SignalTone::Queued, "READ-ONLY".to_owned()));
@@ -1151,11 +1156,13 @@ impl CockpitApp {
             text(countdown_text)
                 .font(FONT_MONO_BOLD)
                 .size(11)
-                .color(countdown_color),
-            horizontal_space(),
+                .color(countdown_color)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
         ]
         .spacing(8)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         if can_mutate && !mt.paused {
             action_row = action_row.push(
@@ -1164,7 +1171,7 @@ impl CockpitApp {
                     .on_input(Message::MergeQueuePauseReasonChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(180.0)),
+                    .width(Length::Fixed(160.0)),
             );
         }
 
@@ -1177,46 +1184,62 @@ impl CockpitApp {
                         "+ ENQUEUE PR"
                     })
                     .font(FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, self.mq_show_enqueue_form))
                 .padding([6, 10])
                 .on_press_maybe(can_mutate.then_some(Message::ToggleMergeQueueEnqueueForm)),
             )
             .push(
-                button(text("FLUSH BATCH").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([6, 10])
-                    .on_press_maybe(can_flush.then(|| {
-                        Message::RequestMutation(PendingMutation::MergeTrainFlush {
-                            actor: actor.clone(),
-                        })
-                    })),
-            );
-        let pause_resume_btn: Element<'_, Message> = if mt.paused {
-            button(text("RESUME TRAIN").font(FONT_MONO_BOLD).size(10))
-                .style(theme::primary_button_style(p))
-                .padding([6, 11])
-                .on_press_maybe(can_mutate.then(|| {
-                    Message::RequestMutation(PendingMutation::MergeTrainPause {
-                        pause: false,
-                        reason: pause_reason_val.clone(),
+                button(
+                    text("FLUSH BATCH")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([6, 10])
+                .on_press_maybe(can_flush.then(|| {
+                    Message::RequestMutation(PendingMutation::MergeTrainFlush {
                         actor: actor.clone(),
                     })
-                }))
-                .into()
+                })),
+            );
+        let pause_resume_btn: Element<'_, Message> = if mt.paused {
+            button(
+                text("RESUME TRAIN")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([6, 11])
+            .on_press_maybe(can_mutate.then(|| {
+                Message::RequestMutation(PendingMutation::MergeTrainPause {
+                    pause: false,
+                    reason: pause_reason_val.clone(),
+                    actor: actor.clone(),
+                })
+            }))
+            .into()
         } else {
-            button(text("PAUSE TRAIN").font(FONT_MONO_BOLD).size(10))
-                .style(theme::danger_button_style(p))
-                .padding([6, 11])
-                .on_press_maybe(can_mutate.then_some(Message::RequestMutation(
-                    PendingMutation::MergeTrainPause {
-                        pause: true,
-                        reason: pause_reason_val,
-                        actor,
-                    },
-                )))
-                .into()
+            button(
+                text("PAUSE TRAIN")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::danger_button_style(p))
+            .padding([6, 11])
+            .on_press_maybe(can_mutate.then_some(Message::RequestMutation(
+                PendingMutation::MergeTrainPause {
+                    pause: true,
+                    reason: pause_reason_val,
+                    actor,
+                },
+            )))
+            .into()
         };
         action_row = action_row.push(pause_resume_btn);
 
@@ -1306,19 +1329,30 @@ impl CockpitApp {
                     "REVIEWED ?"
                 })
                 .font(FONT_MONO_BOLD)
-                .size(10),
+                .size(10)
+                .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(p, form.reviewed))
             .padding([6, 10])
             .on_press(Message::ToggleMergeQueueEnqueueReviewed),
-            button(text("ENQUEUE PR").font(FONT_MONO_BOLD).size(10))
-                .style(theme::primary_button_style(p))
-                .padding([6, 12])
-                .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueEnqueue)),
-            button(text("CANCEL").font(FONT_MONO).size(10))
-                .style(theme::secondary_button_style(p))
-                .padding([6, 10])
-                .on_press(Message::ToggleMergeQueueEnqueueForm),
+            button(
+                text("ENQUEUE PR")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([6, 12])
+            .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueEnqueue)),
+            button(
+                text("CANCEL")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([6, 10])
+            .on_press(Message::ToggleMergeQueueEnqueueForm),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1381,13 +1415,19 @@ impl CockpitApp {
 
         let filter_chip = |label: String, chip: MergeQueueFilter| {
             let active = self.mq_filter == chip;
-            button(text(label).font(FONT_MONO_BOLD).size(10))
-                .style(theme::action_button_style(p, active))
-                .padding([4, 9])
-                .on_press(Message::SetMergeQueueFilter(chip))
+            button(
+                text(label)
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(p, active))
+            .padding([4, 9])
+            .on_press(Message::SetMergeQueueFilter(chip))
         };
 
-        let chips_bar = container(
+        let chips_bar = container(chip_strip(
+            p,
             row![
                 filter_chip(format!("ALL ({count_all})"), MergeQueueFilter::All),
                 filter_chip(
@@ -1406,7 +1446,7 @@ impl CockpitApp {
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-        )
+        ))
         .padding([8, 14])
         .width(Length::Fill);
 
@@ -1889,29 +1929,44 @@ impl CockpitApp {
                         .width(Length::Fixed(46.0)),
                 )
                 .push(
-                    button(text("REORDER").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::secondary_button_style(p))
-                        .padding([5, 8])
-                        .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueReorder(pr))),
+                    button(
+                        text("REORDER")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 8])
+                    .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueReorder(pr))),
                 )
                 .push(
-                    button(text("TOP").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::secondary_button_style(p))
-                        .padding([5, 8])
-                        .on_press_maybe((can_mutate && pos > 1).then_some(
-                            Message::RequestMutation(PendingMutation::MergeTrainReorder {
-                                pr_number: pr,
-                                new_position: 1,
-                                actor,
-                            }),
-                        )),
+                    button(
+                        text("TOP")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::secondary_button_style(p))
+                    .padding([5, 8])
+                    .on_press_maybe((can_mutate && pos > 1).then_some(Message::RequestMutation(
+                        PendingMutation::MergeTrainReorder {
+                            pr_number: pr,
+                            new_position: 1,
+                            actor,
+                        },
+                    ))),
                 );
         }
         ctrl_row = ctrl_row.push(horizontal_space()).push(
-            button(text("EJECT…").font(FONT_MONO_BOLD).size(10))
-                .style(theme::danger_button_style(p))
-                .padding([5, 10])
-                .on_press_maybe(can_mutate.then_some(Message::OpenMergeQueueEjectConfirm(pr))),
+            button(
+                text("EJECT…")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::danger_button_style(p))
+            .padding([5, 10])
+            .on_press_maybe(can_mutate.then_some(Message::OpenMergeQueueEjectConfirm(pr))),
         );
         body = body.push(ctrl_row);
 
@@ -2007,14 +2062,24 @@ fn view_mq_kpi_strip<'a>(p: KilnPalette, mt: &'a MergeTrainStatusView) -> Elemen
                 text(label)
                     .font(FONT_MONO)
                     .size(9)
-                    .color(p.muted_foreground),
-                text(primary).font(FONT_MONO_BOLD).size(14).color(val_color),
-                text(sub).font(FONT_MONO).size(9).color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+                text(primary)
+                    .font(FONT_MONO_BOLD)
+                    .size(14)
+                    .color(val_color)
+                    .wrapping(text::Wrapping::None),
+                text(sub)
+                    .font(FONT_MONO)
+                    .size(9)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(2),
         )
-        .padding([8, 12])
+        .padding([8, 10])
         .width(Length::FillPortion(1))
+        .clip(true)
     };
 
     container(

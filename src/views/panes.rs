@@ -17,7 +17,7 @@ use crate::rio_terminal::{HcTransportKind, RioTerminalCanvas};
 use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
 use crate::views::{
     FONT_MONO, FONT_MONO_BOLD, FONT_MONO_BOLD_ITALIC, FONT_MONO_ITALIC, RIO_VIEWPORT_HEIGHT,
-    panel_header, signal_badge,
+    chip_strip, panel_header, signal_badge,
 };
 use crate::{CockpitApp, Message};
 
@@ -28,47 +28,57 @@ impl CockpitApp {
         perms: CallerPermissions,
     ) -> Element<'_, Message> {
         let connections = effective_hc_connections(&self.snapshot.hc_connections);
-        let mut chip_row = row![
-            text("HC CONNECTION")
-                .font(FONT_MONO_BOLD)
-                .size(11)
-                .color(p.muted_foreground),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mut conn_chips = row![].spacing(6).align_y(Alignment::Center);
 
         for conn in &connections {
             let is_active = conn.id.eq_ignore_ascii_case(&self.active_hc_connection);
             let chip_label = format_hc_connection_chip_label(conn);
             let conn_id = conn.id.clone();
-            let chip_btn = button(text(chip_label).font(FONT_MONO_BOLD).size(11))
-                .style(theme::action_button_style(p, is_active))
-                .padding([5, 10])
-                .on_press(Message::SelectHcConnection(conn_id));
+            let chip_btn = button(
+                text(chip_label)
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(p, is_active))
+            .padding([5, 10])
+            .on_press(Message::SelectHcConnection(conn_id));
 
             if is_removable_hc_connection(conn) {
                 let rem_id = conn.id.clone();
                 let rem_label = conn.label.clone();
-                chip_row =
-                    chip_row.push(
-                        row![
-                            chip_btn,
-                            button(text("REMOVE").font(FONT_MONO_BOLD).size(10))
-                                .style(theme::danger_button_style(p))
-                                .padding([5, 7])
-                                .on_press_maybe(perms.can_control_panes.then_some(
-                                    Message::RequestRemoveHcConnection(rem_id, rem_label),
-                                )),
-                        ]
-                        .spacing(3)
-                        .align_y(Alignment::Center),
-                    );
+                conn_chips = conn_chips.push(
+                    row![
+                        chip_btn,
+                        button(
+                            text("REMOVE")
+                                .font(FONT_MONO_BOLD)
+                                .size(10)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::danger_button_style(p))
+                        .padding([5, 7])
+                        .on_press_maybe(
+                            perms
+                                .can_control_panes
+                                .then_some(Message::RequestRemoveHcConnection(rem_id, rem_label),)
+                        ),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                );
             } else {
-                chip_row = chip_row.push(chip_btn);
+                conn_chips = conn_chips.push(chip_btn);
             }
         }
 
-        chip_row = chip_row.push(horizontal_space()).push(
+        let chip_row = row![
+            text("HC CONNECTION")
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+            chip_strip(p, conn_chips),
             button(
                 text(if self.hc_show_register_form {
                     "CLOSE FORM"
@@ -76,7 +86,8 @@ impl CockpitApp {
                     "+ CONNECT HC"
                 })
                 .font(FONT_MONO_BOLD)
-                .size(11),
+                .size(11)
+                .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(p, self.hc_show_register_form))
             .padding([5, 10])
@@ -85,7 +96,10 @@ impl CockpitApp {
                     .can_control_panes
                     .then_some(Message::ToggleHcRegisterForm),
             ),
-        );
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         let mut bar_col = column![chip_row].spacing(8);
 
@@ -393,20 +407,24 @@ impl CockpitApp {
                 }
 
                 let subtitle = format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
-                let mut left_col = column![title_row].spacing(4).width(Length::Fill);
+                let mut left_col = column![chip_strip(p, title_row)]
+                    .spacing(4)
+                    .width(Length::Fill);
                 if let Some(a) = item.attempt {
                     left_col = left_col.push(
                         text(format!("{}  ·  {subtitle}", a.repository))
                             .font(FONT_MONO)
                             .size(11)
-                            .color(p.muted_foreground),
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     );
                 } else {
                     left_col = left_col.push(
                         text(subtitle)
                             .font(FONT_MONO)
                             .size(11)
-                            .color(p.muted_foreground),
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     );
                 }
 
@@ -416,27 +434,41 @@ impl CockpitApp {
                     let nudge = self.nudge_text.clone();
                     action_row = action_row
                         .push(
-                            button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
-                                .style(theme::primary_button_style(p))
-                                .padding([5, 10])
-                                .on_press_maybe(perms.can_control_panes.then(|| {
+                            button(
+                                text("PROMPT")
+                                    .font(FONT_MONO_BOLD)
+                                    .size(11)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::primary_button_style(p))
+                            .padding([5, 10])
+                            .on_press_maybe(
+                                perms.can_control_panes.then(|| {
                                     Message::RequestMutation(PendingMutation::PromptAttempt {
                                         attempt_id: a.attempt_id.clone(),
                                         agent_name: a.agent_name.clone(),
                                         message: nudge,
                                     })
-                                })),
+                                }),
+                            ),
                         )
                         .push(
-                            button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
-                                .style(theme::danger_button_style(p))
-                                .padding([5, 10])
-                                .on_press_maybe(perms.can_control_panes.then(|| {
+                            button(
+                                text("INTERRUPT")
+                                    .font(FONT_MONO_BOLD)
+                                    .size(11)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::danger_button_style(p))
+                            .padding([5, 10])
+                            .on_press_maybe(
+                                perms.can_control_panes.then(|| {
                                     Message::RequestMutation(PendingMutation::InterruptAttempt {
                                         attempt_id: a.attempt_id.clone(),
                                         agent_name: a.agent_name.clone(),
                                     })
-                                })),
+                                }),
+                            ),
                         );
                 }
 
@@ -450,13 +482,18 @@ impl CockpitApp {
                 let capture_highlighted = is_viewing || is_capturing;
 
                 action_row = action_row.push(
-                    button(text(capture_label).font(FONT_MONO_BOLD).size(11))
-                        .style(theme::action_button_style(p, capture_highlighted))
-                        .padding([5, 10])
-                        .on_press(Message::OpenRioPane(
-                            pane.machine.clone(),
-                            pane.pane_id.clone(),
-                        )),
+                    button(
+                        text(capture_label)
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::action_button_style(p, capture_highlighted))
+                    .padding([5, 10])
+                    .on_press(Message::OpenRioPane(
+                        pane.machine.clone(),
+                        pane.pane_id.clone(),
+                    )),
                 );
 
                 list_rows =
@@ -591,14 +628,15 @@ impl CockpitApp {
                 self.snapshot.whoami.as_ref(),
                 Some(client::unix_now_ms()),
             );
-            let mut header_row = row![
+            let mut rio_left = row![
                 text(format!(
                     "RIO · {}:{}  {}×{}",
                     session.machine, session.pane_id, session.grid.columns, session.grid.rows
                 ))
                 .font(FONT_MONO_BOLD)
                 .size(11)
-                .color(EDITOR_FG),
+                .color(EDITOR_FG)
+                .wrapping(text::Wrapping::None),
                 signal_badge(p, hc_tone, hc_badge),
                 signal_badge(
                     p,
@@ -613,7 +651,8 @@ impl CockpitApp {
                         "OBSERVE"
                     })
                     .font(FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, self.rio_interactive))
                 .padding([3, 8])
@@ -623,58 +662,73 @@ impl CockpitApp {
             .align_y(Alignment::Center);
 
             if ctrl_ui.show_acquire {
-                header_row = header_row.push(
-                    button(text("ACQUIRE CTRL").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::primary_button_style(p))
-                        .padding([3, 8])
-                        .on_press(Message::AcquirePaneControl(false)),
+                rio_left = rio_left.push(
+                    button(
+                        text("ACQUIRE CTRL")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::primary_button_style(p))
+                    .padding([3, 8])
+                    .on_press(Message::AcquirePaneControl(false)),
                 );
             }
             if ctrl_ui.show_release {
-                header_row = header_row.push(
-                    button(text("RELEASE CTRL").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::sidebar_control_button_style())
-                        .padding([3, 8])
-                        .on_press(Message::ReleasePaneControl(false)),
+                rio_left = rio_left.push(
+                    button(
+                        text("RELEASE CTRL")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::sidebar_control_button_style())
+                    .padding([3, 8])
+                    .on_press(Message::ReleasePaneControl(false)),
                 );
             }
             if ctrl_ui.show_takeover {
-                header_row = header_row.push(
-                    button(text("TAKE CTRL").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::danger_button_style(p))
-                        .padding([3, 8])
-                        .on_press(Message::AcquirePaneControl(true)),
+                rio_left = rio_left.push(
+                    button(
+                        text("TAKE CTRL")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([3, 8])
+                    .on_press(Message::AcquirePaneControl(true)),
                 );
             }
 
             if session.osc_summary.is_some() {
-                header_row =
-                    header_row.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
+                rio_left = rio_left.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
             }
             if session.http_truncated {
-                header_row =
-                    header_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+                rio_left =
+                    rio_left.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
             }
             if let Some(fmt) = &session.http_format
                 && session.transport == HcTransportKind::HttpSnapshot
             {
-                header_row = header_row.push(
+                rio_left = rio_left.push(
                     text(fmt.to_uppercase())
                         .font(FONT_MONO)
                         .size(10)
-                        .color(EDITOR_MUTED),
+                        .color(EDITOR_MUTED)
+                        .wrapping(text::Wrapping::None),
                 );
             }
 
             if self.rio_interactive && self.rio_focused {
-                header_row =
-                    header_row.push(signal_badge(p, SignalTone::Success, "FOCUSED".to_owned()));
+                rio_left =
+                    rio_left.push(signal_badge(p, SignalTone::Success, "FOCUSED".to_owned()));
             }
 
-            header_row = header_row.push(horizontal_space());
+            let mut rio_right = row![].spacing(6).align_y(Alignment::Center);
 
             if session.transport == HcTransportKind::HttpSnapshot {
-                header_row = header_row
+                rio_right = rio_right
                     .push(signal_badge(
                         p,
                         if self.pane_capture_live {
@@ -696,7 +750,8 @@ impl CockpitApp {
                                 "RESUME"
                             })
                             .font(FONT_MONO_BOLD)
-                            .size(10),
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
                         )
                         .style(theme::sidebar_control_button_style())
                         .padding([3, 8])
@@ -704,33 +759,56 @@ impl CockpitApp {
                     );
             }
 
-            header_row = header_row
+            rio_right = rio_right
                 .push(
-                    button(text("CTRL+C").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::sidebar_control_button_style())
-                        .padding([3, 8])
-                        .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendCtrlC)),
+                    button(
+                        text("CTRL+C")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::sidebar_control_button_style())
+                    .padding([3, 8])
+                    .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendCtrlC)),
                 )
                 .push(
-                    button(text("ESC").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::sidebar_control_button_style())
-                        .padding([3, 8])
-                        .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendEsc)),
+                    button(
+                        text("ESC")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::sidebar_control_button_style())
+                    .padding([3, 8])
+                    .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendEsc)),
                 )
                 .push(
-                    button(text("INTERRUPT").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::danger_button_style(p))
-                        .padding([3, 8])
-                        .on_press_maybe(
-                            perms.can_control_panes.then_some(Message::RioInterruptPane),
-                        ),
+                    button(
+                        text("INTERRUPT")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([3, 8])
+                    .on_press_maybe(perms.can_control_panes.then_some(Message::RioInterruptPane)),
                 )
                 .push(
-                    button(text("DETACH").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::sidebar_control_button_style())
-                        .padding([3, 8])
-                        .on_press(Message::DetachRio),
+                    button(
+                        text("DETACH")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::sidebar_control_button_style())
+                    .padding([3, 8])
+                    .on_press(Message::DetachRio),
                 );
+
+            let header_row = row![chip_strip(p, rio_left), rio_right]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
 
             let mut preview = column![
                 header_row,

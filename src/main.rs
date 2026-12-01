@@ -27,7 +27,9 @@ use iced::widget::{
     text_editor, text_input, vertical_rule,
 };
 use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme, window};
-use kiln_fleet_core::wire_types::{PaneControlStateDto, PresenceEntryDto};
+use kiln_fleet_core::wire_types::{
+    PaneControlStateDto, PresenceEntryDto, ProjectsSyncCairnsResponse, SlurmCairnDagLaunchResponse,
+};
 
 use crate::client::{
     MutationError, MutationOutcome, PaneCaptureResult, WatchStepOutcome, WorkScopeBatch,
@@ -42,20 +44,23 @@ use crate::core::{
     DeltaApplyOutcome, FetchOutcome, GaugeAnimator, HC_ALL_CONNECTION_ID, HcConnectionRegisterForm,
     HerdrPaneMeta, LivePolicyView, MergeQueueFilter, MergeTrainEnqueueForm, PaneRow,
     PendingMutation, ProjectEnrollForm, RemediationPreview, SAMPLE_EGGLOG_WORKFLOW,
-    SlurmSubmitForm, TARGET_FRAME_SECS, WorkAdmitForm, WorkSortMode, WorkStatusFilter,
-    abbreviate_id, active_attempt_count, active_claim_sessions, apply_watch_batch,
-    build_compute_scale_payload, build_hc_connection_register_request,
+    SlurmCairnDagForm, SlurmSubmitForm, TARGET_FRAME_SECS, WorkAdmitForm, WorkSortMode,
+    WorkStatusFilter, abbreviate_id, active_attempt_count, active_claim_sessions,
+    apply_watch_batch, build_compute_scale_payload, build_hc_connection_register_request,
     build_hc_connection_remove_request, build_presence_heartbeat_request,
-    build_renew_session_request, build_slurm_submit_request, check_freshness,
+    build_projects_sync_cairns_request, build_renew_session_request,
+    build_slurm_cairn_dag_launch_request, build_slurm_submit_request, check_freshness,
     compute_provider_wire_str, default_compute_scale_provider, effective_hc_connections,
     find_hc_connection_profile, format_endpoint_label, format_hc_connection_header_badge,
-    format_merge_queue_sidebar_badge, format_plain_snapshot, format_whoami_badge, module_spec,
+    format_merge_queue_sidebar_badge, format_plain_snapshot, format_projects_sync_cairns_notice,
+    format_slurm_cairn_dag_launch_notice, format_whoami_badge, module_spec,
     normalize_attempt_prompt, normalize_force_clear_reason, normalize_merge_train_dequeue_reason,
     pane_meta_key, parse_cli_args, project_merge_queue_rows, resolve_active_hc_connection,
     resolve_actor_label, resolve_launch_modules, resolve_module_config_path,
-    should_auto_renew_pane_control, slurm_mutation_allowed, summarize_cairn_stages, tab_label,
-    validate_cairn_create_form, validate_cairn_promote_inputs, validate_merge_train_enqueue_form,
-    validate_project_enroll_form, validate_work_admit_form, verify_egglog_offline,
+    should_auto_renew_pane_control, slurm_cairn_dag_candidate_repos, slurm_mutation_allowed,
+    summarize_cairn_stages, tab_label, validate_cairn_create_form, validate_cairn_promote_inputs,
+    validate_merge_train_enqueue_form, validate_project_enroll_form, validate_work_admit_form,
+    verify_egglog_offline,
 };
 use crate::graph_editor::{
     CairnProjectSummary, EdgeId, EditorDomain, EditorNodeKind, ExportFormat, GraphEditorState,
@@ -249,6 +254,10 @@ pub(crate) struct CockpitApp {
     pub(crate) cairn_depend_input: String,
     pub(crate) cairn_validation: Option<CairnValidationResultView>,
     pub(crate) cairn_promote_form: CairnPromoteForm,
+    pub(crate) cairn_sync_inflight: bool,
+    pub(crate) slurm_cairn_dag_open: bool,
+    pub(crate) slurm_cairn_dag_inflight: bool,
+    pub(crate) slurm_cairn_dag_form: SlurmCairnDagForm,
     pub(crate) graph_editor: GraphEditorState,
     pub(crate) editor_import_open: bool,
     pub(crate) editor_import_draft: String,
@@ -395,6 +404,19 @@ pub(crate) enum Message {
     CairnPromotePathsChanged(String),
     ToggleCairnPromoteInteractive,
     SubmitCairnPromote,
+    SyncAllCairns,
+    CairnsSynced(u64, Result<ProjectsSyncCairnsResponse, MutationError>),
+    ToggleSlurmCairnDagPanel,
+    SlurmCairnDagRepoSelected(String),
+    SlurmCairnDagRootSelected(Option<String>),
+    SlurmCairnDagAgentSelected(String),
+    SlurmCairnDagPartitionSelected(String),
+    SlurmCairnDagCpusChanged(String),
+    ToggleSlurmCairnDagDryRun,
+    RunSlurmCairnDag {
+        dry_run: bool,
+    },
+    SlurmCairnDagLaunched(u64, Result<SlurmCairnDagLaunchResponse, MutationError>),
     EditorSwitchDomain(EditorDomain),
     EditorAddNode(EditorNodeKind),
     EditorSelectNode(NodeId),
@@ -524,6 +546,10 @@ impl CockpitApp {
             cairn_depend_input: String::new(),
             cairn_validation: None,
             cairn_promote_form: CairnPromoteForm::default(),
+            cairn_sync_inflight: false,
+            slurm_cairn_dag_open: false,
+            slurm_cairn_dag_inflight: false,
+            slurm_cairn_dag_form: SlurmCairnDagForm::default(),
             graph_editor: GraphEditorState::new(EditorDomain::Lattice),
             editor_import_open: false,
             editor_import_draft: String::new(),
@@ -1074,6 +1100,9 @@ impl CockpitApp {
                 self.cairn_detail = None;
                 self.cairn_detail_loading = false;
                 self.cairn_validation = None;
+                self.cairn_sync_inflight = false;
+                self.slurm_cairn_dag_inflight = false;
+                self.slurm_cairn_dag_form.last_wave = None;
                 self.remediation_preview = None;
                 self.live_policy = None;
                 self.autoscale_decision = None;
@@ -1243,6 +1272,10 @@ impl CockpitApp {
                         }
                         if let Some(validation) = outcome.cairn_validation {
                             self.cairn_validation = Some(validation);
+                        }
+                        if let Some(wave) = outcome.slurm_cairn_dag_wave {
+                            self.slurm_cairn_dag_form.last_wave = Some(wave);
+                            self.slurm_cairn_dag_open = true;
                         }
                         if let Some(profile) = outcome.registered_hc_connection {
                             self.hc_show_register_form = false;
@@ -2584,6 +2617,188 @@ impl CockpitApp {
                 }
                 Task::none()
             }
+            Message::SyncAllCairns => {
+                if !self.caller_permissions().can_mutate_work {
+                    self.notice = Some(
+                        "Insufficient role permission to sync enrolled project Cairns.".to_owned(),
+                    );
+                    return Task::none();
+                }
+                if self.cairn_sync_inflight {
+                    return Task::none();
+                }
+                self.cairn_sync_inflight = true;
+                self.notice = Some("Syncing Cairn changes across enrolled projects...".to_owned());
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
+                let request = match build_projects_sync_cairns_request(None, false) {
+                    Ok(req) => req,
+                    Err(err) => {
+                        self.cairn_sync_inflight = false;
+                        self.notice = Some(err);
+                        return Task::none();
+                    }
+                };
+                off_thread_task(
+                    move || client::sync_project_cairns(&url, &request),
+                    move |res| Message::CairnsSynced(ep_gen, res),
+                )
+            }
+            Message::CairnsSynced(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                self.cairn_sync_inflight = false;
+                match res {
+                    Ok(resp) => {
+                        self.notice = Some(format_projects_sync_cairns_notice(&resp));
+                        self.loading = true;
+                        let url = self.url.clone();
+                        let conn = self.active_hc_connection.clone();
+                        let mut tasks = vec![off_thread_task(
+                            move || Box::new(client::fetch_snapshot_for_connection(&url, &conn)),
+                            move |snap| Message::SnapshotLoaded(ep_gen, snap),
+                        )];
+                        if self.work_mine_only {
+                            let work_url = self.url.clone();
+                            tasks.push(off_thread_task(
+                                move || client::fetch_work_scoped(&work_url, true),
+                                move |work_res| Message::WorkScopedLoaded(ep_gen, work_res),
+                            ));
+                        }
+                        Task::batch(tasks)
+                    }
+                    Err(MutationError::Conflict(banner)) => {
+                        self.notice = None;
+                        self.conflict_banner = Some(banner);
+                        Task::none()
+                    }
+                    Err(MutationError::Message(err)) => {
+                        self.notice = Some(format!("Sync Cairns failed: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::ToggleSlurmCairnDagPanel => {
+                self.slurm_cairn_dag_open = !self.slurm_cairn_dag_open;
+                if self.slurm_cairn_dag_open {
+                    if self.slurm_cairn_dag_form.repository.trim().is_empty() {
+                        if let Some(repo) = &self.cairn_repo_filter {
+                            self.slurm_cairn_dag_form.repository = repo.clone();
+                        } else if let Some((repo, _, _)) = &self.cairn_inspected {
+                            self.slurm_cairn_dag_form.repository = repo.clone();
+                        } else if let Some(first_repo) = slurm_cairn_dag_candidate_repos(
+                            &self.snapshot.projects,
+                            &self.snapshot.cairn_changes,
+                        )
+                        .into_iter()
+                        .next()
+                        {
+                            self.slurm_cairn_dag_form.repository = first_repo;
+                        }
+                    }
+                    if self.slurm_cairn_dag_form.root_change_id.is_none()
+                        && let Some((inspected_repo, inspected_id, archived)) =
+                            &self.cairn_inspected
+                        && !archived
+                        && inspected_repo == &self.slurm_cairn_dag_form.repository
+                    {
+                        self.slurm_cairn_dag_form.root_change_id = Some(inspected_id.clone());
+                    }
+                }
+                Task::none()
+            }
+            Message::SlurmCairnDagRepoSelected(repo) => {
+                if self.slurm_cairn_dag_form.repository != repo {
+                    self.slurm_cairn_dag_form.repository = repo;
+                    self.slurm_cairn_dag_form.root_change_id = self
+                        .cairn_inspected
+                        .as_ref()
+                        .filter(|(r, _, archived)| {
+                            !archived && r == &self.slurm_cairn_dag_form.repository
+                        })
+                        .map(|(_, cid, _)| cid.clone());
+                }
+                Task::none()
+            }
+            Message::SlurmCairnDagRootSelected(root) => {
+                self.slurm_cairn_dag_form.root_change_id = root;
+                Task::none()
+            }
+            Message::SlurmCairnDagAgentSelected(agent) => {
+                self.slurm_cairn_dag_form.agent_kind = agent;
+                Task::none()
+            }
+            Message::SlurmCairnDagPartitionSelected(partition) => {
+                self.slurm_cairn_dag_form.partition = partition;
+                Task::none()
+            }
+            Message::SlurmCairnDagCpusChanged(cpus) => {
+                self.slurm_cairn_dag_form.cpus = cpus;
+                Task::none()
+            }
+            Message::ToggleSlurmCairnDagDryRun => {
+                self.slurm_cairn_dag_form.dry_run = !self.slurm_cairn_dag_form.dry_run;
+                Task::none()
+            }
+            Message::RunSlurmCairnDag { dry_run } => {
+                let perms = self.caller_permissions();
+                if !slurm_mutation_allowed(perms) {
+                    self.notice = Some(
+                        "Insufficient role permission to launch Slurm Cairn DAG waves.".to_owned(),
+                    );
+                    return Task::none();
+                }
+                self.slurm_cairn_dag_form.dry_run = dry_run;
+                match build_slurm_cairn_dag_launch_request(&self.slurm_cairn_dag_form) {
+                    Ok(request) => {
+                        if dry_run {
+                            if self.slurm_cairn_dag_inflight {
+                                return Task::none();
+                            }
+                            self.slurm_cairn_dag_inflight = true;
+                            self.notice =
+                                Some("Previewing Slurm Cairn DAG wave (dry-run)...".to_owned());
+                            let url = self.url.clone();
+                            let ep_gen = self.endpoint_gen;
+                            off_thread_task(
+                                move || client::launch_slurm_cairn_dag(&url, &request),
+                                move |res| Message::SlurmCairnDagLaunched(ep_gen, res),
+                            )
+                        } else {
+                            self.update(Message::RequestMutation(
+                                PendingMutation::LaunchSlurmCairnDag { request },
+                            ))
+                        }
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SlurmCairnDagLaunched(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                self.slurm_cairn_dag_inflight = false;
+                match res {
+                    Ok(resp) => {
+                        self.notice = Some(format_slurm_cairn_dag_launch_notice(&resp));
+                        self.slurm_cairn_dag_form.last_wave = Some(resp);
+                        Task::none()
+                    }
+                    Err(MutationError::Conflict(banner)) => {
+                        self.notice = None;
+                        self.conflict_banner = Some(banner);
+                        Task::none()
+                    }
+                    Err(MutationError::Message(err)) => {
+                        self.notice = Some(format!("Slurm DAG preview failed: {err}"));
+                        Task::none()
+                    }
+                }
+            }
             Message::EditorSwitchDomain(domain) => {
                 self.graph_editor.switch_domain(domain);
                 Task::none()
@@ -3142,17 +3357,19 @@ impl CockpitApp {
                 text(format!("0{}", idx + 1))
                     .font(FONT_MONO)
                     .size(11)
-                    .color(if active { BRAND_RED } else { SIDEBAR_MUTED }),
+                    .color(if active { BRAND_RED } else { SIDEBAR_MUTED })
+                    .wrapping(text::Wrapping::None),
                 text(label.to_uppercase())
                     .font(if active { FONT_MONO_BOLD } else { FONT_MONO })
                     .size(11)
-                    .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED }),
+                    .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED })
+                    .wrapping(text::Wrapping::None),
                 horizontal_space(),
-                text(count).font(FONT_MONO).size(11).color(if active {
-                    SIDEBAR_FG
-                } else {
-                    SIDEBAR_MUTED
-                }),
+                text(count)
+                    .font(FONT_MONO)
+                    .size(11)
+                    .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED })
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -3276,7 +3493,9 @@ impl CockpitApp {
     }
 
     fn view_workspace(&self, p: KilnPalette) -> Element<'_, Message> {
-        let mut content = column![self.view_page_header(p), theme::title_rule(p),].spacing(14);
+        let mut content = column![self.view_page_header(p), theme::title_rule(p),]
+            .spacing(14)
+            .width(Length::Fill);
         if self.modules_drawer_open {
             content = content.push(views::render_modules_drawer(self, p));
         }
@@ -3289,22 +3508,35 @@ impl CockpitApp {
                         text("CONFIRM ACTION")
                             .font(FONT_MONO_BOLD)
                             .size(11)
-                            .color(p.warning),
+                            .color(p.warning)
+                            .wrapping(text::Wrapping::None),
                         text(pending.summary())
                             .size(13)
                             .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph)
                             .width(Length::Fill),
-                        button(text("CONFIRM").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::danger_button_style(p))
-                            .padding([6, 12])
-                            .on_press(Message::ConfirmMutation),
-                        button(text("ESC").font(FONT_MONO).size(11))
-                            .style(theme::secondary_button_style(p))
-                            .padding([6, 10])
-                            .on_press(Message::CancelMutation),
+                        button(
+                            text("CONFIRM")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::danger_button_style(p))
+                        .padding([6, 12])
+                        .on_press(Message::ConfirmMutation),
+                        button(
+                            text("ESC")
+                                .font(FONT_MONO)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([6, 10])
+                        .on_press(Message::CancelMutation),
                     ]
                     .spacing(10)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 )
                 .padding([10, 14])
                 .width(Length::Fill)
@@ -3319,22 +3551,35 @@ impl CockpitApp {
                         text(&conflict.title)
                             .font(FONT_MONO_BOLD)
                             .size(11)
-                            .color(p.warning),
+                            .color(p.warning)
+                            .wrapping(text::Wrapping::None),
                         text(&conflict.detail)
                             .size(12)
                             .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph)
                             .width(Length::Fill),
-                        button(text("RELOAD LATEST").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::primary_button_style(p))
-                            .padding([6, 12])
-                            .on_press(Message::ReloadAfterConflict),
-                        button(text("×").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::ghost_button_style(p))
-                            .padding([4, 8])
-                            .on_press(Message::DismissConflict),
+                        button(
+                            text("RELOAD LATEST")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::primary_button_style(p))
+                        .padding([6, 12])
+                        .on_press(Message::ReloadAfterConflict),
+                        button(
+                            text("×")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::ghost_button_style(p))
+                        .padding([4, 8])
+                        .on_press(Message::DismissConflict),
                     ]
                     .spacing(10)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 )
                 .padding([10, 14])
                 .width(Length::Fill)
@@ -3348,7 +3593,8 @@ impl CockpitApp {
                     text(format!("ERR  {err}"))
                         .font(FONT_MONO)
                         .size(12)
-                        .color(p.danger),
+                        .color(p.danger)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
@@ -3363,14 +3609,21 @@ impl CockpitApp {
                             .font(FONT_MONO)
                             .size(12)
                             .color(p.info)
+                            .wrapping(text::Wrapping::WordOrGlyph)
                             .width(Length::Fill),
-                        button(text("×").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::ghost_button_style(p))
-                            .padding([2, 7])
-                            .on_press(Message::DismissNotice),
+                        button(
+                            text("×")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::ghost_button_style(p))
+                        .padding([2, 7])
+                        .on_press(Message::DismissNotice),
                     ]
                     .spacing(8)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
@@ -3383,7 +3636,8 @@ impl CockpitApp {
                 text("FILTER")
                     .font(FONT_MONO)
                     .size(11)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
                 text_input("Filter hosts, claims, repos, panes… (Ctrl+F)", &self.filter)
                     .id(filter_input_id())
                     .style(theme::input_style(p))
@@ -3393,7 +3647,8 @@ impl CockpitApp {
                     .size(12),
             ]
             .spacing(10)
-            .align_y(Alignment::Center);
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
             if self.tab == CockpitTab::Work {
                 filter_row = filter_row.push(
@@ -3404,7 +3659,8 @@ impl CockpitApp {
                             "MINE ONLY"
                         })
                         .font(FONT_MONO_BOLD)
-                        .size(10),
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                     )
                     .style(theme::action_button_style(p, self.work_mine_only))
                     .padding([7, 10])
@@ -3414,10 +3670,15 @@ impl CockpitApp {
 
             if !self.filter.is_empty() {
                 filter_row = filter_row.push(
-                    button(text("CLEAR").font(FONT_MONO).size(10))
-                        .style(theme::secondary_button_style(p))
-                        .padding([7, 10])
-                        .on_press(Message::FilterChanged(String::new())),
+                    button(
+                        text("CLEAR")
+                            .font(FONT_MONO)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::secondary_button_style(p))
+                    .padding([7, 10])
+                    .on_press(Message::FilterChanged(String::new())),
                 );
             }
             content = content.push(filter_row);
@@ -3428,10 +3689,21 @@ impl CockpitApp {
         if self.tab == CockpitTab::Editor {
             content = content.push(container(body).width(Length::Fill).height(Length::Fill));
         } else {
-            content = content.push(scrollable(body).height(Length::Fill));
+            content = content.push(
+                scrollable(body)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(6)
+                            .scroller_width(6)
+                            .spacing(4),
+                    ))
+                    .style(theme::scrollable_style(p))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
         }
 
-        container(content.padding([20, 24]))
+        container(content.padding([18, 20]))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::canvas_style(p))
@@ -3457,7 +3729,8 @@ impl CockpitApp {
                 text(format!("{stream_mode} · {fresh_text}"))
                     .font(FONT_MONO_BOLD)
                     .size(11)
-                    .color(dot_color),
+                    .color(dot_color)
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -3509,7 +3782,8 @@ impl CockpitApp {
         let dispatch_btn = button(
             text(if is_paused { "RESUME" } else { "PAUSE" })
                 .font(FONT_MONO_BOLD)
-                .size(11),
+                .size(11)
+                .wrapping(text::Wrapping::None),
         )
         .style(theme::action_button_style(p, is_paused))
         .padding([6, 12])
@@ -3563,32 +3837,40 @@ impl CockpitApp {
                 COCKPIT_MODULES.len()
             )
         };
-        let modules_btn = button(text(modules_btn_label).font(FONT_MONO_BOLD).size(11))
-            .style(theme::action_button_style(p, self.modules_drawer_open))
-            .padding([6, 12])
-            .on_press(Message::ToggleModulesDrawer);
+        let modules_btn = button(
+            text(modules_btn_label)
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .wrapping(text::Wrapping::None),
+        )
+        .style(theme::action_button_style(p, self.modules_drawer_open))
+        .padding([6, 12])
+        .on_press(Message::ToggleModulesDrawer);
 
         let top_row = row![
             column![
                 text(eyebrow)
                     .font(FONT_MONO)
                     .size(11)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 text(title)
                     .font(FONT_SANS_BOLD)
                     .size(22)
-                    .color(p.foreground),
+                    .color(p.foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .spacing(2),
-            horizontal_space(),
+            .spacing(2)
+            .width(Length::Fill),
             row![modules_btn, dispatch_badge, dispatch_btn]
                 .spacing(8)
                 .align_y(Alignment::Center),
         ]
+        .spacing(12)
         .align_y(Alignment::End)
         .width(Length::Fill);
 
-        column![top_row, telemetry_badges]
+        column![top_row, views::chip_strip(p, telemetry_badges)]
             .spacing(8)
             .width(Length::Fill)
             .into()

@@ -12,7 +12,7 @@
 //!   badge; hard offset shadow (`4px 4px 0`) reserved for overlays/confirmations.
 
 use iced::border::{self, Radius};
-use iced::widget::{button, container, progress_bar, rule, text_editor, text_input};
+use iced::widget::{button, container, progress_bar, rule, scrollable, text_editor, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme, Vector};
 use kiln_ui_core::identity::{self, DARK_PALETTE, KilnIdentityPalette, KilnRgb, LIGHT_PALETTE};
 
@@ -658,6 +658,88 @@ pub fn editor_style() -> impl Fn(&Theme, text_editor::Status) -> text_editor::St
             placeholder: EDITOR_MUTED,
             value: EDITOR_FG,
             selection: from_kiln_rgb(DARK_PALETTE.code_selection),
+        }
+    }
+}
+
+// ---------- Scrollables ----------
+
+/// NASA-1975 0px square scrollable style for main viewports.
+pub fn scrollable_style(
+    p: KilnPalette,
+) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    move |_theme, status| {
+        let (v_active, h_active) = match status {
+            scrollable::Status::Active => (false, false),
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+            } => (
+                is_vertical_scrollbar_hovered,
+                is_horizontal_scrollbar_hovered,
+            ),
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged,
+                is_vertical_scrollbar_dragged,
+            } => (
+                is_vertical_scrollbar_dragged,
+                is_horizontal_scrollbar_dragged,
+            ),
+        };
+        let make_rail = |engaged: bool| scrollable::Rail {
+            background: Some(Background::Color(p.muted)),
+            border: square_border(Color::TRANSPARENT, 0.0),
+            scroller: scrollable::Scroller {
+                color: if engaged {
+                    p.foreground
+                } else {
+                    p.border_emphasis
+                },
+                border: square_border(Color::TRANSPARENT, 0.0),
+            },
+        };
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail: make_rail(v_active),
+            horizontal_rail: make_rail(h_active),
+            gap: None,
+        }
+    }
+}
+
+/// Minimal 0px square horizontal chip-strip scrollbar: invisible rail when idle/unscrolled,
+/// crisp square thumb only when overflowing.
+pub fn chip_strip_scrollable_style(
+    p: KilnPalette,
+) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    move |_theme, status| {
+        let engaged = matches!(
+            status,
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: true,
+                ..
+            } | scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged: true,
+                ..
+            }
+        );
+        let rail = scrollable::Rail {
+            background: None,
+            border: square_border(Color::TRANSPARENT, 0.0),
+            scroller: scrollable::Scroller {
+                color: if engaged {
+                    p.foreground
+                } else {
+                    p.border_emphasis
+                },
+                border: square_border(Color::TRANSPARENT, 0.0),
+            },
+        };
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail: rail,
+            horizontal_rail: rail,
+            gap: None,
         }
     }
 }

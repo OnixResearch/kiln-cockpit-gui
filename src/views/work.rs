@@ -14,7 +14,7 @@ use crate::core::{
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{
-    FONT_MONO, FONT_MONO_BOLD, FONT_SANS, FONT_SANS_SEMI, panel_header, signal_badge,
+    FONT_MONO, FONT_MONO_BOLD, FONT_SANS, FONT_SANS_SEMI, chip_strip, panel_header, signal_badge,
 };
 use crate::{CockpitApp, Message};
 
@@ -43,13 +43,19 @@ impl CockpitApp {
                 ))
                 .font(FONT_MONO_BOLD)
                 .size(11)
-                .color(p.foreground),
+                .color(p.foreground)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
                 signal_badge(p, status_tone, status_label.to_owned()),
-                horizontal_space(),
-                button(text("OPEN MERGE QUEUE ->").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 11])
-                    .on_press(Message::SelectTab(CockpitTab::MergeQueue)),
+                button(
+                    text("OPEN MERGE QUEUE ->")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 11])
+                .on_press(Message::SelectTab(CockpitTab::MergeQueue)),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -59,12 +65,18 @@ impl CockpitApp {
                 text("MERGE TRAIN: unavailable (older server or endpoint 404)")
                     .font(FONT_MONO)
                     .size(11)
-                    .color(p.muted_foreground),
-                horizontal_space(),
-                button(text("OPEN MERGE QUEUE ->").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 11])
-                    .on_press(Message::SelectTab(CockpitTab::MergeQueue)),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+                button(
+                    text("OPEN MERGE QUEUE ->")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 11])
+                .on_press(Message::SelectTab(CockpitTab::MergeQueue)),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -126,35 +138,47 @@ impl CockpitApp {
                 format!("LATTICE ({})", counts.lattice),
             ),
         ];
-        let mut action_row = row![].spacing(6).align_y(Alignment::Center);
+        let mut status_row = row![].spacing(6).align_y(Alignment::Center);
         for (filter_kind, label) in status_pills {
             let active = self.work_status_filter == filter_kind;
-            action_row = action_row.push(
-                button(text(label).font(FONT_MONO_BOLD).size(10))
-                    .style(theme::action_button_style(p, active))
-                    .padding([5, 9])
-                    .on_press(Message::SetWorkStatusFilter(filter_kind)),
+            status_row = status_row.push(
+                button(
+                    text(label)
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([5, 9])
+                .on_press(Message::SetWorkStatusFilter(filter_kind)),
             );
         }
         if counts.truncated {
-            action_row =
-                action_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+            status_row =
+                status_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
         }
-        action_row = action_row.push(horizontal_space());
+
+        let mut right_actions = row![].spacing(6).align_y(Alignment::Center);
         if self.modules.is_enabled(CockpitTab::Cairn) {
-            action_row = action_row.push(
-                button(text("MANAGE PROJECTS").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 10])
-                    .on_press(Message::SelectTab(CockpitTab::Cairn)),
+            right_actions = right_actions.push(
+                button(
+                    text("MANAGE PROJECTS")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::SelectTab(CockpitTab::Cairn)),
             );
         }
-        action_row = action_row
+        right_actions = right_actions
             .push(
                 button(
                     text(self.work_sort_mode.label())
                         .font(FONT_MONO_BOLD)
-                        .size(10),
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 10])
@@ -168,7 +192,8 @@ impl CockpitApp {
                         "+ ADMIT WORK"
                     })
                     .font(FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, !self.work_show_admit_form))
                 .padding([5, 11])
@@ -179,12 +204,18 @@ impl CockpitApp {
                 ),
             );
 
+        let action_row = row![chip_strip(p, status_row), right_actions]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
         // Action Bar row 2: Repo quick-filter chips (ALL REPOS + top 6).
         let mut repo_chips = row![
             button(
                 text(format!("ALL REPOS ({})", self.snapshot.work.len()))
                     .font(FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(
                 p,
@@ -202,7 +233,8 @@ impl CockpitApp {
                 button(
                     text(format!("{short_repo} ({count})"))
                         .font(FONT_MONO)
-                        .size(10),
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, active))
                 .padding([4, 8])
@@ -223,32 +255,34 @@ impl CockpitApp {
         let mut rows = column![
             panel_header(p, "QUEUED WORK ITEMS", header_subtitle),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
-            container(column![action_row, repo_chips].spacing(8))
+            container(column![action_row, chip_strip(p, repo_chips)].spacing(8))
                 .padding([9, 16])
                 .width(Length::Fill),
         ];
 
         if let Some(fairness) = &self.snapshot.fairness {
             let strip = summarize_fairness_strip(fairness);
-            let mut fair_row = row![
-                text("FAIR-SHARE")
-                    .font(FONT_MONO_BOLD)
-                    .size(10)
-                    .color(p.muted_foreground),
-                signal_badge(p, SignalTone::Info, strip.total_label),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-
-            if strip.tenant_pills.is_empty() {
-                fair_row = fair_row.push(
+            let fair_body: Element<'_, Message> = if strip.tenant_pills.is_empty() {
+                row![
+                    text("FAIR-SHARE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
+                    signal_badge(p, SignalTone::Info, strip.total_label),
                     text("No active tenant allocations")
                         .font(FONT_MONO)
                         .size(10)
-                        .color(p.muted_foreground),
-                );
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
             } else {
-                for pill in strip.tenant_pills.into_iter().take(6) {
+                let mut pills_row = row![].spacing(6).align_y(Alignment::Center);
+                for pill in strip.tenant_pills {
                     let label = match pill.gpu_label {
                         Some(gpu) => format!(
                             "{} {} · {}% · {gpu} · Q{}",
@@ -259,14 +293,27 @@ impl CockpitApp {
                             pill.tenant, pill.slots_label, pill.share_pct, pill.queued
                         ),
                     };
-                    fair_row = fair_row.push(signal_badge(p, pill.tone, label));
+                    pills_row = pills_row.push(signal_badge(p, pill.tone, label));
                 }
-            }
+                row![
+                    text("FAIR-SHARE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
+                    signal_badge(p, SignalTone::Info, strip.total_label),
+                    chip_strip(p, pills_row),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+            };
 
             rows = rows
                 .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
                 .push(
-                    container(fair_row)
+                    container(fair_body)
                         .padding([7, 16])
                         .width(Length::Fill)
                         .style(theme::table_head_style(p)),
@@ -317,7 +364,8 @@ impl CockpitApp {
                         button(
                             text(if form.interactive { "FLEET" } else { "LATTICE" })
                                 .font(FONT_MONO_BOLD)
-                                .size(10),
+                                .size(10)
+                                .wrapping(text::Wrapping::None),
                         )
                         .style(theme::action_button_style(p, form.interactive))
                         .padding([6, 10])
@@ -344,12 +392,15 @@ impl CockpitApp {
                         .padding([6, 9])
                         .size(12)
                         .width(Length::FillPortion(2)),
-                        button(text("ADMIT").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::primary_button_style(p))
-                            .padding([6, 14])
-                            .on_press_maybe(
-                                perms.can_mutate_work.then_some(Message::SubmitWorkAdmit),
-                            ),
+                        button(
+                            text("ADMIT")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::primary_button_style(p))
+                        .padding([6, 14])
+                        .on_press_maybe(perms.can_mutate_work.then_some(Message::SubmitWorkAdmit),),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -449,7 +500,8 @@ impl CockpitApp {
                 button(
                     text(if is_inspected { "CLOSE" } else { "INSPECT" })
                         .font(FONT_MONO_BOLD)
-                        .size(10),
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, is_inspected))
                 .padding([4, 8])
@@ -462,57 +514,77 @@ impl CockpitApp {
             if has_id {
                 if status == "LAT" {
                     quick_actions = quick_actions.push(
-                        button(text("→ FLEET").font(FONT_MONO_BOLD).size(10))
-                            .style(theme::secondary_button_style(p))
-                            .padding([4, 8])
-                            .on_press_maybe(perms.can_mutate_work.then(|| {
-                                Message::RequestMutation(PendingMutation::PromoteWorkFleet {
-                                    work_id: work_id.clone(),
-                                    title: w.title.clone(),
-                                    interactive: true,
-                                })
-                            })),
+                        button(
+                            text("→ FLEET")
+                                .font(FONT_MONO_BOLD)
+                                .size(10)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 8])
+                        .on_press_maybe(perms.can_mutate_work.then(|| {
+                            Message::RequestMutation(PendingMutation::PromoteWorkFleet {
+                                work_id: work_id.clone(),
+                                title: w.title.clone(),
+                                interactive: true,
+                            })
+                        })),
                     );
                 } else if status == "EXH" {
                     quick_actions = quick_actions.push(
-                        button(text("+2 RETRY").font(FONT_MONO_BOLD).size(10))
-                            .style(theme::secondary_button_style(p))
-                            .padding([4, 8])
-                            .on_press_maybe(perms.can_mutate_work.then(|| {
-                                Message::RequestMutation(PendingMutation::ResetWorkBudget {
-                                    work_id: work_id.clone(),
-                                    title: w.title.clone(),
-                                    add_attempts: 2,
-                                })
-                            })),
+                        button(
+                            text("+2 RETRY")
+                                .font(FONT_MONO_BOLD)
+                                .size(10)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 8])
+                        .on_press_maybe(perms.can_mutate_work.then(|| {
+                            Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                                work_id: work_id.clone(),
+                                title: w.title.clone(),
+                                add_attempts: 2,
+                            })
+                        })),
                     );
                 }
                 if w.priority < 90 {
                     quick_actions = quick_actions.push(
-                        button(text("BOOST").font(FONT_MONO_BOLD).size(10))
-                            .style(theme::secondary_button_style(p))
-                            .padding([4, 8])
-                            .on_press_maybe(perms.can_mutate_work.then(|| {
-                                Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                                    work_id: work_id.clone(),
-                                    title: w.title.clone(),
-                                    priority: 90,
-                                    expected_rv,
-                                })
-                            })),
+                        button(
+                            text("BOOST")
+                                .font(FONT_MONO_BOLD)
+                                .size(10)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 8])
+                        .on_press_maybe(perms.can_mutate_work.then(|| {
+                            Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                                work_id: work_id.clone(),
+                                title: w.title.clone(),
+                                priority: 90,
+                                expected_rv,
+                            })
+                        })),
                     );
                 }
                 quick_actions = quick_actions.push(
-                    button(text("CANCEL").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::danger_button_style(p))
-                        .padding([4, 8])
-                        .on_press_maybe(perms.can_mutate_work.then(|| {
-                            Message::RequestMutation(PendingMutation::CancelWork {
-                                work_id: work_id.clone(),
-                                title: w.title.clone(),
-                                reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
-                            })
-                        })),
+                    button(
+                        text("CANCEL")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([4, 8])
+                    .on_press_maybe(perms.can_mutate_work.then(|| {
+                        Message::RequestMutation(PendingMutation::CancelWork {
+                            work_id: work_id.clone(),
+                            title: w.title.clone(),
+                            reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                        })
+                    })),
                 );
             }
 
@@ -699,50 +771,70 @@ impl CockpitApp {
             let p_minus_10 = w.priority.saturating_sub(10).max(1);
             let p_plus_10 = w.priority.saturating_add(10).min(MAX_WORK_PRIORITY);
             let next_interactive = !w.interactive;
-            let controls = row![
-                button(text("P-10").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            priority: p_minus_10,
-                            expected_rv,
-                        })
-                    })),
-                button(text("P+10").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            priority: p_plus_10,
-                            expected_rv,
-                        })
-                    })),
-                button(text("BOOST P90").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::primary_button_style(p))
-                    .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            priority: 90,
-                            expected_rv,
-                        })
-                    })),
-                button(text("+2 RETRY").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ResetWorkBudget {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            add_attempts: 2,
-                        })
-                    })),
+            let left_controls = row![
+                button(
+                    text("P-10")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 9])
+                .on_press_maybe(perms.can_mutate_work.then(|| {
+                    Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        priority: p_minus_10,
+                        expected_rv,
+                    })
+                })),
+                button(
+                    text("P+10")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 9])
+                .on_press_maybe(perms.can_mutate_work.then(|| {
+                    Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        priority: p_plus_10,
+                        expected_rv,
+                    })
+                })),
+                button(
+                    text("BOOST P90")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::primary_button_style(p))
+                .padding([5, 9])
+                .on_press_maybe(perms.can_mutate_work.then(|| {
+                    Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        priority: 90,
+                        expected_rv,
+                    })
+                })),
+                button(
+                    text("+2 RETRY")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 9])
+                .on_press_maybe(perms.can_mutate_work.then(|| {
+                    Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        add_attempts: 2,
+                    })
+                })),
                 button(
                     text(if next_interactive {
                         "→ FLEET"
@@ -750,7 +842,8 @@ impl CockpitApp {
                         "→ LATTICE"
                     })
                     .font(FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 9])
@@ -761,20 +854,31 @@ impl CockpitApp {
                         interactive: next_interactive,
                     })
                 })),
-                horizontal_space(),
-                button(text("CANCEL WORK").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::danger_button_style(p))
-                    .padding([5, 10])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::CancelWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
-                        })
-                    })),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
+
+            let controls = row![
+                chip_strip(p, left_controls),
+                button(
+                    text("CANCEL WORK")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::danger_button_style(p))
+                .padding([5, 10])
+                .on_press_maybe(perms.can_mutate_work.then(|| {
+                    Message::RequestMutation(PendingMutation::CancelWork {
+                        work_id: work_id.to_owned(),
+                        title: w.title.clone(),
+                        reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                    })
+                })),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
             drawer = drawer.push(Space::with_height(4)).push(controls);
         }
 
@@ -874,7 +978,8 @@ impl CockpitApp {
                     text(detail)
                         .font(FONT_MONO)
                         .size(11)
-                        .color(p.muted_foreground),
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -885,30 +990,40 @@ impl CockpitApp {
             if is_pending {
                 appr_row = appr_row
                     .push(
-                        button(text("APPROVE").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::primary_button_style(p))
-                            .padding([5, 10])
-                            .on_press(Message::RequestMutation(
-                                PendingMutation::DecidePrApproval {
-                                    approval_id: appr.approval_id.clone(),
-                                    expected_candidate_id: appr.candidate_id.clone(),
-                                    approve: true,
-                                    reason: Some("approved via kiln-cockpit-gui".to_owned()),
-                                },
-                            )),
+                        button(
+                            text("APPROVE")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::primary_button_style(p))
+                        .padding([5, 10])
+                        .on_press(Message::RequestMutation(
+                            PendingMutation::DecidePrApproval {
+                                approval_id: appr.approval_id.clone(),
+                                expected_candidate_id: appr.candidate_id.clone(),
+                                approve: true,
+                                reason: Some("approved via kiln-cockpit-gui".to_owned()),
+                            },
+                        )),
                     )
                     .push(
-                        button(text("REJECT").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::danger_button_style(p))
-                            .padding([5, 10])
-                            .on_press(Message::RequestMutation(
-                                PendingMutation::DecidePrApproval {
-                                    approval_id: appr.approval_id.clone(),
-                                    expected_candidate_id: appr.candidate_id.clone(),
-                                    approve: false,
-                                    reason: Some("rejected via kiln-cockpit-gui".to_owned()),
-                                },
-                            )),
+                        button(
+                            text("REJECT")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::danger_button_style(p))
+                        .padding([5, 10])
+                        .on_press(Message::RequestMutation(
+                            PendingMutation::DecidePrApproval {
+                                approval_id: appr.approval_id.clone(),
+                                expected_candidate_id: appr.candidate_id.clone(),
+                                approve: false,
+                                reason: Some("rejected via kiln-cockpit-gui".to_owned()),
+                            },
+                        )),
                     );
             }
 

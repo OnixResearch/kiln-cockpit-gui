@@ -16,7 +16,9 @@ use crate::core::{
     slurm_mutation_allowed,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, meter_block, panel_header, signal_badge};
+use crate::views::{
+    FONT_MONO, FONT_MONO_BOLD, chip_strip, meter_block, panel_header, signal_badge,
+};
 use crate::{CockpitApp, Message, live_scale_observation};
 
 impl CockpitApp {
@@ -97,7 +99,8 @@ impl CockpitApp {
                     button(
                         text(if is_cordoned { "UNCORDON" } else { "CORDON" })
                             .font(FONT_MONO_BOLD)
-                            .size(11),
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
                     )
                     .style(theme::action_button_style(p, is_cordoned))
                     .padding([5, 11])
@@ -113,7 +116,8 @@ impl CockpitApp {
                     button(
                         text(if m.draining { "UNDRAIN" } else { "DRAIN" })
                             .font(FONT_MONO_BOLD)
-                            .size(11),
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
                     )
                     .style(theme::action_button_style(p, m.draining))
                     .padding([5, 11])
@@ -175,29 +179,34 @@ impl CockpitApp {
             let mut item = column![header, meta_row].spacing(8);
 
             if !m.conditions.is_empty() || m.drift_detail.is_some() {
-                let mut cond_row = row![
-                    text("CONDITIONS")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .color(p.muted_foreground),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center);
+                let mut cond_chips = row![].spacing(6).align_y(Alignment::Center);
                 for cond in &m.conditions {
-                    cond_row = cond_row.push(signal_badge(
+                    cond_chips = cond_chips.push(signal_badge(
                         p,
                         condition_signal_tone(cond),
                         format_condition_badge_label(cond),
                     ));
                 }
                 if let Some(detail) = &m.drift_detail {
-                    cond_row = cond_row.push(
+                    cond_chips = cond_chips.push(
                         text(detail)
                             .font(FONT_MONO)
                             .size(11)
-                            .color(p.muted_foreground),
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None),
                     );
                 }
+                let cond_row = row![
+                    text("CONDITIONS")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
+                    chip_strip(p, cond_chips),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
                 item = item.push(cond_row);
 
                 let cond_summary = format_machine_conditions_summary(&m.conditions);
@@ -292,17 +301,10 @@ impl CockpitApp {
             .as_ref()
             .is_some_and(|lp| lp.auto_remediate);
 
-        let mut policy_status = row![
-            text("LIVE POLICY")
-                .font(FONT_MONO_BOLD)
-                .size(11)
-                .color(p.muted_foreground),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let mut policy_chips = row![].spacing(8).align_y(Alignment::Center);
 
         if let Some(lp) = &self.live_policy {
-            policy_status = policy_status
+            policy_chips = policy_chips
                 .push(signal_badge(
                     p,
                     SignalTone::Info,
@@ -335,19 +337,31 @@ impl CockpitApp {
                     },
                 ));
             if !lp.machine_slot_overrides.is_empty() {
-                policy_status = policy_status.push(signal_badge(
+                policy_chips = policy_chips.push(signal_badge(
                     p,
                     SignalTone::Warning,
                     format!("OVERRIDES:{}", lp.machine_slot_overrides.len()),
                 ));
             }
         } else {
-            policy_status = policy_status.push(signal_badge(
+            policy_chips = policy_chips.push(signal_badge(
                 p,
                 SignalTone::Queued,
                 "UNSYNCED (CLICK RELOAD DISK)".to_owned(),
             ));
         }
+
+        let policy_status = row![
+            text("LIVE POLICY")
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+            chip_strip(p, policy_chips),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         let policy_actions = row![
             button(
@@ -357,7 +371,8 @@ impl CockpitApp {
                     "RECONCILE: OFF"
                 })
                 .font(FONT_MONO_BOLD)
-                .size(10),
+                .size(10)
+                .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(p, auto_reconcile))
             .padding([5, 10])
@@ -374,7 +389,8 @@ impl CockpitApp {
                     "REMEDIATE: OFF"
                 })
                 .font(FONT_MONO_BOLD)
-                .size(10),
+                .size(10)
+                .wrapping(text::Wrapping::None),
             )
             .style(theme::action_button_style(p, auto_remediate))
             .padding([5, 10])
@@ -384,22 +400,27 @@ impl CockpitApp {
                 auto_remediate: Some(!auto_remediate),
                 reload_from_disk: false,
             })),
-            button(text("RELOAD DISK").font(FONT_MONO_BOLD).size(10))
-                .style(theme::primary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
-                    machine_slot: None,
-                    autonomous_reconcile: None,
-                    auto_remediate: None,
-                    reload_from_disk: true,
-                })),
+            button(
+                text("RELOAD DISK")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
+                machine_slot: None,
+                autonomous_reconcile: None,
+                auto_remediate: None,
+                reload_from_disk: true,
+            })),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         panel = panel
             .push(
-                container(column![policy_status, policy_actions].spacing(8))
+                container(column![policy_status, chip_strip(p, policy_actions)].spacing(8))
                     .padding([10, 16])
                     .width(Length::Fill),
             )
@@ -408,27 +429,32 @@ impl CockpitApp {
         let (queue_depth, active_workers, idle_workers, pressure_permille) =
             live_scale_observation(&self.snapshot);
         let selected_provider_wire = compute_provider_wire_str(self.compute_scale_provider);
-        let mut provider_row = row![
-            text("PROVIDER")
-                .font(FONT_MONO_BOLD)
-                .size(10)
-                .color(p.muted_foreground),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mut provider_chips = row![].spacing(6).align_y(Alignment::Center);
         for kind in COMPUTE_SCALE_PROVIDERS {
             let active = self.compute_scale_provider == kind;
-            provider_row = provider_row.push(
+            provider_chips = provider_chips.push(
                 button(
                     text(compute_provider_label(kind))
                         .font(FONT_MONO_BOLD)
-                        .size(10),
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                 )
                 .style(theme::action_button_style(p, active))
                 .padding([3, 8])
                 .on_press(Message::SelectComputeScaleProvider(kind)),
             );
         }
+        let provider_row = row![
+            text("PROVIDER")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+            chip_strip(p, provider_chips),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         let mut scale_info = row![
             text("COMPUTE SCALE")
@@ -482,25 +508,35 @@ impl CockpitApp {
 
         let scale_row = row![
             scale_info,
-            button(text("SCALE PLAN").font(FONT_MONO_BOLD).size(10))
-                .style(theme::secondary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::PlanComputeScale),
-            button(text("SCALE APPLY").font(FONT_MONO_BOLD).size(10))
-                .style(theme::primary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::RequestMutation(
-                    PendingMutation::ApplyComputeScale {
-                        pool_id: DEFAULT_AUTOSCALE_POOL_ID.to_owned(),
-                        provider: selected_provider_wire.to_owned(),
-                        min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
-                        max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
-                        queue_depth,
-                        active_workers,
-                        idle_workers,
-                        pressure_permille,
-                    },
-                )),
+            button(
+                text("SCALE PLAN")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::PlanComputeScale),
+            button(
+                text("SCALE APPLY")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::RequestMutation(
+                PendingMutation::ApplyComputeScale {
+                    pool_id: DEFAULT_AUTOSCALE_POOL_ID.to_owned(),
+                    provider: selected_provider_wire.to_owned(),
+                    min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
+                    max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
+                    queue_depth,
+                    active_workers,
+                    idle_workers,
+                    pressure_permille,
+                },
+            )),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -635,7 +671,7 @@ impl CockpitApp {
                             .font(FONT_MONO_BOLD)
                             .size(10)
                             .color(p.muted_foreground),
-                        cards_row,
+                        chip_strip(p, cards_row),
                     ]
                     .spacing(6),
                 )
@@ -693,16 +729,21 @@ impl CockpitApp {
                 .align_y(Alignment::Center);
 
                 job_row = job_row.push(
-                    button(text("CANCEL").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::danger_button_style(p))
-                        .padding([4, 9])
-                        .on_press_maybe((can_mutate && slurm_enabled).then(|| {
-                            Message::RequestMutation(PendingMutation::CancelSlurmJob {
-                                job_id: job.correlation_id.clone(),
-                                external_ref: job.external_ref.clone(),
-                                reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
-                            })
-                        })),
+                    button(
+                        text("CANCEL")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([4, 9])
+                    .on_press_maybe((can_mutate && slurm_enabled).then(|| {
+                        Message::RequestMutation(PendingMutation::CancelSlurmJob {
+                            job_id: job.correlation_id.clone(),
+                            external_ref: job.external_ref.clone(),
+                            reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
+                        })
+                    })),
                 );
                 jobs_col = jobs_col.push(job_row);
             }
@@ -786,10 +827,15 @@ impl CockpitApp {
                     .padding([5, 8])
                     .size(11)
                     .width(Length::Fill),
-                button(text("SUBMIT BATCH JOB").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::primary_button_style(p))
-                    .padding([5, 11])
-                    .on_press_maybe(submit_enabled.then_some(Message::SubmitSlurmJobForm)),
+                button(
+                    text("SUBMIT BATCH JOB")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::primary_button_style(p))
+                .padding([5, 11])
+                .on_press_maybe(submit_enabled.then_some(Message::SubmitSlurmJobForm)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -1001,23 +1047,33 @@ impl CockpitApp {
         );
         let remediation_row = row![
             remediation_info,
-            button(text("PREVIEW").font(FONT_MONO_BOLD).size(10))
-                .style(theme::secondary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::PreviewRemediation),
-            button(text("APPLY REMEDIATION").font(FONT_MONO_BOLD).size(10))
-                .style(theme::primary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::RequestMutation(
-                    PendingMutation::ApplyRemediation {
-                        repository: "onixresearch/kiln".to_owned(),
-                        branch: "main".to_owned(),
-                        revision: "HEAD".to_owned(),
-                        candidate_id: "cockpit-live-remediate".to_owned(),
-                        gate_name: "cargo-test".to_owned(),
-                        error_summary: remediation_error_summary,
-                    },
-                )),
+            button(
+                text("PREVIEW")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::PreviewRemediation),
+            button(
+                text("APPLY REMEDIATION")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::RequestMutation(
+                PendingMutation::ApplyRemediation {
+                    repository: "onixresearch/kiln".to_owned(),
+                    branch: "main".to_owned(),
+                    revision: "HEAD".to_owned(),
+                    candidate_id: "cockpit-live-remediate".to_owned(),
+                    gate_name: "cargo-test".to_owned(),
+                    error_summary: remediation_error_summary,
+                },
+            )),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1134,7 +1190,8 @@ impl CockpitApp {
                             button(
                                 text(format!("FORCE CLEAR {key}"))
                                     .font(FONT_MONO_BOLD)
-                                    .size(10),
+                                    .size(10)
+                                    .wrapping(text::Wrapping::None),
                             )
                             .style(theme::danger_button_style(p))
                             .padding([4, 9])
@@ -1147,7 +1204,7 @@ impl CockpitApp {
                             )),
                         );
                     }
-                    row_col = row_col.push(actions_row);
+                    row_col = row_col.push(chip_strip(p, actions_row));
                 }
                 panel = panel.push(container(row_col).padding([10, 16]).width(Length::Fill));
             }

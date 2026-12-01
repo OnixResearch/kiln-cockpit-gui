@@ -15,7 +15,8 @@ pub mod work;
 
 use iced::font::{Family, Style as FontStyle, Weight};
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, progress_bar, row, text,
+    Row, button, column, container, horizontal_rule, horizontal_space, progress_bar, row,
+    scrollable, text,
 };
 use iced::{Alignment, Color, Element, Font, Length};
 
@@ -84,21 +85,32 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
             text("COCKPIT MODULES")
                 .font(FONT_MONO_BOLD)
                 .size(11)
-                .color(p.foreground),
+                .color(p.foreground)
+                .wrapping(text::Wrapping::None),
             signal_badge(
                 p,
                 SignalTone::Info,
                 format!("{enabled_count}/{} ENABLED", COCKPIT_MODULES.len()),
             ),
             horizontal_space(),
-            button(text("RESET DEFAULTS").font(FONT_MONO_BOLD).size(10))
-                .style(theme::secondary_button_style(p))
-                .padding([4, 10])
-                .on_press(Message::ResetModulesDefault),
-            button(text("×").font(FONT_MONO_BOLD).size(11))
-                .style(theme::ghost_button_style(p))
-                .padding([3, 8])
-                .on_press(Message::ToggleModulesDrawer),
+            button(
+                text("RESET DEFAULTS")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([4, 10])
+            .on_press(Message::ResetModulesDefault),
+            button(
+                text("×")
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::ghost_button_style(p))
+            .padding([3, 8])
+            .on_press(Message::ToggleModulesDrawer),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -141,7 +153,8 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
                         p.primary
                     } else {
                         p.muted_foreground
-                    }),
+                    })
+                    .wrapping(text::Wrapping::None),
                 text(display_name)
                     .font(if enabled { FONT_MONO_BOLD } else { FONT_MONO })
                     .size(11)
@@ -149,7 +162,8 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
                         p.foreground
                     } else {
                         p.muted_foreground
-                    }),
+                    })
+                    .wrapping(text::Wrapping::None),
                 horizontal_space(),
                 text(state_text)
                     .font(FONT_MONO_BOLD)
@@ -158,7 +172,8 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
                         p.success
                     } else {
                         p.muted_foreground
-                    }),
+                    })
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -207,7 +222,8 @@ pub(crate) fn panel_header<'a, M: 'a>(
             text(title)
                 .font(FONT_MONO_BOLD)
                 .size(11)
-                .color(p.foreground),
+                .color(p.foreground)
+                .wrapping(text::Wrapping::None),
             horizontal_space(),
             text(subtitle)
                 .font(FONT_MONO)
@@ -234,13 +250,19 @@ pub(crate) fn metric_cell<'a, M: 'a>(
             text(label)
                 .font(FONT_MONO)
                 .size(10)
-                .color(p.muted_foreground),
-            text(value).font(FONT_MONO_BOLD).size(18).color(value_color),
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+            text(value)
+                .font(FONT_MONO_BOLD)
+                .size(16)
+                .color(value_color)
+                .wrapping(text::Wrapping::None),
         ]
         .spacing(4),
     )
-    .padding([9, 14])
+    .padding([9, 12])
     .width(Length::FillPortion(1))
+    .clip(true)
     .into()
 }
 
@@ -250,9 +272,33 @@ pub(crate) fn signal_badge<'a, M: 'a>(
     label: String,
 ) -> Element<'a, M> {
     let (fg, _bg) = p.signal(tone);
-    container(text(label).font(FONT_MONO_BOLD).size(10).color(fg))
-        .padding([3, 7])
-        .style(theme::signal_badge_style(p, tone))
+    container(
+        text(label)
+            .font(FONT_MONO_BOLD)
+            .size(10)
+            .color(fg)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([3, 7])
+    .style(theme::signal_badge_style(p, tone))
+    .into()
+}
+
+/// Wrap a variable-length horizontal strip of pills, chips, or toolbar buttons in a sleek
+/// horizontal scrollable so items never collapse into 1-char-wide vertical columns or clip
+/// past the right edge of narrow viewports.
+///
+/// Callers must pass a `Row` containing only shrink-width children (never `horizontal_space()`).
+pub(crate) fn chip_strip<'a, M: 'a>(p: KilnPalette, row_content: Row<'a, M>) -> Element<'a, M> {
+    scrollable(row_content.width(Length::Shrink))
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .spacing(2),
+        ))
+        .style(theme::chip_strip_scrollable_style(p))
+        .width(Length::Fill)
         .into()
 }
 

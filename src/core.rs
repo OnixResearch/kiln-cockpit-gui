@@ -27,11 +27,12 @@ use kiln_fleet_core::wire_types::{
     MergeTrainSkippedPrPreviewDto, MergeTrainStatusDto, PaneControlAcquireRequest,
     PaneControlReleaseRequest, PaneControlStateDto, PaneHandle, PresenceEntryDto,
     PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode, ProjectRecordDto,
-    ProjectRemoveRequest, ProjectSource, RenewSessionRequest, RenewSessionResponse, RepoSlug,
-    SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto, SlurmSubmitRequest,
-    WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane, WorkAdmitRequest,
-    WorkCancelRequest, WorkPriority, WorkPriorityRequest, WorkPromoteFleetRequest,
-    WorkResetBudgetRequest,
+    ProjectRemoveRequest, ProjectSource, ProjectsSyncCairnsRequest, ProjectsSyncCairnsResponse,
+    RenewSessionRequest, RenewSessionResponse, RepoSlug, SlurmCairnDagLaunchRequest,
+    SlurmCairnDagLaunchResponse, SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto,
+    SlurmSubmitRequest, WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane,
+    WorkAdmitRequest, WorkCancelRequest, WorkPriority, WorkPriorityRequest,
+    WorkPromoteFleetRequest, WorkResetBudgetRequest,
 };
 use kiln_ui_core::fleet_snapshot;
 use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
@@ -184,6 +185,18 @@ pub const MAX_PROJECT_SLUG_CHARS: usize = 64;
 pub const MAX_PROJECT_CHECKOUT_BYTES: usize = 512;
 /// Maximum number of top repository filter chips rendered in View 5 Cairn Lifecycle.
 pub const MAX_TOP_CAIRN_REPOS: usize = 6;
+/// Supported coding-agent backends selectable in the View 5 Slurm Cairn DAG launcher.
+pub const SLURM_CAIRN_DAG_AGENTS: [&str; 4] = ["omp", "claude", "codex", "agy"];
+/// Default Slurm partitions selectable in the View 5 Slurm Cairn DAG launcher.
+pub const SLURM_CAIRN_DAG_PARTITIONS: [&str; 2] = ["batch", "compute"];
+/// Default coding-agent backend pre-selected in [`SlurmCairnDagForm`].
+pub const DEFAULT_SLURM_CAIRN_DAG_AGENT: &str = "omp";
+/// Default Slurm partition pre-selected in [`SlurmCairnDagForm`].
+pub const DEFAULT_SLURM_CAIRN_DAG_PARTITION: &str = "batch";
+/// Default CPU cores pre-filled in [`SlurmCairnDagForm`].
+pub const DEFAULT_SLURM_CAIRN_DAG_CPUS: u32 = 4;
+/// Hard upper bound on CPU cores requested per node in [`SlurmCairnDagForm`].
+pub const MAX_SLURM_CAIRN_DAG_CPUS: u32 = 128;
 
 const _: () = {
     assert!(DEFAULT_WORK_PRIORITY >= WorkPriority::MIN as u64);
@@ -202,6 +215,8 @@ const _: () = {
     assert!(DEFAULT_SLURM_CPUS >= 1);
     assert!(DEFAULT_SLURM_MEM_MB >= MIN_SLURM_MEM_MB);
     assert!(DEFAULT_SLURM_TIME_MIN >= 1);
+    assert!(DEFAULT_SLURM_CAIRN_DAG_CPUS >= 1);
+    assert!(DEFAULT_SLURM_CAIRN_DAG_CPUS <= MAX_SLURM_CAIRN_DAG_CPUS);
 };
 
 /// Active section / view inside the Kiln Steering Cockpit.
@@ -1688,6 +1703,32 @@ impl Default for SlurmSubmitForm {
     }
 }
 
+/// Editable form state and last wave receipt for the View 5 `SLURM AGENT DAG` launcher.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlurmCairnDagForm {
+    pub repository: String,
+    pub root_change_id: Option<String>,
+    pub agent_kind: String,
+    pub partition: String,
+    pub cpus: String,
+    pub dry_run: bool,
+    pub last_wave: Option<SlurmCairnDagLaunchResponse>,
+}
+
+impl Default for SlurmCairnDagForm {
+    fn default() -> Self {
+        Self {
+            repository: String::new(),
+            root_change_id: None,
+            agent_kind: DEFAULT_SLURM_CAIRN_DAG_AGENT.to_owned(),
+            partition: DEFAULT_SLURM_CAIRN_DAG_PARTITION.to_owned(),
+            cpus: DEFAULT_SLURM_CAIRN_DAG_CPUS.to_string(),
+            dry_run: false,
+            last_wave: None,
+        }
+    }
+}
+
 /// Editable form state for the inline View 2 `+ CONNECT HC` per-user registration form.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HcConnectionRegisterForm {
@@ -1984,6 +2025,9 @@ pub enum PendingMutation {
     },
     SubmitSlurmJob {
         request: SlurmSubmitRequest,
+    },
+    LaunchSlurmCairnDag {
+        request: SlurmCairnDagLaunchRequest,
     },
     CancelSlurmJob {
         job_id: String,
@@ -2324,6 +2368,22 @@ impl PendingMutation {
                     request.memory_mb,
                     request.gpus,
                     request.time_limit_minutes,
+                )
+            }
+            Self::LaunchSlurmCairnDag { request } => {
+                let root = request.root_change_id.as_deref().unwrap_or("ALL READY");
+                let agent = request
+                    .agent_kind
+                    .as_deref()
+                    .unwrap_or(DEFAULT_SLURM_CAIRN_DAG_AGENT);
+                let partition = request
+                    .partition
+                    .as_deref()
+                    .unwrap_or(DEFAULT_SLURM_CAIRN_DAG_PARTITION);
+                let cpus = request.cpus.unwrap_or(DEFAULT_SLURM_CAIRN_DAG_CPUS);
+                format!(
+                    "LAUNCH SLURM AGENT DAG on '{}' (root={root}, agent={agent}, partition={partition}, {cpus} CPU)?",
+                    request.repository,
                 )
             }
             Self::CancelSlurmJob {
@@ -10083,6 +10143,10 @@ pub fn build_slurm_submit_request(
         tenant: None,
         job_label: None,
         expected_rv,
+        depends_on_job_ids: Vec::new(),
+        working_dir: None,
+        repository: None,
+        change_id: None,
     })
 }
 
@@ -10159,6 +10223,193 @@ pub fn format_slurm_max_time(max_time_minutes: Option<u32>) -> String {
 #[must_use]
 pub const fn slurm_mutation_allowed(perms: CallerPermissions) -> bool {
     perms.can_mutate_work || perms.is_admin
+}
+
+/// Build a validated [`ProjectsSyncCairnsRequest`] for `POST /v1/projects/sync-cairns`.
+pub fn build_projects_sync_cairns_request(
+    repository: Option<&str>,
+    include_incomplete: bool,
+) -> Result<ProjectsSyncCairnsRequest, String> {
+    let repo = match repository.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_repo_slug(raw)?.into_inner()),
+        None => None,
+    };
+    Ok(ProjectsSyncCairnsRequest {
+        repository: repo,
+        include_incomplete,
+    })
+}
+
+/// Parse `POST /v1/projects/sync-cairns` JSON into [`ProjectsSyncCairnsResponse`].
+#[must_use]
+pub fn parse_projects_sync_cairns_response_json(
+    value: &Value,
+) -> Option<ProjectsSyncCairnsResponse> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value::<ProjectsSyncCairnsResponse>(value.clone()).ok()
+}
+
+/// Format the operator notice banner for a completed Cairn auto-import sync.
+#[must_use]
+pub fn format_projects_sync_cairns_notice(resp: &ProjectsSyncCairnsResponse) -> String {
+    if resp.total_failed > 0 {
+        format!(
+            "Synced Cairns: +{} imported, {} skipped, {} failed",
+            resp.total_imported, resp.total_skipped, resp.total_failed
+        )
+    } else {
+        format!(
+            "Synced Cairns: +{} imported, {} skipped",
+            resp.total_imported, resp.total_skipped
+        )
+    }
+}
+
+/// Parse `POST /v1/slurm/cairn-dag/launch` JSON into [`SlurmCairnDagLaunchResponse`].
+#[must_use]
+pub fn parse_slurm_cairn_dag_launch_response_json(
+    value: &Value,
+) -> Option<SlurmCairnDagLaunchResponse> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value::<SlurmCairnDagLaunchResponse>(value.clone()).ok()
+}
+
+/// Format the operator notice banner for a Slurm Cairn DAG preview or launch wave.
+#[must_use]
+pub fn format_slurm_cairn_dag_launch_notice(resp: &SlurmCairnDagLaunchResponse) -> String {
+    if resp.dry_run {
+        format!(
+            "Slurm DAG dry-run {} on {} ({}/{}): {} planned, {} skipped",
+            resp.wave_id,
+            resp.repository,
+            resp.agent_kind,
+            resp.partition,
+            resp.submitted_count,
+            resp.skipped_count
+        )
+    } else {
+        format!(
+            "Launched Slurm DAG {} on {} ({}/{}): {} submitted, {} skipped",
+            resp.wave_id,
+            resp.repository,
+            resp.agent_kind,
+            resp.partition,
+            resp.submitted_count,
+            resp.skipped_count
+        )
+    }
+}
+
+/// Validate [`SlurmCairnDagForm`] inputs and build a typed [`SlurmCairnDagLaunchRequest`].
+pub fn build_slurm_cairn_dag_launch_request(
+    form: &SlurmCairnDagForm,
+) -> Result<SlurmCairnDagLaunchRequest, String> {
+    let repo_raw = form.repository.trim();
+    if repo_raw.is_empty() {
+        return Err("Target repository is required (e.g. owner/repo).".to_owned());
+    }
+    let repository = validate_repo_slug(repo_raw)?.into_inner();
+
+    let root_change_id = match form
+        .root_change_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_cairn_change_id(raw)?.into_inner()),
+        None => None,
+    };
+
+    let agent_clean = form.agent_kind.trim().to_ascii_lowercase();
+    let agent_kind = if agent_clean.is_empty() {
+        None
+    } else if SLURM_CAIRN_DAG_AGENTS.contains(&agent_clean.as_str()) {
+        Some(agent_clean)
+    } else {
+        return Err(format!(
+            "Unsupported agent '{agent_clean}' (expected one of: {}).",
+            SLURM_CAIRN_DAG_AGENTS.join(", ")
+        ));
+    };
+
+    let part_clean = form.partition.trim();
+    let partition = if part_clean.is_empty() {
+        None
+    } else if part_clean.len() > MAX_SLURM_PARTITION_BYTES
+        || !part_clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "Slurm partition '{part_clean}' must be 1..={MAX_SLURM_PARTITION_BYTES} safe characters."
+        ));
+    } else {
+        Some(part_clean.to_owned())
+    };
+
+    let cpus_raw = form.cpus.trim();
+    let cpus = if cpus_raw.is_empty() {
+        None
+    } else {
+        let parsed: u32 = cpus_raw
+            .parse()
+            .map_err(|_| "CPUs must be a positive integer.".to_owned())?;
+        if parsed == 0 || parsed > MAX_SLURM_CAIRN_DAG_CPUS {
+            return Err(format!(
+                "CPUs must be between 1 and {MAX_SLURM_CAIRN_DAG_CPUS}."
+            ));
+        }
+        Some(parsed)
+    };
+
+    Ok(SlurmCairnDagLaunchRequest {
+        repository,
+        root_change_id,
+        agent_kind,
+        partition,
+        cpus,
+        memory_mb: None,
+        time_limit_minutes: None,
+        dry_run: form.dry_run,
+    })
+}
+
+/// Deduplicated, sorted list of candidate repositories for the Slurm Cairn DAG launcher
+/// (union of enrolled projects and loaded Cairn changes).
+#[must_use]
+pub fn slurm_cairn_dag_candidate_repos(
+    projects: &[ProjectRecordView],
+    changes: &[CairnChangeSummaryView],
+) -> Vec<String> {
+    let mut repos: Vec<String> = projects
+        .iter()
+        .map(|p| p.repository.clone())
+        .chain(changes.iter().map(|c| c.repository.clone()))
+        .filter(|r| !r.trim().is_empty())
+        .collect();
+    repos.sort();
+    repos.dedup();
+    repos
+}
+
+/// Sorted non-archived Cairn change IDs belonging to `repository` for optional DAG root selection.
+#[must_use]
+pub fn slurm_cairn_dag_candidate_changes(
+    changes: &[CairnChangeSummaryView],
+    repository: &str,
+) -> Vec<String> {
+    let mut ids: Vec<String> = changes
+        .iter()
+        .filter(|c| !c.archived && c.repository == repository)
+        .map(|c| c.change_id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Synthetic built-in `"all"` fleet connection profile returned as a graceful 404 fallback
@@ -16005,5 +16256,225 @@ mod tests {
                 ..
             } if touched_paths == &vec!["src/lib.rs".to_owned(), "Cargo.lock".to_owned()]
         ));
+    }
+
+    #[test]
+    fn projects_sync_cairns_response_parsing_and_notice() {
+        // Request builder: all projects vs scoped repository + invalid repo rejected.
+        let req_all =
+            build_projects_sync_cairns_request(None, false).unwrap_or_else(|_| unreachable!());
+        assert_eq!(req_all.repository, None);
+        assert!(!req_all.include_incomplete);
+        let req_scoped = build_projects_sync_cairns_request(Some("  OnixResearch/kiln "), true)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(req_scoped.repository.as_deref(), Some("onixresearch/kiln"));
+        assert!(req_scoped.include_incomplete);
+        assert!(build_projects_sync_cairns_request(Some("invalid repo"), false).is_err());
+
+        // Response parsing: valid payload.
+        let raw = serde_json::json!({
+            "summaries": [
+                {
+                    "repository": "onixresearch/kiln",
+                    "imported": ["add-slurm-dag", "sync-cairns"],
+                    "skipped": ["already-tracked"],
+                    "failed": [],
+                    "total_scanned": 3,
+                    "imported_at_ms": 1_700_000_000_000u64
+                }
+            ],
+            "total_imported": 2,
+            "total_skipped": 1,
+            "total_failed": 0
+        });
+        let parsed =
+            parse_projects_sync_cairns_response_json(&raw).unwrap_or_else(|| unreachable!());
+        assert_eq!(parsed.total_imported, 2);
+        assert_eq!(parsed.total_skipped, 1);
+        assert_eq!(parsed.total_failed, 0);
+        assert_eq!(parsed.summaries.len(), 1);
+        assert_eq!(
+            format_projects_sync_cairns_notice(&parsed),
+            "Synced Cairns: +2 imported, 1 skipped"
+        );
+
+        let mut with_failures = parsed;
+        with_failures.total_failed = 1;
+        assert_eq!(
+            format_projects_sync_cairns_notice(&with_failures),
+            "Synced Cairns: +2 imported, 1 skipped, 1 failed"
+        );
+
+        // Negative: non-object or missing required counters rejected.
+        assert!(parse_projects_sync_cairns_response_json(&serde_json::json!([])).is_none());
+        assert!(
+            parse_projects_sync_cairns_response_json(&serde_json::json!({ "summaries": [] }))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn slurm_cairn_dag_response_parsing_and_form_validation() {
+        // Response parsing: multi-node wave with job IDs, afterok dependency expression, and skipped node.
+        let wave_json = serde_json::json!({
+            "wave_id": "wave-20261201-01",
+            "repository": "onixresearch/kiln",
+            "agent_kind": "omp",
+            "partition": "batch",
+            "dry_run": false,
+            "submitted_count": 2,
+            "skipped_count": 1,
+            "nodes": [
+                {
+                    "change_id": "base-schema",
+                    "stage": "ready",
+                    "depends_on": [],
+                    "slurm_job_id": "1042",
+                    "correlation_id": "kiln-dag-1042",
+                    "dependency_expr": null,
+                    "skipped_reason": null
+                },
+                {
+                    "change_id": "cockpit-ui",
+                    "stage": "ready",
+                    "depends_on": ["base-schema"],
+                    "slurm_job_id": "1043",
+                    "correlation_id": "kiln-dag-1043",
+                    "dependency_expr": "afterok:1042",
+                    "skipped_reason": null
+                },
+                {
+                    "change_id": "draft-idea",
+                    "stage": "proposal",
+                    "depends_on": [],
+                    "slurm_job_id": null,
+                    "correlation_id": null,
+                    "dependency_expr": null,
+                    "skipped_reason": "not ready"
+                }
+            ]
+        });
+        let wave = parse_slurm_cairn_dag_launch_response_json(&wave_json)
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(wave.wave_id, "wave-20261201-01");
+        assert_eq!(wave.submitted_count, 2);
+        assert_eq!(wave.skipped_count, 1);
+        assert_eq!(wave.nodes.len(), 3);
+        assert_eq!(
+            wave.nodes.get(1).and_then(|n| n.dependency_expr.as_deref()),
+            Some("afterok:1042")
+        );
+        assert_eq!(
+            wave.nodes.get(1).and_then(|n| n.slurm_job_id.as_deref()),
+            Some("1043")
+        );
+        assert_eq!(
+            format_slurm_cairn_dag_launch_notice(&wave),
+            "Launched Slurm DAG wave-20261201-01 on onixresearch/kiln (omp/batch): 2 submitted, 1 skipped"
+        );
+        let mut dry_wave = wave;
+        dry_wave.dry_run = true;
+        assert_eq!(
+            format_slurm_cairn_dag_launch_notice(&dry_wave),
+            "Slurm DAG dry-run wave-20261201-01 on onixresearch/kiln (omp/batch): 2 planned, 1 skipped"
+        );
+
+        // Negative response payloads rejected.
+        assert!(parse_slurm_cairn_dag_launch_response_json(&serde_json::json!(null)).is_none());
+        assert!(
+            parse_slurm_cairn_dag_launch_response_json(&serde_json::json!({ "wave_id": "w1" }))
+                .is_none()
+        );
+
+        // Form validation: empty repository rejected.
+        let empty_form = SlurmCairnDagForm::default();
+        assert!(build_slurm_cairn_dag_launch_request(&empty_form).is_err());
+
+        // Negative: invalid repository, agent, partition, cpus, and root_change_id rejected.
+        let mut bad_agent = SlurmCairnDagForm {
+            repository: "onixresearch/kiln".to_owned(),
+            agent_kind: "unknown-agent".to_owned(),
+            ..SlurmCairnDagForm::default()
+        };
+        assert!(build_slurm_cairn_dag_launch_request(&bad_agent).is_err());
+        bad_agent.agent_kind = "claude".to_owned();
+        bad_agent.partition = "bad partition!".to_owned();
+        assert!(build_slurm_cairn_dag_launch_request(&bad_agent).is_err());
+        bad_agent.partition = "compute".to_owned();
+        bad_agent.cpus = "0".to_owned();
+        assert!(build_slurm_cairn_dag_launch_request(&bad_agent).is_err());
+        bad_agent.cpus = "999".to_owned();
+        assert!(build_slurm_cairn_dag_launch_request(&bad_agent).is_err());
+        bad_agent.cpus = "8".to_owned();
+        bad_agent.root_change_id = Some("../escape".to_owned());
+        assert!(build_slurm_cairn_dag_launch_request(&bad_agent).is_err());
+
+        // Valid form serializes cleanly with root_change_id, agent_kind, partition, cpus, dry_run.
+        let valid_form = SlurmCairnDagForm {
+            repository: "OnixResearch/kiln".to_owned(),
+            root_change_id: Some("cairn-slurm-dag".to_owned()),
+            agent_kind: "codex".to_owned(),
+            partition: "compute".to_owned(),
+            cpus: "8".to_owned(),
+            dry_run: true,
+            last_wave: None,
+        };
+        let req =
+            build_slurm_cairn_dag_launch_request(&valid_form).unwrap_or_else(|_| unreachable!());
+        assert_eq!(req.repository, "onixresearch/kiln");
+        assert_eq!(req.root_change_id.as_deref(), Some("cairn-slurm-dag"));
+        assert_eq!(req.agent_kind.as_deref(), Some("codex"));
+        assert_eq!(req.partition.as_deref(), Some("compute"));
+        assert_eq!(req.cpus, Some(8));
+        assert!(req.dry_run);
+        let serialized = serde_json::to_value(&req).unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            serialized.get("repository").and_then(Value::as_str),
+            Some("onixresearch/kiln")
+        );
+        assert_eq!(
+            serialized.get("root_change_id").and_then(Value::as_str),
+            Some("cairn-slurm-dag")
+        );
+        assert_eq!(
+            serialized.get("agent_kind").and_then(Value::as_str),
+            Some("codex")
+        );
+        assert_eq!(
+            serialized.get("partition").and_then(Value::as_str),
+            Some("compute")
+        );
+        assert_eq!(serialized.get("cpus").and_then(Value::as_u64), Some(8));
+        assert_eq!(
+            serialized.get("dry_run").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Valid form with None root_change_id omits root_change_id from JSON.
+        let all_ready_form = SlurmCairnDagForm {
+            repository: "onixresearch/kiln".to_owned(),
+            root_change_id: None,
+            agent_kind: "agy".to_owned(),
+            partition: "batch".to_owned(),
+            cpus: "4".to_owned(),
+            dry_run: false,
+            last_wave: None,
+        };
+        let all_req = build_slurm_cairn_dag_launch_request(&all_ready_form)
+            .unwrap_or_else(|_| unreachable!());
+        let all_json = serde_json::to_value(&all_req).unwrap_or_else(|_| unreachable!());
+        assert!(all_json.get("root_change_id").is_none());
+        assert_eq!(
+            all_json.get("agent_kind").and_then(Value::as_str),
+            Some("agy")
+        );
+        assert_eq!(
+            all_json.get("partition").and_then(Value::as_str),
+            Some("batch")
+        );
+        assert_eq!(
+            all_json.get("dry_run").and_then(Value::as_bool),
+            Some(false)
+        );
     }
 }

@@ -9,7 +9,7 @@ use crate::core::{
     classify_claim_ttl_badge, matches_filter,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, panel_header, signal_badge};
+use crate::views::{FONT_MONO, FONT_MONO_BOLD, chip_strip, panel_header, signal_badge};
 use crate::{CockpitApp, Message};
 
 impl CockpitApp {
@@ -26,32 +26,44 @@ impl CockpitApp {
             text("BATCH RENEW")
                 .font(FONT_MONO_BOLD)
                 .size(10)
-                .color(p.muted_foreground),
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
             text_input(session_placeholder, &self.claim_renew_session_input)
                 .style(theme::input_style(p))
                 .on_input(Message::ClaimRenewSessionInputChanged)
                 .padding([5, 8])
                 .size(11)
                 .width(Length::Fixed(180.0)),
-            button(text("RENEW SESSION").font(FONT_MONO_BOLD).size(10))
-                .style(theme::primary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::RequestRenewSession(None)),
+            button(
+                text("RENEW SESSION")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::RequestRenewSession(None)),
         ]
         .spacing(8)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
-        for (sess, sess_count) in active_sessions.iter().take(4) {
-            session_bar = session_bar.push(
-                button(
-                    text(format!("{sess} ({sess_count})"))
-                        .font(FONT_MONO)
-                        .size(10),
-                )
-                .style(theme::secondary_button_style(p))
-                .padding([4, 8])
-                .on_press(Message::RequestRenewSession(Some(sess.clone()))),
-            );
+        if !active_sessions.is_empty() {
+            let mut session_chips = row![].spacing(6).align_y(Alignment::Center);
+            for (sess, sess_count) in &active_sessions {
+                session_chips = session_chips.push(
+                    button(
+                        text(format!("{sess} ({sess_count})"))
+                            .font(FONT_MONO)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::secondary_button_style(p))
+                    .padding([4, 8])
+                    .on_press(Message::RequestRenewSession(Some(sess.clone()))),
+                );
+            }
+            session_bar = session_bar.push(chip_strip(p, session_chips));
         }
 
         let mut rows = column![
@@ -102,14 +114,16 @@ impl CockpitApp {
                     title_row,
                     text(format!("{}  ·  {}", c.holder, c.purpose))
                         .size(12)
-                        .color(p.muted_foreground),
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
                 button(
                     text(format!("+{CLAIM_RENEW_MINUTES}M RENEW"))
                         .font(FONT_MONO_BOLD)
-                        .size(11),
+                        .size(11)
+                        .wrapping(text::Wrapping::None),
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 10])
@@ -118,14 +132,21 @@ impl CockpitApp {
                     fence: c.fence,
                     scope: c.scope.clone(),
                 })),
-                button(text("RELEASE").font(FONT_MONO_BOLD).size(11))
-                    .style(theme::danger_button_style(p))
-                    .padding([5, 10])
-                    .on_press(Message::RequestMutation(PendingMutation::ReleaseClaim {
+                button(
+                    text("RELEASE")
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::danger_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::RequestMutation(
+                    PendingMutation::ReleaseClaim {
                         identity: c.identity.clone(),
                         fence: c.fence,
                         scope: c.scope.clone(),
-                    })),
+                    }
+                )),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -218,7 +239,8 @@ impl CockpitApp {
                     ))
                     .font(FONT_MONO)
                     .size(11)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -228,12 +250,19 @@ impl CockpitApp {
 
             if !is_revoked {
                 tok_row = tok_row.push(
-                    button(text("REVOKE").font(FONT_MONO_BOLD).size(11))
-                        .style(theme::danger_button_style(p))
-                        .padding([5, 10])
-                        .on_press(Message::RequestMutation(PendingMutation::RevokeToken {
+                    button(
+                        text("REVOKE")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([5, 10])
+                    .on_press(Message::RequestMutation(
+                        PendingMutation::RevokeToken {
                             token_id: tok.token_id.clone(),
-                        })),
+                        },
+                    )),
                 );
             }
 

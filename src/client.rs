@@ -8,8 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kiln_fleet_core::wire_types::{
     CallerWhoamiDto, FairnessStatusDto, HcConnectionProfileDto, HcConnectionRegisterRequest,
     HcConnectionRemoveRequest, HcConnectionsListResponse, PaneControlStateDto, PresenceEntryDto,
-    PresenceHeartbeatRequest, RenewSessionRequest, RenewSessionResponse, SlurmCancelRequest,
-    SlurmClusterStatusDto, SlurmJobSummaryDto, SlurmSubmitRequest,
+    PresenceHeartbeatRequest, ProjectsSyncCairnsRequest, ProjectsSyncCairnsResponse,
+    RenewSessionRequest, RenewSessionResponse, SlurmCairnDagLaunchRequest,
+    SlurmCairnDagLaunchResponse, SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto,
+    SlurmSubmitRequest,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -38,18 +40,19 @@ use crate::core::{
     build_window_interrupt_request_for_connection, build_window_keys_typed_for_connection,
     build_window_send_typed_for_connection, build_windows_list_subpath, classify_conflict_response,
     enrich_work_meta_with_fallbacks, format_renew_claim_notice, format_renew_session_notice,
-    pane_meta_key, parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json,
-    parse_bulk_windows_json, parse_cairn_changes_json, parse_cairn_detail_json,
-    parse_cairn_validation_json, parse_claim_meta_json, parse_claims_json,
+    format_slurm_cairn_dag_launch_notice, pane_meta_key, parse_approvals_json, parse_attempts_json,
+    parse_autoscale_decision_json, parse_bulk_windows_json, parse_cairn_changes_json,
+    parse_cairn_detail_json, parse_cairn_validation_json, parse_claim_meta_json, parse_claims_json,
     parse_fairness_status_json, parse_hc_connection_profile_json, parse_hc_connections_json,
     parse_live_policy_json, parse_machines_json, parse_merge_train_status_json,
     parse_pane_control_state_json, parse_presence_list_json, parse_projects_json,
-    parse_reconcile_plan_json, parse_remediation_plan_json, parse_renew_claim_bumped_fence,
-    parse_renew_session_response_json, parse_slurm_job_summary_json, parse_slurm_status_json,
-    parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch, parse_whoami_json,
-    parse_windows_json, parse_windows_meta_json, parse_work_json, parse_work_meta_and_summary,
-    parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
-    summarize_pane_osc7501, synthetic_all_hc_connections_response,
+    parse_projects_sync_cairns_response_json, parse_reconcile_plan_json,
+    parse_remediation_plan_json, parse_renew_claim_bumped_fence, parse_renew_session_response_json,
+    parse_slurm_cairn_dag_launch_response_json, parse_slurm_job_summary_json,
+    parse_slurm_status_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
+    parse_whoami_json, parse_windows_json, parse_windows_meta_json, parse_work_json,
+    parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
+    sanitize_bearer_token, summarize_pane_osc7501, synthetic_all_hc_connections_response,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -681,6 +684,33 @@ pub fn cancel_slurm_job(
     let url = format!("{base_url}{prefix}{subpath}");
     post_json(agent(), base_url, &url, &validated_req)?;
     Ok(format!("Cancelled Slurm job {}.", abbreviate_id(id, 12)))
+}
+
+/// Auto-import Cairn changes across enrolled projects via `POST {prefix}/projects/sync-cairns`.
+pub fn sync_project_cairns(
+    base_url: &str,
+    request: &ProjectsSyncCairnsRequest,
+) -> Result<ProjectsSyncCairnsResponse, MutationError> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/projects/sync-cairns");
+    let val = post_json_value(agent(), base_url, &url, request)?;
+    parse_projects_sync_cairns_response_json(&val).ok_or_else(|| {
+        MutationError::Message(format!("decode {url}: unexpected sync-cairns payload"))
+    })
+}
+
+/// Preview (dry-run) or launch a Slurm coding-agent Cairn DAG wave via
+/// `POST {prefix}/slurm/cairn-dag/launch`.
+pub fn launch_slurm_cairn_dag(
+    base_url: &str,
+    request: &SlurmCairnDagLaunchRequest,
+) -> Result<SlurmCairnDagLaunchResponse, MutationError> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/slurm/cairn-dag/launch");
+    let val = post_json_value(agent(), base_url, &url, request)?;
+    parse_slurm_cairn_dag_launch_response_json(&val).ok_or_else(|| {
+        MutationError::Message(format!("decode {url}: unexpected slurm cairn-dag payload"))
+    })
 }
 
 /// Decoded work queue payload returned by [`fetch_work_scoped`].
@@ -1405,6 +1435,7 @@ pub struct MutationOutcome {
     pub cairn_validation: Option<CairnValidationResultView>,
     pub registered_hc_connection: Option<HcConnectionProfileDto>,
     pub removed_hc_connection_id: Option<String>,
+    pub slurm_cairn_dag_wave: Option<SlurmCairnDagLaunchResponse>,
 }
 
 impl MutationOutcome {
@@ -1416,6 +1447,7 @@ impl MutationOutcome {
             cairn_validation: None,
             registered_hc_connection: None,
             removed_hc_connection_id: None,
+            slurm_cairn_dag_wave: None,
         }
     }
 }
@@ -2041,6 +2073,14 @@ pub fn execute_mutation_for_connection(
                 job.external_ref,
                 job.partition,
             )));
+        }
+        PendingMutation::LaunchSlurmCairnDag { request } => {
+            let wave = launch_slurm_cairn_dag(base_url, request)?;
+            let message = format_slurm_cairn_dag_launch_notice(&wave);
+            return Ok(MutationOutcome {
+                slurm_cairn_dag_wave: Some(wave),
+                ..MutationOutcome::text(message)
+            });
         }
         PendingMutation::CancelSlurmJob {
             job_id,
