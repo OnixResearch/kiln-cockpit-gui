@@ -1523,6 +1523,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kiln-ci-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "blake3",
  "kiln-types",
@@ -1549,6 +1550,7 @@ dependencies = [
 [[package]]
 name = "kiln-fleet-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "blake3",
  "kiln-ci-core",
@@ -1564,6 +1566,7 @@ dependencies = [
 [[package]]
 name = "kiln-impl-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "blake3",
  "kiln-ci-core",
@@ -1575,7 +1578,7 @@ dependencies = [
 [[package]]
 name = "kiln-rio-terminal"
 version = "0.1.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "librio",
 ]
@@ -1583,6 +1586,7 @@ dependencies = [
 [[package]]
 name = "kiln-types"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "serde",
 ]
@@ -1590,7 +1594,7 @@ dependencies = [
 [[package]]
 name = "kiln-ui-core"
 version = "0.1.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "serde",
 ]
@@ -1658,7 +1662,7 @@ dependencies = [
 [[package]]
 name = "librio"
 version = "0.6.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "bitflags 2.13.2",
  "rio-fonts",
@@ -2646,6 +2650,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 [[package]]
 name = "replay-ledger-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "blake3",
  "serde",
@@ -2654,6 +2659,7 @@ dependencies = [
 [[package]]
 name = "revocation-view-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "blake3",
  "serde",
@@ -2676,12 +2682,12 @@ dependencies = [
 [[package]]
 name = "rio-fonts"
 version = "0.6.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 
 [[package]]
 name = "rio-grapheme-width"
 version = "0.6.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "phf",
  "ucd-trie",
@@ -2690,7 +2696,7 @@ dependencies = [
 [[package]]
 name = "rio-graphics"
 version = "0.6.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "rustc-hash 2.1.3",
  "tracing",
@@ -2700,12 +2706,12 @@ dependencies = [
 [[package]]
 name = "rio-unicode"
 version = "0.6.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 
 [[package]]
 name = "rio-vt"
 version = "0.6.0"
-source = "git+https://github.com/OnixResearch/kiln.git?rev=4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66#4fe1d9e59b6cc8caec00fd1c33a9d98d4af58d66"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
@@ -3455,6 +3461,7 @@ dependencies = [
 [[package]]
 name = "transactional-reconciliation-core"
 version = "0.1.0"
+source = "git+https://github.com/OnixResearch/kiln.git?rev=e26a46fd5e09c71d5e4b2ed00e082a58dda71e45#e26a46fd5e09c71d5e4b2ed00e082a58dda71e45"
 
 [[package]]
 name = "ttf-parser"
