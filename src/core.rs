@@ -6,6 +6,9 @@
 
 use std::collections::BTreeMap;
 
+use kiln_fleet_core::autoscaler::ComputeProviderKind;
+use kiln_fleet_core::multi_user::DEFAULT_PANE_LEASE_MS;
+use kiln_fleet_core::renewal::{LeaseUrgency, classify_lease_urgency, should_renew_pane_lease};
 use kiln_fleet_core::tokens::TokenRole;
 #[cfg(test)]
 use kiln_fleet_core::wire_types::TenantId;
@@ -19,15 +22,18 @@ use kiln_fleet_core::wire_types::{
     MergeTrainResumeRequest, MergeTrainStatusDto, PaneControlAcquireRequest,
     PaneControlReleaseRequest, PaneControlStateDto, PaneHandle, PresenceEntryDto,
     PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode, ProjectRecordDto,
-    ProjectRemoveRequest, ProjectSource, RepoSlug, WindowSendKeysRequest, WindowSendTextRequest,
-    WireHerdrPane, WorkAdmitRequest, WorkCancelRequest, WorkPriority, WorkPriorityRequest,
-    WorkPromoteFleetRequest, WorkResetBudgetRequest,
+    ProjectRemoveRequest, ProjectSource, RenewSessionRequest, RenewSessionResponse, RepoSlug,
+    SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto, SlurmSubmitRequest,
+    WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane, WorkAdmitRequest,
+    WorkCancelRequest, WorkPriority, WorkPriorityRequest, WorkPromoteFleetRequest,
+    WorkResetBudgetRequest,
 };
 use kiln_ui_core::fleet_snapshot;
 use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use kiln_fleet_core::autoscaler::ComputeProviderKind as AutoscaleProviderKind;
 pub use kiln_ui_core::DEFAULT_NUDGE_TEMPLATE;
 pub use kiln_ui_core::fleet_snapshot::{
     ClaimSnapshot as ClaimRow, FinalizerSnapshot as FinalizerRow, PaneSnapshot as PaneRow,
@@ -37,8 +43,30 @@ pub use kiln_ui_core::identity::SignalTone;
 /// Kiln's authoritative 30-second snapshot freshness window for state mutations.
 pub use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 
-/// Lease extension duration used by Claim Renew actions.
-pub const CLAIM_RENEW_MINUTES: u64 = 30;
+/// Lease extension duration used by Claim Renew actions (matches hardened 60m default).
+pub const CLAIM_RENEW_MINUTES: u64 = 60;
+/// Remaining pane-control lease threshold (1 minute) below which the Rio pill turns amber.
+pub const PANE_LEASE_WARNING_MS: u64 = 60_000;
+/// Default CPU cores pre-filled in the inline Slurm batch submit form.
+pub const DEFAULT_SLURM_CPUS: u32 = 4;
+/// Default memory in MiB pre-filled in the inline Slurm batch submit form.
+pub const DEFAULT_SLURM_MEM_MB: u64 = 8_192;
+/// Default GPU count pre-filled in the inline Slurm batch submit form.
+pub const DEFAULT_SLURM_GPUS: u32 = 0;
+/// Default wall-clock time limit (minutes) pre-filled in the inline Slurm batch submit form.
+pub const DEFAULT_SLURM_TIME_MIN: u32 = 60;
+/// Minimum memory (MiB) accepted by the Slurm submit form validator.
+pub const MIN_SLURM_MEM_MB: u64 = 128;
+/// Maximum UTF-8 byte length for a Slurm partition identifier.
+pub const MAX_SLURM_PARTITION_BYTES: usize = 64;
+/// Maximum UTF-8 byte length for a Slurm job / correlation identifier path segment.
+pub const MAX_SLURM_JOB_ID_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for a Slurm job cancellation reason.
+pub const MAX_SLURM_CANCEL_REASON_BYTES: usize = 256;
+/// Default cancellation reason sent on `POST /v1/slurm/jobs/{id}/cancel`.
+pub const DEFAULT_SLURM_CANCEL_REASON: &str = "cancelled via kiln-cockpit-gui";
+/// Maximum UTF-8 byte length for a session identifier in `POST /v1/claims/renew-session`.
+pub const MAX_SESSION_ID_BYTES: usize = 128;
 /// Hard upper bound on `max_slots` for any single machine live policy override.
 pub const MAX_MACHINE_SLOT_CAP: u32 = 128;
 /// Maximum UTF-8 byte length for an operator finalizer force-clear reason.
@@ -142,6 +170,12 @@ const _: () = {
     assert!(MAX_WORK_PRIORITY == WorkPriority::MAX as u64);
     assert!(MAX_WORK_BUDGET_ATTEMPTS == AttemptBudget::MAX);
     assert!(MAX_CAIRN_CHANGE_ID_CHARS == CairnChangeId::MAX_BYTES);
+    assert!(CLAIM_RENEW_MINUTES == 60);
+    assert!(PANE_LEASE_WARNING_MS == 60_000);
+    assert!(PANE_LEASE_WARNING_MS < DEFAULT_PANE_LEASE_MS);
+    assert!(DEFAULT_SLURM_CPUS >= 1);
+    assert!(DEFAULT_SLURM_MEM_MB >= MIN_SLURM_MEM_MB);
+    assert!(DEFAULT_SLURM_TIME_MIN >= 1);
 };
 
 /// Active section / view inside the Kiln Steering Cockpit.
@@ -470,6 +504,60 @@ pub struct AutoscaleDecisionView {
     pub current_workers: u32,
     pub target_workers: u32,
     pub reason: String,
+}
+
+/// All selectable autoscaler compute providers in UI order (including Slurm).
+pub const COMPUTE_SCALE_PROVIDERS: [ComputeProviderKind; 5] = [
+    ComputeProviderKind::MicroVmPool,
+    ComputeProviderKind::Slurm,
+    ComputeProviderKind::CloudApi,
+    ComputeProviderKind::BareMetalWake,
+    ComputeProviderKind::DryRun,
+];
+
+/// Canonical wire identifier (`snake_case`) for a [`ComputeProviderKind`].
+#[must_use]
+pub const fn compute_provider_wire_str(kind: ComputeProviderKind) -> &'static str {
+    match kind {
+        ComputeProviderKind::MicroVmPool => "micro_vm_pool",
+        ComputeProviderKind::CloudApi => "cloud_api",
+        ComputeProviderKind::BareMetalWake => "bare_metal_wake",
+        ComputeProviderKind::Slurm => "slurm",
+        ComputeProviderKind::DryRun => "dry_run",
+    }
+}
+
+/// Compact uppercase label rendered on Compute Scale provider selector chips.
+#[must_use]
+pub const fn compute_provider_label(kind: ComputeProviderKind) -> &'static str {
+    match kind {
+        ComputeProviderKind::MicroVmPool => "MICRO_VM",
+        ComputeProviderKind::CloudApi => "CLOUD_API",
+        ComputeProviderKind::BareMetalWake => "BARE_METAL",
+        ComputeProviderKind::Slurm => "SLURM",
+        ComputeProviderKind::DryRun => "DRY_RUN",
+    }
+}
+
+/// Parse a wire provider name (`micro_vm_pool`, `slurm`, `cloud_api`, `bare_metal_wake`, `dry_run`).
+pub fn parse_compute_provider_kind(raw: &str) -> Result<ComputeProviderKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "micro_vm_pool" => Ok(ComputeProviderKind::MicroVmPool),
+        "cloud_api" => Ok(ComputeProviderKind::CloudApi),
+        "bare_metal_wake" => Ok(ComputeProviderKind::BareMetalWake),
+        "slurm" => Ok(ComputeProviderKind::Slurm),
+        "dry_run" => Ok(ComputeProviderKind::DryRun),
+        other => Err(format!(
+            "unknown compute provider '{other}' (expected micro_vm_pool, slurm, cloud_api, bare_metal_wake, or dry_run)"
+        )),
+    }
+}
+
+/// Default autoscaler provider resolved from [`DEFAULT_AUTOSCALE_PROVIDER`].
+#[must_use]
+pub fn default_compute_scale_provider() -> ComputeProviderKind {
+    parse_compute_provider_kind(DEFAULT_AUTOSCALE_PROVIDER)
+        .unwrap_or(ComputeProviderKind::MicroVmPool)
 }
 
 /// Input parameters for building a `POST /v1/compute/scale/{plan,apply}` payload.
@@ -837,10 +925,49 @@ impl Default for CairnPromoteForm {
     }
 }
 
+/// Side-map metadata for an active fleet claim parsed from `/v1/claims` or `/v1/snapshot`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaimItemMeta {
+    #[serde(default)]
+    pub expires_ms: Option<u64>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+/// Editable form state for the inline `SUBMIT BATCH JOB` Slurm panel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlurmSubmitForm {
+    pub partition: String,
+    pub cpus: String,
+    pub mem_mb: String,
+    pub gpus: String,
+    pub time_min: String,
+    pub command: String,
+}
+
+impl Default for SlurmSubmitForm {
+    fn default() -> Self {
+        Self {
+            partition: String::new(),
+            cpus: DEFAULT_SLURM_CPUS.to_string(),
+            mem_mb: DEFAULT_SLURM_MEM_MB.to_string(),
+            gpus: DEFAULT_SLURM_GPUS.to_string(),
+            time_min: DEFAULT_SLURM_TIME_MIN.to_string(),
+            command: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
     pub claims: Vec<ClaimRow>,
+    #[serde(default)]
+    pub claim_meta: BTreeMap<String, ClaimItemMeta>,
     pub work: Vec<WorkRow>,
     #[serde(default)]
     pub work_meta: BTreeMap<String, WorkItemMeta>,
@@ -876,6 +1003,8 @@ pub struct CockpitSnapshot {
     pub fairness: Option<FairnessStatusDto>,
     #[serde(default)]
     pub presence: Vec<PresenceEntryDto>,
+    #[serde(default)]
+    pub slurm_status: Option<SlurmClusterStatusDto>,
 }
 
 /// One typed watch delta frame parsed from `GET /v1/watch?since=<rv>`.
@@ -1082,6 +1211,19 @@ pub enum PendingMutation {
         repository: String,
         change_id: String,
         reason: Option<String>,
+    },
+    RenewSession {
+        session: String,
+        tool: Option<String>,
+        lease_minutes: Option<u64>,
+    },
+    SubmitSlurmJob {
+        request: SlurmSubmitRequest,
+    },
+    CancelSlurmJob {
+        job_id: String,
+        external_ref: String,
+        reason: String,
     },
 }
 
@@ -1343,6 +1485,38 @@ impl PendingMutation {
             } => {
                 format!("ARCHIVE Cairn change '{change_id}' on '{repository}'?")
             }
+            Self::RenewSession {
+                session,
+                tool,
+                lease_minutes,
+            } => {
+                let mins = lease_minutes.unwrap_or(CLAIM_RENEW_MINUTES);
+                match tool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(t) => format!(
+                        "RENEW all live claims for session '{session}' (tool '{t}') by +{mins}m?"
+                    ),
+                    None => format!("RENEW all live claims for session '{session}' by +{mins}m?"),
+                }
+            }
+            Self::SubmitSlurmJob { request } => {
+                let cmd_preview: String = request.command.join(" ").chars().take(48).collect();
+                format!(
+                    "SUBMIT SLURM JOB on '{}' ({} CPU, {} MiB, {} GPU, {}m): \"{cmd_preview}\"?",
+                    request.partition,
+                    request.cpus,
+                    request.memory_mb,
+                    request.gpus,
+                    request.time_limit_minutes,
+                )
+            }
+            Self::CancelSlurmJob {
+                job_id,
+                external_ref,
+                reason,
+            } => format!(
+                "CANCEL SLURM JOB {} ({external_ref}, reason: \"{reason}\")?",
+                abbreviate_id(job_id, 12),
+            ),
         }
     }
 }
@@ -3637,9 +3811,16 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         })
         .unwrap_or_default();
 
+    let claim_meta = value
+        .get("claims")
+        .map(parse_claim_meta_json)
+        .unwrap_or_default();
+    let slurm_status = value.get("slurm").and_then(parse_slurm_status_json);
+
     Some(CockpitSnapshot {
         machines,
         claims: base.claims,
+        claim_meta,
         work: base.work,
         work_meta,
         work_summary,
@@ -3662,6 +3843,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         whoami: None,
         fairness: None,
         presence: Vec::new(),
+        slurm_status,
     })
 }
 
@@ -3823,6 +4005,7 @@ fn apply_claim_delta(snapshot: &mut CockpitSnapshot, ev: &WatchEventFrame) -> Re
     match ev.kind.as_str() {
         "deleted" => {
             snapshot.claims.retain(|c| c.identity != ev.key);
+            snapshot.claim_meta.remove(&ev.key);
             Ok(())
         }
         "added" | "modified" => {
@@ -3834,6 +4017,9 @@ fn apply_claim_delta(snapshot: &mut CockpitSnapshot, ev: &WatchEventFrame) -> Re
                 .map_err(|_| "claim delta invalid payload_json".to_owned())?;
             let row = parse_claim_row_from_value(&val, &ev.key)
                 .ok_or_else(|| "claim delta malformed".to_owned())?;
+            if let Some(meta) = parse_claim_item_meta_from_value(&val) {
+                snapshot.claim_meta.insert(row.identity.clone(), meta);
+            }
             if let Some(existing) = snapshot
                 .claims
                 .iter_mut()
@@ -7210,12 +7396,81 @@ pub struct PaneControlUiState {
     pub is_controller: bool,
 }
 
+/// Format remaining pane-control lease duration for the Rio collaboration pill
+/// (e.g. `4m12s`, `45s`, `0s`, or `1h02m`).
+#[must_use]
+pub fn format_pane_lease_remaining(expires_ms: u64, now_ms: u64) -> String {
+    let remaining_ms = expires_ms.saturating_sub(now_ms);
+    if remaining_ms == 0 {
+        return "0s".to_owned();
+    }
+    let total_secs = remaining_ms.div_ceil(1_000);
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins >= 60 {
+        let hours = mins / 60;
+        let rem_mins = mins % 60;
+        format!("{hours}h{rem_mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m{secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Decide whether the cockpit tick loop should trigger an automatic background pane-control
+/// renewal (`acquire_pane_control(..., force = false)`) for the currently open Rio pane.
+///
+/// Requires:
+/// - no renewal request already in flight,
+/// - pane control is currently held by the active caller (`whoami` matches `controller`),
+/// - `kiln_fleet_core::renewal::should_renew_pane_lease(expires_ms, DEFAULT_PANE_LEASE_MS, now_ms)`.
+#[must_use]
+pub fn should_auto_renew_pane_control(
+    state: Option<&PaneControlStateDto>,
+    whoami: Option<&CallerWhoamiDto>,
+    now_ms: u64,
+    renew_in_flight: bool,
+) -> bool {
+    if renew_in_flight {
+        return false;
+    }
+    let Some(ctrl) = state else {
+        return false;
+    };
+    let Some(holder) = ctrl
+        .controller
+        .as_deref()
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if !principal_matches_whoami(&holder, whoami) {
+        return false;
+    }
+    should_renew_pane_lease(ctrl.expires_ms, DEFAULT_PANE_LEASE_MS, now_ms)
+}
+
 /// Derive the collaboration pill label, badge tone, and visible action buttons
 /// (`ACQUIRE CTRL` / `RELEASE CTRL` / `TAKE CTRL`) from [`PaneControlStateDto`] and [`CallerWhoamiDto`].
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn derive_pane_control_ui(
     state: Option<&PaneControlStateDto>,
     whoami: Option<&CallerWhoamiDto>,
+) -> PaneControlUiState {
+    derive_pane_control_ui_at(state, whoami, None)
+}
+
+/// Derive the collaboration pill label (including live remaining lease countdown when `now_ms`
+/// and `expires_ms` are available, switching to amber when `< 1m` remains), badge tone, and
+/// visible action buttons from [`PaneControlStateDto`] and [`CallerWhoamiDto`].
+#[must_use]
+pub fn derive_pane_control_ui_at(
+    state: Option<&PaneControlStateDto>,
+    whoami: Option<&CallerWhoamiDto>,
+    now_ms: Option<u64>,
 ) -> PaneControlUiState {
     let perms = CallerPermissions::from_whoami(whoami);
     let Some(ctrl) = state else {
@@ -7238,11 +7493,29 @@ pub fn derive_pane_control_ui(
         Some(holder) => {
             let is_self = principal_matches_whoami(&holder, whoami);
             let handle = format_user_handle(&holder);
-            let pill_label = format!("CTRL: {handle} · {watchers} watching");
+            let (pill_label, self_tone) = match (ctrl.expires_ms, now_ms) {
+                (Some(exp_ms), Some(now)) => {
+                    let rem_ms = exp_ms.saturating_sub(now);
+                    let ttl = format_pane_lease_remaining(exp_ms, now);
+                    let tone = if rem_ms < PANE_LEASE_WARNING_MS {
+                        SignalTone::Warning
+                    } else {
+                        SignalTone::Success
+                    };
+                    (
+                        format!("CTRL: {handle} ({ttl}) · {watchers} watching"),
+                        tone,
+                    )
+                }
+                _ => (
+                    format!("CTRL: {handle} · {watchers} watching"),
+                    SignalTone::Success,
+                ),
+            };
             if is_self {
                 PaneControlUiState {
                     pill_label,
-                    tone: SignalTone::Success,
+                    tone: self_tone,
                     show_acquire: false,
                     show_release: true,
                     show_takeover: false,
@@ -7698,6 +7971,458 @@ pub fn filter_and_sort_work_scoped<'a>(
             work_matches_mine(w, item_meta, Some(whoami))
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Claim TTL urgency, batch session renewal & Slurm cluster pure helpers
+// ---------------------------------------------------------------------------
+
+fn parse_claim_item_meta_from_value(item: &Value) -> Option<ClaimItemMeta> {
+    if !item.is_object() {
+        return None;
+    }
+    let expires_ms = item.get("expires_ms").and_then(Value::as_u64);
+    let session = item
+        .pointer("/holder/session")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    let tool = item
+        .pointer("/holder/tool")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    let host = item
+        .pointer("/holder/host")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    if expires_ms.is_none() && session.is_none() && tool.is_none() && host.is_none() {
+        return None;
+    }
+    Some(ClaimItemMeta {
+        expires_ms,
+        session,
+        tool,
+        host,
+    })
+}
+
+/// Parse claim side-map metadata (`expires_ms`, `holder.{session,tool,host}`) from
+/// `/v1/claims` or `/v1/snapshot` `claims` JSON (`{ "claims": [...] }` or bare `[...]`).
+#[must_use]
+pub fn parse_claim_meta_json(value: &Value) -> BTreeMap<String, ClaimItemMeta> {
+    let mut map = BTreeMap::new();
+    let Some(items) = value
+        .get("claims")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())
+    else {
+        return map;
+    };
+    for item in items {
+        let Some(identity) = item
+            .get("identity")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let Some(meta) = parse_claim_item_meta_from_value(item) {
+            map.insert(identity.to_owned(), meta);
+        }
+    }
+    map
+}
+
+/// Derived TTL urgency pill for one active claim row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimTtlBadge {
+    pub label: String,
+    pub tone: SignalTone,
+    pub urgency: LeaseUrgency,
+}
+
+/// Classify a claim's remaining lease TTL using `kiln_fleet_core::renewal::classify_lease_urgency`
+/// into a compact live pill (`42m`, `8m!`, `1m!!`, `EXPIRED`) and semantic [`SignalTone`].
+#[must_use]
+pub fn classify_claim_ttl_badge(expires_ms: u64, now_ms: u64) -> ClaimTtlBadge {
+    let urgency = classify_lease_urgency(expires_ms, now_ms);
+    if urgency == LeaseUrgency::Expired {
+        return ClaimTtlBadge {
+            label: "EXPIRED".to_owned(),
+            tone: SignalTone::Danger,
+            urgency,
+        };
+    }
+    let remaining_ms = expires_ms.saturating_sub(now_ms);
+    let duration = if remaining_ms >= 3_600_000 {
+        let hours = remaining_ms / 3_600_000;
+        let rem_mins = (remaining_ms % 3_600_000) / 60_000;
+        if rem_mins > 0 {
+            format!("{hours}h{rem_mins:02}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if remaining_ms >= 60_000 {
+        let mins = remaining_ms / 60_000;
+        format!("{mins}m")
+    } else {
+        let secs = remaining_ms.div_ceil(1_000);
+        format!("{secs}s")
+    };
+    match urgency {
+        LeaseUrgency::Healthy => ClaimTtlBadge {
+            label: duration,
+            tone: SignalTone::Success,
+            urgency,
+        },
+        LeaseUrgency::ExpiringSoon => ClaimTtlBadge {
+            label: format!("{duration}!"),
+            tone: SignalTone::Warning,
+            urgency,
+        },
+        LeaseUrgency::Critical => ClaimTtlBadge {
+            label: format!("{duration}!!"),
+            tone: SignalTone::Danger,
+            urgency,
+        },
+        LeaseUrgency::Expired => ClaimTtlBadge {
+            label: "EXPIRED".to_owned(),
+            tone: SignalTone::Danger,
+            urgency,
+        },
+    }
+}
+
+/// Collect distinct non-empty session identifiers from active claims in deterministic order.
+#[must_use]
+pub fn active_claim_sessions(
+    claims: &[ClaimRow],
+    meta: &BTreeMap<String, ClaimItemMeta>,
+) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for c in claims {
+        if let Some(session) = meta
+            .get(&c.identity)
+            .and_then(|m| m.session.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *counts.entry(session.to_owned()).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+/// Validate and build a [`RenewSessionRequest`] for `POST /v1/claims/renew-session`.
+pub fn build_renew_session_request(
+    session: &str,
+    tool: Option<&str>,
+    lease_minutes: Option<u64>,
+) -> Result<RenewSessionRequest, String> {
+    let trimmed = session.trim();
+    if trimmed.is_empty() {
+        return Err("Session identifier is required for batch renewal.".to_owned());
+    }
+    if trimmed.len() > MAX_SESSION_ID_BYTES || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(
+            "Session identifier contains invalid characters or exceeds 128 bytes.".to_owned(),
+        );
+    }
+    let cleaned_tool = match tool.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => {
+            if t.len() > MAX_SESSION_ID_BYTES || t.bytes().any(|b| b.is_ascii_control()) {
+                return Err("Tool filter contains invalid characters.".to_owned());
+            }
+            Some(t.to_owned())
+        }
+        None => None,
+    };
+    if let Some(mins) = lease_minutes
+        && mins == 0
+    {
+        return Err("Lease minutes must be at least 1.".to_owned());
+    }
+    Ok(RenewSessionRequest {
+        session: trimmed.to_owned(),
+        tool: cleaned_tool,
+        lease_minutes,
+    })
+}
+
+/// Parse `POST /v1/claims/renew-session` JSON into [`RenewSessionResponse`].
+#[must_use]
+pub fn parse_renew_session_response_json(value: &Value) -> Option<RenewSessionResponse> {
+    serde_json::from_value::<RenewSessionResponse>(value.clone()).ok()
+}
+
+/// Format a crisp notice banner summarizing a [`RenewSessionResponse`].
+#[must_use]
+pub fn format_renew_session_notice(resp: &RenewSessionResponse) -> String {
+    if resp.renewed.is_empty() {
+        return format!(
+            "Session '{}': 0 claims renewed ({} skipped).",
+            resp.session,
+            resp.skipped.len()
+        );
+    }
+    if let [single] = resp.renewed.as_slice() {
+        return format!(
+            "Renewed session '{}': {} (fence {} -> {}).",
+            resp.session, single.scope, single.previous_fence, single.fence
+        );
+    }
+    let max_fence = resp.renewed.iter().map(|c| c.fence).max().unwrap_or(0);
+    if resp.skipped.is_empty() {
+        format!(
+            "Renewed session '{}': {} claims renewed (max fence {}).",
+            resp.session,
+            resp.renewed.len(),
+            max_fence
+        )
+    } else {
+        format!(
+            "Renewed session '{}': {} claims renewed (max fence {}, {} skipped).",
+            resp.session,
+            resp.renewed.len(),
+            max_fence,
+            resp.skipped.len()
+        )
+    }
+}
+
+/// Extract the bumped fence token returned by `POST /v1/claims/{id}/renew`.
+#[must_use]
+pub fn parse_renew_claim_bumped_fence(value: &Value) -> Option<u64> {
+    value
+        .pointer("/claim/fence")
+        .or_else(|| value.get("fence"))
+        .and_then(Value::as_u64)
+}
+
+/// Format a single-claim renew notice banner reporting the bumped fence when present.
+#[must_use]
+pub fn format_renew_claim_notice(
+    scope: &str,
+    old_fence: u64,
+    bumped_fence: Option<u64>,
+    lease_minutes: u64,
+) -> String {
+    match bumped_fence {
+        Some(new_fence) => {
+            format!("Renewed claim {scope} (+{lease_minutes}m, fence {old_fence} -> {new_fence}).")
+        }
+        None => format!("Renewed claim {scope} (+{lease_minutes}m, fence {old_fence})."),
+    }
+}
+
+/// Parse `GET /v1/slurm/status` JSON into [`SlurmClusterStatusDto`].
+#[must_use]
+pub fn parse_slurm_status_json(value: &Value) -> Option<SlurmClusterStatusDto> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value::<SlurmClusterStatusDto>(value.clone()).ok()
+}
+
+/// Parse `POST /v1/slurm/submit` JSON (either bare [`SlurmJobSummaryDto`] or `{ "job": ... }`).
+#[must_use]
+pub fn parse_slurm_job_summary_json(value: &Value) -> Option<SlurmJobSummaryDto> {
+    let target = value.get("job").unwrap_or(value);
+    serde_json::from_value::<SlurmJobSummaryDto>(target.clone()).ok()
+}
+
+/// Validate a Slurm job / Kiln correlation path segment (`[A-Za-z0-9_-]`, `1..=128` bytes).
+pub fn validate_slurm_job_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SLURM_JOB_ID_BYTES {
+        return Err("Slurm job ID must be 1..=128 characters.".to_owned());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "Slurm job ID '{trimmed}' contains disallowed characters."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate and build `(subpath, SlurmCancelRequest)` for `POST /v1/slurm/jobs/{id}/cancel`.
+pub fn build_slurm_cancel_request(
+    job_id: &str,
+    reason: Option<&str>,
+) -> Result<(String, SlurmCancelRequest), String> {
+    let valid_id = validate_slurm_job_id(job_id)?;
+    let cleaned_reason = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            if r.len() > MAX_SLURM_CANCEL_REASON_BYTES || r.bytes().any(|b| b.is_ascii_control()) {
+                return Err(format!(
+                    "Cancel reason must be <= {MAX_SLURM_CANCEL_REASON_BYTES} bytes without control chars."
+                ));
+            }
+            Some(r.to_owned())
+        }
+        None => None,
+    };
+    Ok((
+        format!("/slurm/jobs/{valid_id}/cancel"),
+        SlurmCancelRequest {
+            reason: cleaned_reason,
+        },
+    ))
+}
+
+/// Validate the inline `SUBMIT BATCH JOB` form and build a [`SlurmSubmitRequest`].
+pub fn build_slurm_submit_request(
+    form: &SlurmSubmitForm,
+    expected_rv: Option<u64>,
+) -> Result<SlurmSubmitRequest, String> {
+    let partition = form.partition.trim();
+    if partition.is_empty() || partition.len() > MAX_SLURM_PARTITION_BYTES {
+        return Err("Slurm partition must be 1..=64 characters.".to_owned());
+    }
+    if !partition
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "Slurm partition '{partition}' contains invalid characters."
+        ));
+    }
+    let cpus: u32 = form
+        .cpus
+        .trim()
+        .parse()
+        .map_err(|_| "CPUs must be a positive integer.".to_owned())?;
+    if cpus == 0 {
+        return Err("CPUs must be at least 1.".to_owned());
+    }
+    let memory_mb: u64 = form
+        .mem_mb
+        .trim()
+        .parse()
+        .map_err(|_| "Memory (MiB) must be a positive integer.".to_owned())?;
+    if memory_mb < MIN_SLURM_MEM_MB {
+        return Err(format!("Memory must be at least {MIN_SLURM_MEM_MB} MiB."));
+    }
+    let gpus_raw = form.gpus.trim();
+    let gpus: u32 = if gpus_raw.is_empty() {
+        0
+    } else {
+        gpus_raw
+            .parse()
+            .map_err(|_| "GPUs must be a non-negative integer.".to_owned())?
+    };
+    let time_limit_minutes: u32 = form
+        .time_min
+        .trim()
+        .parse()
+        .map_err(|_| "Time limit (minutes) must be a positive integer.".to_owned())?;
+    if time_limit_minutes == 0 {
+        return Err("Time limit must be at least 1 minute.".to_owned());
+    }
+    if form.command.bytes().any(|b| b.is_ascii_control()) {
+        return Err("Command must not contain control characters.".to_owned());
+    }
+    let command: Vec<String> = form
+        .command
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect();
+    if command.is_empty() {
+        return Err("Batch job command is required.".to_owned());
+    }
+    Ok(SlurmSubmitRequest {
+        partition: partition.to_owned(),
+        cpus,
+        memory_mb,
+        gpus,
+        time_limit_minutes,
+        command,
+        work_id: None,
+        tenant: None,
+        job_label: None,
+        expected_rv,
+    })
+}
+
+/// Map a Slurm partition state string (`up`, `drain`, `down`, …) to a semantic [`SignalTone`].
+#[must_use]
+pub fn classify_slurm_partition_tone(state: &str) -> SignalTone {
+    let lower = state.trim().to_ascii_lowercase();
+    if lower.starts_with("up") || lower == "idle" || lower == "mix" || lower == "mixed" {
+        SignalTone::Success
+    } else if lower.contains("drain") || lower.starts_with("alloc") {
+        SignalTone::Warning
+    } else if lower.contains("down") || lower.contains("inact") {
+        SignalTone::Danger
+    } else {
+        SignalTone::Info
+    }
+}
+
+/// Map a Slurm job phase string to a semantic [`SignalTone`].
+#[must_use]
+pub fn classify_slurm_phase_tone(phase: &str) -> SignalTone {
+    let lower = phase.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "running" | "completed" | "succeeded" | "active" => SignalTone::Success,
+        "pending" | "queued" | "configuring" => SignalTone::Queued,
+        "completing" | "suspended" | "preempted" | "cancelling" => SignalTone::Warning,
+        "failed" | "cancelled" | "canceled" | "timeout" | "node_fail" | "out_of_memory"
+        | "boot_fail" => SignalTone::Danger,
+        _ => SignalTone::Info,
+    }
+}
+
+/// Format a Slurm job's elapsed runtime and wall-clock time limit (e.g. `12m05s / 60m`).
+#[must_use]
+pub fn format_slurm_elapsed_limit(elapsed_secs: Option<u64>, limit_minutes: Option<u32>) -> String {
+    let elapsed = match elapsed_secs {
+        Some(secs) if secs >= 3_600 => {
+            let h = secs / 3_600;
+            let m = (secs % 3_600) / 60;
+            format!("{h}h{m:02}m")
+        }
+        Some(secs) if secs >= 60 => {
+            let m = secs / 60;
+            let s = secs % 60;
+            format!("{m}m{s:02}s")
+        }
+        Some(secs) => format!("{secs}s"),
+        None => "-".to_owned(),
+    };
+    let limit = match limit_minutes {
+        Some(mins) if mins >= 60 && mins.is_multiple_of(60) => format!("{}h", mins / 60),
+        Some(mins) if mins >= 60 => format!("{}h{:02}m", mins / 60, mins % 60),
+        Some(mins) => format!("{mins}m"),
+        None => "inf".to_owned(),
+    };
+    format!("{elapsed} / {limit}")
+}
+
+/// Format a Slurm partition's optional max wall-clock time limit (`max_time_minutes`).
+#[must_use]
+pub fn format_slurm_max_time(max_time_minutes: Option<u32>) -> String {
+    match max_time_minutes {
+        Some(mins) if mins >= 1_440 && mins.is_multiple_of(1_440) => {
+            format!("{}d", mins / 1_440)
+        }
+        Some(mins) if mins >= 60 && mins.is_multiple_of(60) => format!("{}h", mins / 60),
+        Some(mins) if mins >= 60 => format!("{}h{:02}m", mins / 60, mins % 60),
+        Some(mins) => format!("{mins}m"),
+        None => "UNLIMITED".to_owned(),
+    }
+}
+
+/// RBAC gate for Slurm job submission and cancellation (`can_mutate_work || is_admin`).
+#[must_use]
+pub const fn slurm_mutation_allowed(perms: CallerPermissions) -> bool {
+    perms.can_mutate_work || perms.is_admin
 }
 
 #[cfg(test)]
@@ -11739,5 +12464,409 @@ mod tests {
             admit.tenant.as_ref().map(TenantId::as_str),
             Some("alice@example.com")
         );
+    }
+
+    #[test]
+    fn pane_lease_auto_renew_trigger_and_live_ttl_pill_countdown() {
+        let alice = CallerWhoamiDto {
+            principal: "alice@example.com".to_owned(),
+            machine: "laptop-a".to_owned(),
+            user_login: Some("alice@example.com".to_owned()),
+            token_id: None,
+            role: TokenRole::RepoWriter,
+            allowed_repos: vec!["*".to_owned()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: false,
+            can_control_panes: true,
+            is_admin: false,
+        };
+        let bob = CallerWhoamiDto {
+            principal: "bob@example.com".to_owned(),
+            machine: "desktop-b".to_owned(),
+            user_login: Some("bob@example.com".to_owned()),
+            token_id: None,
+            role: TokenRole::Admin,
+            allowed_repos: vec!["*".to_owned()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: true,
+            can_control_panes: true,
+            is_admin: true,
+        };
+
+        // TTL formatting checks
+        assert_eq!(
+            format_pane_lease_remaining(1_000_000 + 252_000, 1_000_000),
+            "4m12s"
+        );
+        assert_eq!(
+            format_pane_lease_remaining(1_000_000 + 45_000, 1_000_000),
+            "45s"
+        );
+        assert_eq!(format_pane_lease_remaining(1_000_000, 1_000_000), "0s");
+        assert_eq!(format_pane_lease_remaining(900_000, 1_000_000), "0s");
+        assert_eq!(
+            format_pane_lease_remaining(1_000_000 + 3_720_000, 1_000_000),
+            "1h02m"
+        );
+
+        // Live pill countdown + amber tone when < 1m remaining
+        let now = 1_000_000;
+        let leased_healthy = PaneControlStateDto {
+            machine: "aspen3".to_owned(),
+            pane_id: "p1".to_owned(),
+            controller: Some("alice@example.com".to_owned()),
+            controller_machine: Some("laptop-a".to_owned()),
+            fence: 4,
+            expires_ms: Some(now + 252_000), // 4m12s
+            observers: vec!["alice@example.com".to_owned(), "bob@example.com".to_owned()],
+            observer_count: 2,
+        };
+        let ui_healthy = derive_pane_control_ui_at(Some(&leased_healthy), Some(&alice), Some(now));
+        assert_eq!(ui_healthy.pill_label, "CTRL: @alice (4m12s) · 2 watching");
+        assert_eq!(ui_healthy.tone, SignalTone::Success);
+        assert!(ui_healthy.is_controller);
+
+        // Above 1/3 of DEFAULT_PANE_LEASE_MS (100s): should NOT renew yet
+        assert!(!should_auto_renew_pane_control(
+            Some(&leased_healthy),
+            Some(&alice),
+            now,
+            false
+        ));
+
+        // At <= 1/3 of DEFAULT_PANE_LEASE_MS (<= 100s) and held by caller: MUST renew
+        let mut leased_due = leased_healthy.clone();
+        leased_due.expires_ms = Some(now + 55_000); // 55s (< 1m -> amber + renew due)
+        let ui_warn = derive_pane_control_ui_at(Some(&leased_due), Some(&alice), Some(now));
+        assert_eq!(ui_warn.pill_label, "CTRL: @alice (55s) · 2 watching");
+        assert_eq!(ui_warn.tone, SignalTone::Warning);
+        assert!(should_auto_renew_pane_control(
+            Some(&leased_due),
+            Some(&alice),
+            now,
+            false
+        ));
+
+        // Guard prevents duplicate in-flight renew requests
+        assert!(!should_auto_renew_pane_control(
+            Some(&leased_due),
+            Some(&alice),
+            now,
+            true
+        ));
+        // Non-controller must NEVER auto-renew someone else's lease
+        assert!(!should_auto_renew_pane_control(
+            Some(&leased_due),
+            Some(&bob),
+            now,
+            false
+        ));
+        // Expired lease must not auto-renew (should_renew_pane_lease requires exp > now)
+        let mut leased_expired = leased_due.clone();
+        leased_expired.expires_ms = Some(now);
+        assert!(!should_auto_renew_pane_control(
+            Some(&leased_expired),
+            Some(&alice),
+            now,
+            false
+        ));
+    }
+
+    #[test]
+    fn claim_ttl_urgency_badge_classification_and_renew_session_parsing() {
+        let now = 5_000_000;
+        let healthy = classify_claim_ttl_badge(now + 42 * 60_000, now);
+        assert_eq!(healthy.urgency, LeaseUrgency::Healthy);
+        assert_eq!(healthy.label, "42m");
+        assert_eq!(healthy.tone, SignalTone::Success);
+
+        let soon = classify_claim_ttl_badge(now + 8 * 60_000, now);
+        assert_eq!(soon.urgency, LeaseUrgency::ExpiringSoon);
+        assert_eq!(soon.label, "8m!");
+        assert_eq!(soon.tone, SignalTone::Warning);
+
+        let critical = classify_claim_ttl_badge(now + 60_000, now);
+        assert_eq!(critical.urgency, LeaseUrgency::Critical);
+        assert_eq!(critical.label, "1m!!");
+        assert_eq!(critical.tone, SignalTone::Danger);
+
+        let critical_secs = classify_claim_ttl_badge(now + 45_000, now);
+        assert_eq!(critical_secs.urgency, LeaseUrgency::Critical);
+        assert_eq!(critical_secs.label, "45s!!");
+        assert_eq!(critical_secs.tone, SignalTone::Danger);
+
+        let expired = classify_claim_ttl_badge(now, now);
+        assert_eq!(expired.urgency, LeaseUrgency::Expired);
+        assert_eq!(expired.label, "EXPIRED");
+        assert_eq!(expired.tone, SignalTone::Danger);
+
+        // Claim side-map metadata + active session collection
+        let claims_val = serde_json::json!({
+            "claims": [
+                {
+                    "identity": "clm-1",
+                    "expires_ms": now + 42 * 60_000,
+                    "holder": { "tool": "codex", "host": "aspen3", "session": "sess-42" }
+                },
+                {
+                    "identity": "clm-2",
+                    "expires_ms": now + 8 * 60_000,
+                    "holder": { "tool": "codex", "host": "aspen3", "session": "sess-42" }
+                }
+            ]
+        });
+        let meta = parse_claim_meta_json(&claims_val);
+        assert_eq!(
+            meta.get("clm-1").and_then(|m| m.expires_ms),
+            Some(now + 42 * 60_000)
+        );
+        assert_eq!(
+            meta.get("clm-1").and_then(|m| m.session.as_deref()),
+            Some("sess-42")
+        );
+        let rows = vec![
+            ClaimRow {
+                identity: "clm-1".to_owned(),
+                scope: "onixresearch/kiln crates/a".to_owned(),
+                holder: "codex@aspen3".to_owned(),
+                fence: 10,
+                purpose: "edit".to_owned(),
+            },
+            ClaimRow {
+                identity: "clm-2".to_owned(),
+                scope: "onixresearch/kiln crates/b".to_owned(),
+                holder: "codex@aspen3".to_owned(),
+                fence: 11,
+                purpose: "edit".to_owned(),
+            },
+        ];
+        assert_eq!(
+            active_claim_sessions(&rows, &meta),
+            vec![("sess-42".to_owned(), 2)]
+        );
+
+        // Single-claim bumped fence parsing & notice formatting
+        let renew_resp_val = serde_json::json!({
+            "outcome": "renewed",
+            "claim": { "identity": "clm-1", "fence": 11, "expires_ms": now + 3_600_000 },
+            "next_renew_after_ms": 1_200_000
+        });
+        assert_eq!(parse_renew_claim_bumped_fence(&renew_resp_val), Some(11));
+        assert_eq!(
+            format_renew_claim_notice(
+                "onixresearch/kiln crates/a",
+                10,
+                Some(11),
+                CLAIM_RENEW_MINUTES
+            ),
+            "Renewed claim onixresearch/kiln crates/a (+60m, fence 10 -> 11)."
+        );
+
+        // RenewSessionRequest validation (positive & negative)
+        let req = build_renew_session_request("sess-42", Some("codex"), Some(60))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(req.session, "sess-42");
+        assert_eq!(req.tool.as_deref(), Some("codex"));
+        assert_eq!(req.lease_minutes, Some(60));
+        assert!(build_renew_session_request("   ", None, Some(60)).is_err());
+        assert!(build_renew_session_request("bad\nsess", None, Some(60)).is_err());
+        assert!(build_renew_session_request("sess-42", None, Some(0)).is_err());
+
+        // RenewSessionResponse parsing & notice banner
+        let id_hex = "a".repeat(64);
+        let batch_json = serde_json::json!({
+            "session": "sess-42",
+            "renewed": [
+                {
+                    "identity": id_hex,
+                    "scope": "onixresearch/kiln crates/a",
+                    "previous_fence": 10,
+                    "fence": 11,
+                    "expires_ms": now + 3_600_000,
+                    "next_renew_after_ms": 1_200_000
+                }
+            ],
+            "skipped": []
+        });
+        let parsed =
+            parse_renew_session_response_json(&batch_json).unwrap_or_else(|| unreachable!());
+        assert_eq!(parsed.session, "sess-42");
+        assert_eq!(parsed.renewed.len(), 1);
+        assert_eq!(parsed.renewed.first().map(|c| c.fence), Some(11));
+        assert_eq!(
+            format_renew_session_notice(&parsed),
+            "Renewed session 'sess-42': onixresearch/kiln crates/a (fence 10 -> 11)."
+        );
+    }
+
+    #[test]
+    fn slurm_status_submit_cancel_and_compute_provider_kind_slurm() {
+        // ComputeProviderKind::Slurm integration in compute scale payload
+        assert_eq!(
+            compute_provider_wire_str(ComputeProviderKind::Slurm),
+            "slurm"
+        );
+        assert_eq!(compute_provider_label(ComputeProviderKind::Slurm), "SLURM");
+        assert_eq!(
+            parse_compute_provider_kind("slurm"),
+            Ok(ComputeProviderKind::Slurm)
+        );
+        assert!(parse_compute_provider_kind("unknown_backend").is_err());
+
+        let scale_payload = build_compute_scale_payload(&ComputeScaleInput {
+            pool_id: "gpu-slurm",
+            provider: compute_provider_wire_str(ComputeProviderKind::Slurm),
+            min_workers: 1,
+            max_workers: 8,
+            queue_depth: 12,
+            active_workers: 2,
+            idle_workers: 0,
+            pressure_permille: 650,
+        });
+        assert_eq!(
+            scale_payload
+                .pointer("/spec/provider")
+                .and_then(Value::as_str),
+            Some("slurm")
+        );
+        assert_eq!(
+            scale_payload
+                .pointer("/spec/pool_id")
+                .and_then(Value::as_str),
+            Some("gpu-slurm")
+        );
+
+        // SlurmClusterStatusDto parsing (configured + unconfigured)
+        let status_json = serde_json::json!({
+            "configured": true,
+            "enabled": true,
+            "cluster": "aspen-hpc",
+            "default_partition": "gpu",
+            "allowed_partitions": ["gpu", "cpu"],
+            "active_jobs": 2,
+            "max_in_flight": 16,
+            "cached_at_ms": 9_000,
+            "partitions": [
+                {
+                    "name": "gpu",
+                    "state": "up",
+                    "nodes_idle": 3,
+                    "nodes_allocated": 1,
+                    "nodes_total": 4,
+                    "cpus_idle": 192,
+                    "cpus_total": 256,
+                    "gpus_idle": 24,
+                    "gpus_total": 32,
+                    "max_time_minutes": 1440
+                }
+            ],
+            "jobs": [
+                {
+                    "correlation_id": "0123456789abcdef0123456789abcdef",
+                    "external_ref": "slurm:4821",
+                    "name": "kiln-train",
+                    "partition": "gpu",
+                    "state": "RUNNING",
+                    "phase": "running",
+                    "cpus": 8,
+                    "memory_mb": 32768,
+                    "gpus": 2,
+                    "tenant": "alice",
+                    "elapsed_secs": 725,
+                    "time_limit_minutes": 120
+                }
+            ]
+        });
+        let status = parse_slurm_status_json(&status_json).unwrap_or_else(|| unreachable!());
+        assert!(status.configured && status.enabled);
+        assert_eq!(status.cluster.as_deref(), Some("aspen-hpc"));
+        assert_eq!(status.active_jobs, 2);
+        assert_eq!(status.max_in_flight, 16);
+        assert_eq!(status.partitions.len(), 1);
+        assert_eq!(status.jobs.len(), 1);
+        assert_eq!(classify_slurm_partition_tone("up"), SignalTone::Success);
+        assert_eq!(classify_slurm_partition_tone("drain"), SignalTone::Warning);
+        assert_eq!(classify_slurm_partition_tone("down"), SignalTone::Danger);
+        assert_eq!(classify_slurm_phase_tone("running"), SignalTone::Success);
+        assert_eq!(classify_slurm_phase_tone("pending"), SignalTone::Queued);
+        assert_eq!(classify_slurm_phase_tone("failed"), SignalTone::Danger);
+        assert_eq!(
+            format_slurm_elapsed_limit(Some(725), Some(120)),
+            "12m05s / 2h"
+        );
+        assert_eq!(format_slurm_max_time(Some(1440)), "1d");
+        assert_eq!(format_slurm_max_time(None), "UNLIMITED");
+
+        // SlurmSubmitRequest validation & JSON serialization (positive + negative)
+        let valid_form = SlurmSubmitForm {
+            partition: "gpu".to_owned(),
+            cpus: "8".to_owned(),
+            mem_mb: "16384".to_owned(),
+            gpus: "2".to_owned(),
+            time_min: "90".to_owned(),
+            command: "nix build .#train".to_owned(),
+        };
+        let req =
+            build_slurm_submit_request(&valid_form, Some(55)).unwrap_or_else(|_| unreachable!());
+        assert_eq!(req.partition, "gpu");
+        assert_eq!(req.cpus, 8);
+        assert_eq!(req.memory_mb, 16_384);
+        assert_eq!(req.gpus, 2);
+        assert_eq!(req.time_limit_minutes, 90);
+        assert_eq!(req.command, vec!["nix", "build", ".#train"]);
+        assert_eq!(req.expected_rv, Some(55));
+        let wire = serde_json::to_string(&req).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<SlurmSubmitRequest>(&wire).ok(),
+            Some(req)
+        );
+
+        // Negative validation cases
+        let mut bad = valid_form.clone();
+        bad.partition = "bad partition!".to_owned();
+        assert!(build_slurm_submit_request(&bad, None).is_err());
+
+        let mut zero_cpu = valid_form.clone();
+        zero_cpu.cpus = "0".to_owned();
+        assert!(build_slurm_submit_request(&zero_cpu, None).is_err());
+
+        let mut low_mem = valid_form.clone();
+        low_mem.mem_mb = "64".to_owned();
+        assert!(build_slurm_submit_request(&low_mem, None).is_err());
+
+        let mut empty_cmd = valid_form;
+        empty_cmd.command = "   ".to_owned();
+        assert!(build_slurm_submit_request(&empty_cmd, None).is_err());
+
+        // SlurmCancelRequest validation (positive + path traversal rejected)
+        let (subpath, cancel_req) =
+            build_slurm_cancel_request("job-4821_ok", Some("operator stop"))
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(subpath, "/slurm/jobs/job-4821_ok/cancel");
+        assert_eq!(cancel_req.reason.as_deref(), Some("operator stop"));
+        assert!(build_slurm_cancel_request("../escape", None).is_err());
+        assert!(build_slurm_cancel_request("bad!id", None).is_err());
+
+        // RBAC helper check
+        let ro = CallerPermissions {
+            can_mutate_work: false,
+            can_write_cairn: false,
+            can_manage_projects: false,
+            can_control_panes: false,
+            is_admin: false,
+        };
+        assert!(!slurm_mutation_allowed(ro));
+        let writer = CallerPermissions {
+            can_mutate_work: true,
+            ..ro
+        };
+        assert!(slurm_mutation_allowed(writer));
+        let admin = CallerPermissions {
+            is_admin: true,
+            ..ro
+        };
+        assert!(slurm_mutation_allowed(admin));
     }
 }

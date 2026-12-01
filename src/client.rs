@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiln_fleet_core::wire_types::{
     CallerWhoamiDto, FairnessStatusDto, PaneControlStateDto, PresenceEntryDto,
-    PresenceHeartbeatRequest,
+    PresenceHeartbeatRequest, RenewSessionRequest, RenewSessionResponse, SlurmCancelRequest,
+    SlurmClusterStatusDto, SlurmJobSummaryDto, SlurmSubmitRequest,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -19,24 +20,27 @@ use crate::core::{
     DEFAULT_REMOTE_URL, DEFAULT_STREAM_HISTORY_LINES, EtagCache, FetchOutcome, HerdrPaneMeta,
     LivePolicyView, MergeTrainStatusView, PaneRow, PendingMutation, PrApprovalView,
     ProjectRecordView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch, WorkItemMeta,
-    WorkQueueSummary, WorkRow, WorkloadIdentityView, api_prefix, build_admit_work_request,
-    build_attempt_prompt_payload, build_cairn_archive_request, build_cairn_artifact_request_cas,
-    build_cairn_create_request, build_cairn_depend_request, build_cairn_detail_subpath,
-    build_cairn_promote_request, build_cairn_validate_request, build_cancel_work_typed,
-    build_compute_scale_payload, build_enroll_project_request_cas, build_force_clear_request,
-    build_merge_train_dequeue_request, build_merge_train_pause_request,
+    WorkQueueSummary, WorkRow, WorkloadIdentityView, abbreviate_id, api_prefix,
+    build_admit_work_request, build_attempt_prompt_payload, build_cairn_archive_request,
+    build_cairn_artifact_request_cas, build_cairn_create_request, build_cairn_depend_request,
+    build_cairn_detail_subpath, build_cairn_promote_request, build_cairn_validate_request,
+    build_cancel_work_typed, build_compute_scale_payload, build_enroll_project_request_cas,
+    build_force_clear_request, build_merge_train_dequeue_request, build_merge_train_pause_request,
     build_merge_train_resume_request, build_pane_capture_ansi_subpath, build_pane_capture_subpath,
     build_pane_control_acquire_request, build_pane_control_release_request,
     build_pane_control_subpath, build_pane_stream_subpath, build_promote_work_fleet_typed,
-    build_remove_project_request_cas, build_reprioritize_work_typed_cas,
-    build_reset_work_budget_typed, build_window_interrupt_request, build_window_keys_typed,
-    build_window_send_typed, classify_conflict_response, enrich_work_meta_with_fallbacks,
-    pane_meta_key, parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json,
-    parse_bulk_windows_json, parse_cairn_changes_json, parse_cairn_detail_json,
-    parse_cairn_validation_json, parse_claims_json, parse_fairness_status_json,
-    parse_live_policy_json, parse_machines_json, parse_merge_train_status_json,
-    parse_pane_control_state_json, parse_presence_list_json, parse_projects_json,
-    parse_reconcile_plan_json, parse_remediation_plan_json, parse_snapshot_json, parse_tokens_json,
+    build_remove_project_request_cas, build_renew_session_request,
+    build_reprioritize_work_typed_cas, build_reset_work_budget_typed, build_slurm_cancel_request,
+    build_window_interrupt_request, build_window_keys_typed, build_window_send_typed,
+    classify_conflict_response, enrich_work_meta_with_fallbacks, format_renew_claim_notice,
+    format_renew_session_notice, pane_meta_key, parse_approvals_json, parse_attempts_json,
+    parse_autoscale_decision_json, parse_bulk_windows_json, parse_cairn_changes_json,
+    parse_cairn_detail_json, parse_cairn_validation_json, parse_claim_meta_json, parse_claims_json,
+    parse_fairness_status_json, parse_live_policy_json, parse_machines_json,
+    parse_merge_train_status_json, parse_pane_control_state_json, parse_presence_list_json,
+    parse_projects_json, parse_reconcile_plan_json, parse_remediation_plan_json,
+    parse_renew_claim_bumped_fence, parse_renew_session_response_json,
+    parse_slurm_job_summary_json, parse_slurm_status_json, parse_snapshot_json, parse_tokens_json,
     parse_watch_poll_batch, parse_whoami_json, parse_windows_json, parse_windows_meta_json,
     parse_work_json, parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
     sanitize_bearer_token, summarize_pane_osc7501,
@@ -440,6 +444,90 @@ pub fn release_pane_control(
         .ok_or_else(|| MutationError::Message(format!("decode {url}: unexpected pane control")))
 }
 
+/// Batch-renew all live claims held by a session via `POST {prefix}/claims/renew-session`.
+pub fn renew_session_claims(
+    base_url: &str,
+    request: &RenewSessionRequest,
+) -> Result<RenewSessionResponse, MutationError> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/claims/renew-session");
+    let val = post_json_value(agent(), base_url, &url, request)?;
+    parse_renew_session_response_json(&val).ok_or_else(|| {
+        MutationError::Message(format!("decode {url}: unexpected renew-session payload"))
+    })
+}
+
+/// Conditional `GET {prefix}/slurm/status` with `If-None-Match` / `304 Not Modified`
+/// backed by `cache`, falling back gracefully to `Ok(FetchOutcome::Modified(None))` when
+/// an older coordinator returns HTTP `404`.
+pub fn fetch_slurm_status(
+    base_url: &str,
+    cache: &mut EtagCache,
+) -> Result<FetchOutcome<Option<SlurmClusterStatusDto>>, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/slurm/status");
+    let mut req = apply_auth(agent().get(&url));
+    if let Some(etag) = cache.get(&url) {
+        req = req.set("If-None-Match", etag);
+    }
+    match req.call() {
+        Ok(resp) => {
+            if let Some(etag) = resp.header("ETag") {
+                cache.record(&url, etag);
+            }
+            if resp.status() == 304 {
+                return Ok(FetchOutcome::NotModified);
+            }
+            let val = resp
+                .into_json::<Value>()
+                .map_err(|err| format!("decode {url}: {err}"))?;
+            Ok(FetchOutcome::Modified(parse_slurm_status_json(&val)))
+        }
+        Err(ureq::Error::Status(304, resp)) => {
+            if let Some(etag) = resp.header("ETag") {
+                cache.record(&url, etag);
+            }
+            Ok(FetchOutcome::NotModified)
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(FetchOutcome::Modified(None)),
+        Err(err) => Err(format!("GET {url}: {err}")),
+    }
+}
+
+fn fetch_slurm_status_global(
+    base_url: &str,
+) -> Option<FetchOutcome<Option<SlurmClusterStatusDto>>> {
+    let mut guard = etag_cache().lock().ok()?;
+    fetch_slurm_status(base_url, &mut guard).ok()
+}
+
+/// Submit a bounded Slurm batch job via `POST {prefix}/slurm/submit` (handling `409 Conflict`
+/// as [`MutationError::Conflict`]).
+pub fn submit_slurm_job(
+    base_url: &str,
+    request: &SlurmSubmitRequest,
+) -> Result<SlurmJobSummaryDto, MutationError> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/slurm/submit");
+    let val = post_json_value(agent(), base_url, &url, request)?;
+    parse_slurm_job_summary_json(&val).ok_or_else(|| {
+        MutationError::Message(format!("decode {url}: unexpected slurm job payload"))
+    })
+}
+
+/// Cancel a Slurm batch job via `POST {prefix}/slurm/jobs/{id}/cancel`.
+pub fn cancel_slurm_job(
+    base_url: &str,
+    id: &str,
+    request: &SlurmCancelRequest,
+) -> Result<String, MutationError> {
+    let (subpath, validated_req) = build_slurm_cancel_request(id, request.reason.as_deref())?;
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}{subpath}");
+    post_json(agent(), base_url, &url, &validated_req)?;
+    Ok(format!("Cancelled Slurm job {}.", abbreviate_id(id, 12)))
+}
+
 /// Decoded work queue payload returned by [`fetch_work_scoped`].
 #[derive(Clone, Debug)]
 pub struct WorkScopeBatch {
@@ -692,6 +780,10 @@ fn fetch_legacy_snapshot(
         fetch_fairness(client, base_url, prefix).or_else(|| prev.and_then(|s| s.fairness.clone()));
     let presence = fetch_presence(client, base_url, prefix)
         .unwrap_or_else(|| prev.map(|s| s.presence.clone()).unwrap_or_default());
+    let slurm_status = match fetch_slurm_status_global(base_url) {
+        Some(FetchOutcome::Modified(s)) => s,
+        Some(FetchOutcome::NotModified) | None => prev.and_then(|s| s.slurm_status.clone()),
+    };
 
     match machines_res {
         Ok(machines_val) => {
@@ -699,6 +791,10 @@ fn fetch_legacy_snapshot(
             let claims = claims_res
                 .as_ref()
                 .map(parse_claims_json)
+                .unwrap_or_default();
+            let claim_meta = claims_res
+                .as_ref()
+                .map(parse_claim_meta_json)
                 .unwrap_or_default();
             let (work, mut work_meta, work_summary) = match work_res {
                 Ok(FetchOutcome::Modified(ref val)) => {
@@ -732,6 +828,7 @@ fn fetch_legacy_snapshot(
             CockpitSnapshot {
                 machines,
                 claims,
+                claim_meta,
                 work,
                 work_meta,
                 work_summary,
@@ -754,6 +851,7 @@ fn fetch_legacy_snapshot(
                 whoami,
                 fairness,
                 presence,
+                slurm_status,
             }
         }
         Err(err) => CockpitSnapshot {
@@ -832,6 +930,12 @@ pub fn fetch_snapshot_cached(
                 next.presence = presence;
                 changed = true;
             }
+            if let Some(FetchOutcome::Modified(slurm_status)) = fetch_slurm_status_global(base_url)
+                && next.slurm_status != slurm_status
+            {
+                next.slurm_status = slurm_status;
+                changed = true;
+            }
 
             if changed {
                 FetchOutcome::Modified(next)
@@ -900,6 +1004,19 @@ pub fn fetch_snapshot_cached(
                     .or_else(|| prev.and_then(|s| s.fairness.clone()));
                 snap.presence = fetch_presence(client, base_url, prefix)
                     .unwrap_or_else(|| prev.map(|s| s.presence.clone()).unwrap_or_default());
+                match fetch_slurm_status_global(base_url) {
+                    Some(FetchOutcome::Modified(slurm_status)) => snap.slurm_status = slurm_status,
+                    Some(FetchOutcome::NotModified) => {
+                        if let Some(prev_snap) = prev {
+                            snap.slurm_status = prev_snap.slurm_status.clone();
+                        }
+                    }
+                    None => {
+                        if snap.slurm_status.is_none() {
+                            snap.slurm_status = prev.and_then(|s| s.slurm_status.clone());
+                        }
+                    }
+                }
                 FetchOutcome::Modified(snap)
             } else {
                 FetchOutcome::Modified(fetch_legacy_snapshot(
@@ -1061,14 +1178,25 @@ pub fn execute_mutation(
             identity,
             fence,
             scope,
-        } => (
-            format!("/claims/{identity}/renew"),
-            serde_json::json!({
-                "fence": fence,
-                "lease_minutes": CLAIM_RENEW_MINUTES
-            }),
-            format!("Renewed claim {scope} (+{CLAIM_RENEW_MINUTES}m)."),
-        ),
+        } => {
+            let url = format!("{base_url}{prefix}/claims/{identity}/renew");
+            let val = post_json_value(
+                client,
+                base_url,
+                &url,
+                &serde_json::json!({
+                    "fence": fence,
+                    "lease_minutes": CLAIM_RENEW_MINUTES
+                }),
+            )?;
+            let bumped = parse_renew_claim_bumped_fence(&val);
+            return Ok(MutationOutcome::text(format_renew_claim_notice(
+                scope,
+                *fence,
+                bumped,
+                CLAIM_RENEW_MINUTES,
+            )));
+        }
         PendingMutation::ReleaseClaim {
             identity,
             fence,
@@ -1556,6 +1684,38 @@ pub fn execute_mutation(
             post_json(client, base_url, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Archived Cairn change '{change_id}' on {repository}."
+            )));
+        }
+        PendingMutation::RenewSession {
+            session,
+            tool,
+            lease_minutes,
+        } => {
+            let req = build_renew_session_request(session, tool.as_deref(), *lease_minutes)?;
+            let resp = renew_session_claims(base_url, &req)?;
+            return Ok(MutationOutcome::text(format_renew_session_notice(&resp)));
+        }
+        PendingMutation::SubmitSlurmJob { request } => {
+            let job = submit_slurm_job(base_url, request)?;
+            return Ok(MutationOutcome::text(format!(
+                "Submitted Slurm job {} ({}) on {}.",
+                abbreviate_id(&job.correlation_id, 12),
+                job.external_ref,
+                job.partition,
+            )));
+        }
+        PendingMutation::CancelSlurmJob {
+            job_id,
+            external_ref,
+            reason,
+        } => {
+            let req = SlurmCancelRequest {
+                reason: Some(reason.clone()),
+            };
+            let _ = cancel_slurm_job(base_url, job_id, &req)?;
+            return Ok(MutationOutcome::text(format!(
+                "Cancelled Slurm job {} ({external_ref}).",
+                abbreviate_id(job_id, 12),
             )));
         }
     };

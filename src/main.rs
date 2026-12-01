@@ -30,32 +30,37 @@ use crate::client::{
     MutationError, MutationOutcome, PaneCaptureResult, WatchStepOutcome, WorkScopeBatch,
 };
 use crate::core::{
-    AutoscaleDecisionView, COCKPIT_TABS, CairnArtifactTab, CairnChangeDetailView, CairnCreateForm,
+    AutoscaleDecisionView, AutoscaleProviderKind, CLAIM_RENEW_MINUTES, COCKPIT_TABS,
+    COMPUTE_SCALE_PROVIDERS, CairnArtifactTab, CairnChangeDetailView, CairnCreateForm,
     CairnPromoteForm, CairnStageFilter, CairnValidationResultView, CallerPermissions,
     CockpitSnapshot, CockpitTab, ComputeScaleInput, ConflictBanner, DEFAULT_AUTOSCALE_MAX_WORKERS,
     DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE,
-    DEFAULT_AUTOSCALE_PROVIDER, DEFAULT_CAIRN_ARCHIVE_REASON,
-    DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS, DEFAULT_CAIRN_PROMOTE_PRIORITY,
-    DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
+    DEFAULT_CAIRN_ARCHIVE_REASON, DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
+    DEFAULT_CAIRN_PROMOTE_PRIORITY, DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL,
+    DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DEFAULT_SLURM_CANCEL_REASON,
     DEFAULT_WORK_CANCEL_REASON, DeltaApplyOutcome, FetchOutcome, GaugeAnimator, LivePolicyView,
     MAX_MACHINE_SLOT_CAP, MAX_TOP_CAIRN_REPOS, MAX_TOP_WORK_REPOS, MAX_WORK_PRIORITY,
     PendingMutation, ProjectEnrollForm, RemediationPreview, SAMPLE_EGGLOG_MERGE,
-    SAMPLE_EGGLOG_WORKFLOW, TARGET_FRAME_SECS, WORK_PAGE_SIZE, WorkAdmitForm, WorkSortMode,
-    WorkStatusFilter, abbreviate_id, active_attempt_count, apply_watch_batch,
-    build_compute_scale_payload, build_panes_view_model, build_presence_heartbeat_request,
+    SAMPLE_EGGLOG_WORKFLOW, SlurmSubmitForm, TARGET_FRAME_SECS, WORK_PAGE_SIZE, WorkAdmitForm,
+    WorkSortMode, WorkStatusFilter, abbreviate_id, active_attempt_count, active_claim_sessions,
+    apply_watch_batch, build_compute_scale_payload, build_panes_view_model,
+    build_presence_heartbeat_request, build_renew_session_request, build_slurm_submit_request,
     check_freshness, classify_attempt_phase_tone, classify_cairn_stage_tone,
-    classify_egglog_output, classify_herdr_pane_badge, classify_merge_train_status_tone,
-    classify_work_badge, condition_signal_tone, derive_pane_control_ui,
-    filter_and_sort_work_scoped, filter_cairn_changes, finalizer_clearable_keys,
-    format_condition_badge_label, format_endpoint_label, format_herdr_pane_subtitle,
-    format_machine_conditions_summary, format_plain_snapshot, format_viewing_indicator,
-    format_whoami_badge, format_work_secondary_meta, machine_matches_filter, matches_filter,
-    merge_train_entry_matches_filter, normalize_attempt_prompt, normalize_force_clear_reason,
-    pane_meta_key, project_matches_filter, summarize_cairn_repos, summarize_cairn_stages,
-    summarize_fairness_strip, summarize_work_queue, summarize_work_repos, tab_label,
-    validate_cairn_create_form, validate_cairn_promote_inputs, validate_project_enroll_form,
-    validate_work_admit_form, verify_egglog_offline, viewers_for_cairn_change, viewers_for_pane,
-    work_meta_key,
+    classify_claim_ttl_badge, classify_egglog_output, classify_herdr_pane_badge,
+    classify_merge_train_status_tone, classify_slurm_partition_tone, classify_slurm_phase_tone,
+    classify_work_badge, compute_provider_label, compute_provider_wire_str, condition_signal_tone,
+    default_compute_scale_provider, derive_pane_control_ui_at, filter_and_sort_work_scoped,
+    filter_cairn_changes, finalizer_clearable_keys, format_condition_badge_label,
+    format_endpoint_label, format_herdr_pane_subtitle, format_machine_conditions_summary,
+    format_plain_snapshot, format_slurm_elapsed_limit, format_slurm_max_time,
+    format_viewing_indicator, format_whoami_badge, format_work_secondary_meta,
+    machine_matches_filter, matches_filter, merge_train_entry_matches_filter,
+    normalize_attempt_prompt, normalize_force_clear_reason, pane_meta_key, project_matches_filter,
+    should_auto_renew_pane_control, slurm_mutation_allowed, summarize_cairn_repos,
+    summarize_cairn_stages, summarize_fairness_strip, summarize_work_queue, summarize_work_repos,
+    tab_label, validate_cairn_create_form, validate_cairn_promote_inputs,
+    validate_project_enroll_form, validate_work_admit_form, verify_egglog_offline,
+    viewers_for_cairn_change, viewers_for_pane, work_meta_key,
 };
 use crate::rio_terminal::{HcRioSession, HcTransportKind, RioTerminalAction, RioTerminalCanvas};
 use crate::theme::{
@@ -194,6 +199,7 @@ struct CockpitApp {
     loading: bool,
     rio_session: Option<HcRioSession>,
     pane_control: Option<PaneControlStateDto>,
+    pane_control_renew_inflight: bool,
     rio_focused: bool,
     rio_interactive: bool,
     rio_quick_send: String,
@@ -202,6 +208,7 @@ struct CockpitApp {
     pane_capture_live: bool,
     pane_capture_inflight: bool,
     capture_in_flight: Option<(String, String)>,
+    claim_renew_session_input: String,
     work_status_filter: WorkStatusFilter,
     work_repo_filter: Option<String>,
     work_mine_only: bool,
@@ -212,7 +219,9 @@ struct CockpitApp {
     work_show_all: bool,
     remediation_preview: Option<RemediationPreview>,
     live_policy: Option<LivePolicyView>,
+    compute_scale_provider: AutoscaleProviderKind,
     autoscale_decision: Option<AutoscaleDecisionView>,
+    slurm_submit_form: SlurmSubmitForm,
     project_show_enroll_form: bool,
     project_enroll_form: ProjectEnrollForm,
     project_slug_edited: bool,
@@ -259,12 +268,23 @@ enum Message {
     PreviewRemediation,
     RemediationPreviewed(u64, Result<RemediationPreview, String>),
     PlanComputeScale,
+    SelectComputeScaleProvider(AutoscaleProviderKind),
     ComputeScalePlanned(u64, Result<AutoscaleDecisionView, String>),
+    ClaimRenewSessionInputChanged(String),
+    RequestRenewSession(Option<String>),
+    SlurmPartitionChanged(String),
+    SlurmCpusChanged(String),
+    SlurmMemChanged(String),
+    SlurmGpusChanged(String),
+    SlurmTimeChanged(String),
+    SlurmCommandChanged(String),
+    SubmitSlurmJobForm,
     OpenRioPane(String, String),
     PaneControlLoaded(u64, Result<PaneControlStateDto, String>),
     AcquirePaneControl(bool),
     ReleasePaneControl(bool),
     PaneControlMutated(u64, Result<PaneControlStateDto, MutationError>),
+    PaneControlAutoRenewed(u64, Result<PaneControlStateDto, MutationError>),
     PresenceHeartbeatSent(u64, Result<PresenceEntryDto, String>),
     RioPtyTick,
     RioAction(RioTerminalAction),
@@ -363,6 +383,7 @@ impl CockpitApp {
             loading: true,
             rio_session: None,
             pane_control: None,
+            pane_control_renew_inflight: false,
             rio_focused: false,
             rio_interactive: false,
             rio_quick_send: String::new(),
@@ -371,6 +392,7 @@ impl CockpitApp {
             pane_capture_live: true,
             pane_capture_inflight: false,
             capture_in_flight: None,
+            claim_renew_session_input: String::new(),
             work_status_filter: WorkStatusFilter::All,
             work_repo_filter: None,
             work_mine_only: false,
@@ -381,7 +403,9 @@ impl CockpitApp {
             work_show_all: false,
             remediation_preview: None,
             live_policy: None,
+            compute_scale_provider: default_compute_scale_provider(),
             autoscale_decision: None,
+            slurm_submit_form: SlurmSubmitForm::default(),
             project_show_enroll_form: false,
             project_enroll_form: ProjectEnrollForm::default(),
             project_slug_edited: false,
@@ -422,6 +446,7 @@ impl CockpitApp {
     fn detach_rio_session(&mut self) {
         self.rio_session = None;
         self.pane_control = None;
+        self.pane_control_renew_inflight = false;
         self.rio_focused = false;
         self.pane_capture_inflight = false;
         self.capture_in_flight = None;
@@ -547,17 +572,35 @@ impl CockpitApp {
                         move |res| Message::SseEventArrived(ep_gen, res),
                     ));
                 }
-                if let Some(session) = &self.rio_session
-                    && self.tick_count.is_multiple_of(3)
-                {
-                    let url = self.url.clone();
-                    let machine = session.machine.clone();
-                    let pane_id = session.pane_id.clone();
-                    tasks.push(off_thread_task(
-                        move || client::fetch_pane_control(&url, &machine, &pane_id),
-                        move |res| Message::PaneControlLoaded(ep_gen, res),
-                    ));
-                    tasks.push(self.presence_heartbeat_task());
+                if let Some(session) = &self.rio_session {
+                    let now_ms = client::unix_now_ms();
+                    if should_auto_renew_pane_control(
+                        self.pane_control.as_ref(),
+                        self.snapshot.whoami.as_ref(),
+                        now_ms,
+                        self.pane_control_renew_inflight,
+                    ) {
+                        self.pane_control_renew_inflight = true;
+                        let url = self.url.clone();
+                        let machine = session.machine.clone();
+                        let pane_id = session.pane_id.clone();
+                        tasks.push(off_thread_task(
+                            move || {
+                                client::acquire_pane_control(&url, &machine, &pane_id, None, false)
+                            },
+                            move |res| Message::PaneControlAutoRenewed(ep_gen, res),
+                        ));
+                    }
+                    if self.tick_count.is_multiple_of(3) {
+                        let url = self.url.clone();
+                        let machine = session.machine.clone();
+                        let pane_id = session.pane_id.clone();
+                        tasks.push(off_thread_task(
+                            move || client::fetch_pane_control(&url, &machine, &pane_id),
+                            move |res| Message::PaneControlLoaded(ep_gen, res),
+                        ));
+                        tasks.push(self.presence_heartbeat_task());
+                    }
                 } else if self.cairn_inspected.is_some() && self.tick_count.is_multiple_of(5) {
                     tasks.push(self.presence_heartbeat_task());
                 }
@@ -1007,15 +1050,22 @@ impl CockpitApp {
                 }
                 Task::none()
             }
+            Message::SelectComputeScaleProvider(provider) => {
+                self.compute_scale_provider = provider;
+                Task::none()
+            }
             Message::PlanComputeScale => {
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
+                let provider = compute_provider_wire_str(self.compute_scale_provider);
                 let (queue_depth, active_workers, idle_workers, pressure_permille) =
                     live_scale_observation(&self.snapshot);
-                self.notice = Some("Running read-only compute autoscale plan...".to_owned());
+                self.notice = Some(format!(
+                    "Running read-only compute autoscale plan ({provider})..."
+                ));
                 let payload = build_compute_scale_payload(&ComputeScaleInput {
                     pool_id: DEFAULT_AUTOSCALE_POOL_ID,
-                    provider: DEFAULT_AUTOSCALE_PROVIDER,
+                    provider,
                     min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
                     max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
                     queue_depth,
@@ -1050,6 +1100,97 @@ impl CockpitApp {
                 }
                 Task::none()
             }
+            Message::ClaimRenewSessionInputChanged(value) => {
+                self.claim_renew_session_input = value;
+                Task::none()
+            }
+            Message::RequestRenewSession(explicit_session) => {
+                let session_candidate = explicit_session
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let trimmed = self.claim_renew_session_input.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                    })
+                    .or_else(|| {
+                        active_claim_sessions(&self.snapshot.claims, &self.snapshot.claim_meta)
+                            .into_iter()
+                            .next()
+                            .map(|(sess, _)| sess)
+                    })
+                    .unwrap_or_default();
+                match build_renew_session_request(
+                    &session_candidate,
+                    None,
+                    Some(CLAIM_RENEW_MINUTES),
+                ) {
+                    Ok(req) => {
+                        self.claim_renew_session_input = req.session.clone();
+                        self.update(Message::RequestMutation(PendingMutation::RenewSession {
+                            session: req.session,
+                            tool: req.tool,
+                            lease_minutes: req.lease_minutes,
+                        }))
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SlurmPartitionChanged(value) => {
+                self.slurm_submit_form.partition = value;
+                Task::none()
+            }
+            Message::SlurmCpusChanged(value) => {
+                self.slurm_submit_form.cpus = value;
+                Task::none()
+            }
+            Message::SlurmMemChanged(value) => {
+                self.slurm_submit_form.mem_mb = value;
+                Task::none()
+            }
+            Message::SlurmGpusChanged(value) => {
+                self.slurm_submit_form.gpus = value;
+                Task::none()
+            }
+            Message::SlurmTimeChanged(value) => {
+                self.slurm_submit_form.time_min = value;
+                Task::none()
+            }
+            Message::SlurmCommandChanged(value) => {
+                self.slurm_submit_form.command = value;
+                Task::none()
+            }
+            Message::SubmitSlurmJobForm => {
+                let perms = self.caller_permissions();
+                if !slurm_mutation_allowed(perms) {
+                    self.notice =
+                        Some("Insufficient role permission to submit Slurm jobs.".to_owned());
+                    return Task::none();
+                }
+                let Some(slurm) = self.snapshot.slurm_status.as_ref().filter(|s| s.enabled) else {
+                    self.notice =
+                        Some("Slurm is unconfigured or disabled on this coordinator.".to_owned());
+                    return Task::none();
+                };
+                let mut form = self.slurm_submit_form.clone();
+                if form.partition.trim().is_empty()
+                    && let Some(default_part) = slurm.default_partition.as_deref()
+                {
+                    form.partition = default_part.to_owned();
+                }
+                match build_slurm_submit_request(&form, self.current_expected_rv()) {
+                    Ok(request) => {
+                        self.update(Message::RequestMutation(PendingMutation::SubmitSlurmJob {
+                            request,
+                        }))
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                        Task::none()
+                    }
+                }
+            }
             Message::OpenRioPane(machine, pane_id) => {
                 let terminal_id = self
                     .snapshot
@@ -1081,6 +1222,7 @@ impl CockpitApp {
                 let target = session.target_address.clone();
                 self.rio_focused = self.rio_interactive;
                 self.pane_control = None;
+                self.pane_control_renew_inflight = false;
                 self.rio_session = Some(session);
 
                 let ep_gen = self.endpoint_gen;
@@ -1189,6 +1331,27 @@ impl CockpitApp {
                     Err(MutationError::Message(err)) => {
                         self.notice = Some(format!("Pane control failed: {err}"));
                     }
+                }
+                Task::none()
+            }
+            Message::PaneControlAutoRenewed(ep_gen, res) => {
+                self.pane_control_renew_inflight = false;
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                match res {
+                    Ok(state) => {
+                        if let Some(session) = &self.rio_session
+                            && session.machine == state.machine
+                            && session.pane_id == state.pane_id
+                        {
+                            self.pane_control = Some(state);
+                        }
+                    }
+                    Err(MutationError::Conflict(banner)) => {
+                        self.conflict_banner = Some(banner);
+                    }
+                    Err(MutationError::Message(_)) => {}
                 }
                 Task::none()
             }
@@ -2878,6 +3041,7 @@ impl CockpitApp {
         column![
             machines_panel,
             self.view_live_sdlc_panel(p),
+            self.view_slurm_cluster_panel(p),
             self.view_workload_identity_panel(p),
             self.view_reconcile_plan_panel(p),
             self.view_finalizers_panel(p),
@@ -3020,6 +3184,29 @@ impl CockpitApp {
 
         let (queue_depth, active_workers, idle_workers, pressure_permille) =
             live_scale_observation(&self.snapshot);
+        let selected_provider_wire = compute_provider_wire_str(self.compute_scale_provider);
+        let mut provider_row = row![
+            text("PROVIDER")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for kind in COMPUTE_SCALE_PROVIDERS {
+            let active = self.compute_scale_provider == kind;
+            provider_row = provider_row.push(
+                button(
+                    text(compute_provider_label(kind))
+                        .font(FONT_MONO_BOLD)
+                        .size(10),
+                )
+                .style(theme::action_button_style(p, active))
+                .padding([3, 8])
+                .on_press(Message::SelectComputeScaleProvider(kind)),
+            );
+        }
+
         let mut scale_info = row![
             text("COMPUTE SCALE")
                 .font(FONT_MONO_BOLD)
@@ -3055,7 +3242,7 @@ impl CockpitApp {
                 text(format!(
                     "POOL {} ({}) · bounds {}..={} · q={} act={} idle={} p={}%",
                     DEFAULT_AUTOSCALE_POOL_ID,
-                    DEFAULT_AUTOSCALE_PROVIDER,
+                    selected_provider_wire,
                     DEFAULT_AUTOSCALE_MIN_WORKERS,
                     DEFAULT_AUTOSCALE_MAX_WORKERS,
                     queue_depth,
@@ -3082,7 +3269,7 @@ impl CockpitApp {
                 .on_press(Message::RequestMutation(
                     PendingMutation::ApplyComputeScale {
                         pool_id: DEFAULT_AUTOSCALE_POOL_ID.to_owned(),
-                        provider: DEFAULT_AUTOSCALE_PROVIDER.to_owned(),
+                        provider: selected_provider_wire.to_owned(),
                         min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
                         max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
                         queue_depth,
@@ -3095,7 +3282,312 @@ impl CockpitApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        panel = panel.push(container(scale_row).padding([10, 16]).width(Length::Fill));
+        panel = panel.push(
+            container(column![provider_row, scale_row].spacing(8))
+                .padding([10, 16])
+                .width(Length::Fill),
+        );
+
+        container(panel)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn view_slurm_cluster_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
+        let can_mutate = slurm_mutation_allowed(perms);
+        let slurm_opt = self.snapshot.slurm_status.as_ref();
+        let slurm_enabled = slurm_opt.is_some_and(|s| s.enabled);
+
+        let mut panel = column![
+            panel_header(
+                p,
+                "SLURM CLUSTER",
+                "GET /V1/SLURM/STATUS · POST /V1/SLURM/{SUBMIT,JOBS/:ID/CANCEL}",
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        // Status header + active / max_in_flight
+        let mut status_row = row![].spacing(8).align_y(Alignment::Center);
+        match slurm_opt {
+            Some(slurm) if slurm.enabled => {
+                let cluster = slurm.cluster.as_deref().unwrap_or("default");
+                status_row = status_row
+                    .push(signal_badge(
+                        p,
+                        SignalTone::Success,
+                        format!("SLURM ONLINE · {cluster}"),
+                    ))
+                    .push(signal_badge(
+                        p,
+                        SignalTone::Info,
+                        format!("JOBS {}/{}", slurm.active_jobs, slurm.max_in_flight),
+                    ));
+                if let Some(def_part) = slurm.default_partition.as_deref() {
+                    status_row = status_row.push(
+                        text(format!("DEFAULT: {def_part}"))
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    );
+                }
+            }
+            Some(slurm) if slurm.configured => {
+                let cluster = slurm.cluster.as_deref().unwrap_or("default");
+                status_row = status_row.push(signal_badge(
+                    p,
+                    SignalTone::Warning,
+                    format!("SLURM DISABLED · {cluster}"),
+                ));
+            }
+            _ => {
+                status_row = status_row.push(signal_badge(
+                    p,
+                    SignalTone::Queued,
+                    "SLURM UNCONFIGURED".to_owned(),
+                ));
+            }
+        }
+        status_row = status_row.push(horizontal_space());
+        if let Some(err) = slurm_opt.and_then(|s| s.error.as_deref()) {
+            status_row = status_row.push(
+                text(format!("ERR: {err}"))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.danger),
+            );
+        }
+        panel = panel.push(container(status_row).padding([10, 16]).width(Length::Fill));
+
+        // Partition summary cards
+        if let Some(slurm) = slurm_opt
+            && !slurm.partitions.is_empty()
+        {
+            panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            let mut cards_row = row![].spacing(8).align_y(Alignment::Center);
+            for part in &slurm.partitions {
+                let state_tone = classify_slurm_partition_tone(&part.state);
+                let part_name = part.name.clone();
+                let card_body = column![
+                    row![
+                        text(&part.name)
+                            .font(FONT_MONO_BOLD)
+                            .size(12)
+                            .color(p.foreground),
+                        signal_badge(p, state_tone, part.state.to_uppercase()),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "NODES {}/{} IDLE  ·  GPUS {}/{} FREE",
+                        part.nodes_idle, part.nodes_total, part.gpus_idle, part.gpus_total
+                    ))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+                    text(format!(
+                        "CPUS {}/{}  ·  MAX {}",
+                        part.cpus_idle,
+                        part.cpus_total,
+                        format_slurm_max_time(part.max_time_minutes)
+                    ))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+                ]
+                .spacing(3);
+                cards_row = cards_row.push(
+                    button(container(card_body).padding([6, 10]))
+                        .style(theme::secondary_button_style(p))
+                        .padding(0)
+                        .on_press(Message::SlurmPartitionChanged(part_name)),
+                );
+            }
+            panel = panel.push(
+                container(
+                    column![
+                        text("PARTITIONS")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .color(p.muted_foreground),
+                        cards_row,
+                    ]
+                    .spacing(6),
+                )
+                .padding([10, 16])
+                .width(Length::Fill),
+            );
+        }
+
+        // Active/recent Slurm jobs list
+        if let Some(slurm) = slurm_opt
+            && !slurm.jobs.is_empty()
+        {
+            panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            let mut jobs_col = column![
+                text("SLURM JOBS")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground),
+            ]
+            .spacing(6);
+            for job in &slurm.jobs {
+                let phase_tone = classify_slurm_phase_tone(&job.phase);
+                let short_corr = abbreviate_id(&job.correlation_id, 10);
+                let elapsed_limit =
+                    format_slurm_elapsed_limit(job.elapsed_secs, job.time_limit_minutes);
+                let tenant_str = job.tenant.as_deref().unwrap_or("-");
+                let mut job_row = row![
+                    column![
+                        row![
+                            text(short_corr)
+                                .font(FONT_MONO_BOLD)
+                                .size(12)
+                                .color(p.foreground),
+                            signal_badge(p, SignalTone::Info, job.external_ref.clone()),
+                            signal_badge(p, phase_tone, job.phase.to_uppercase()),
+                            text(&job.partition)
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .color(p.muted_foreground),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(format!(
+                            "{}  ·  {} GPU / {} CPU / {} MiB  ·  tenant: {}  ·  {}",
+                            job.name, job.gpus, job.cpus, job.memory_mb, tenant_str, elapsed_limit
+                        ))
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                job_row = job_row.push(
+                    button(text("CANCEL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::danger_button_style(p))
+                        .padding([4, 9])
+                        .on_press_maybe((can_mutate && slurm_enabled).then(|| {
+                            Message::RequestMutation(PendingMutation::CancelSlurmJob {
+                                job_id: job.correlation_id.clone(),
+                                external_ref: job.external_ref.clone(),
+                                reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
+                            })
+                        })),
+                );
+                jobs_col = jobs_col.push(job_row);
+            }
+            panel = panel.push(container(jobs_col).padding([10, 16]).width(Length::Fill));
+        } else if slurm_enabled {
+            panel = panel
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(
+                        text("No active or recent Slurm jobs.")
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    )
+                    .padding([8, 16]),
+                );
+        }
+
+        // Compact inline SUBMIT BATCH JOB form (RBAC-gated & disabled when !slurm.enabled)
+        panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+        let form = &self.slurm_submit_form;
+        let part_placeholder = slurm_opt
+            .and_then(|s| s.default_partition.as_deref())
+            .unwrap_or("partition");
+        let submit_enabled = slurm_enabled && can_mutate;
+        let submit_hint = if !slurm_enabled {
+            Some("Slurm is unconfigured or disabled on coordinator — batch submission unavailable.")
+        } else if !can_mutate {
+            Some("Read-only role — operator (can_mutate_work) or admin required to submit jobs.")
+        } else {
+            None
+        };
+
+        let mut submit_col = column![
+            row![
+                text("SUBMIT BATCH JOB")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.foreground),
+                horizontal_space(),
+                text("POST /v1/slurm/submit")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text_input(part_placeholder, &form.partition)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmPartitionChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(104.0)),
+                text_input("cpus", &form.cpus)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmCpusChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(64.0)),
+                text_input("mem_mb", &form.mem_mb)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmMemChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(86.0)),
+                text_input("gpus", &form.gpus)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmGpusChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(62.0)),
+                text_input("time_min", &form.time_min)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmTimeChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(78.0)),
+                text_input("command (e.g. nix build .#check)", &form.command)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmCommandChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fill),
+                button(text("SUBMIT BATCH JOB").font(FONT_MONO_BOLD).size(10))
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 11])
+                    .on_press_maybe(submit_enabled.then_some(Message::SubmitSlurmJobForm)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        if let Some(hint) = submit_hint {
+            submit_col = submit_col.push(
+                text(hint)
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+            );
+        }
+
+        panel = panel.push(
+            container(submit_col)
+                .padding([10, 16])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
+        );
 
         container(panel)
             .width(Length::Fill)
@@ -3445,12 +3937,57 @@ impl CockpitApp {
     }
 
     fn view_claims(&self, p: KilnPalette) -> Element<'_, Message> {
+        let now_ms = client::unix_now_ms();
+        let active_sessions =
+            active_claim_sessions(&self.snapshot.claims, &self.snapshot.claim_meta);
+        let session_placeholder = active_sessions
+            .first()
+            .map(|(s, _)| s.as_str())
+            .unwrap_or("session id");
+
+        let mut session_bar = row![
+            text("BATCH RENEW")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground),
+            text_input(session_placeholder, &self.claim_renew_session_input)
+                .style(theme::input_style(p))
+                .on_input(Message::ClaimRenewSessionInputChanged)
+                .padding([5, 8])
+                .size(11)
+                .width(Length::Fixed(180.0)),
+            button(text("RENEW SESSION").font(FONT_MONO_BOLD).size(10))
+                .style(theme::primary_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::RequestRenewSession(None)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        for (sess, sess_count) in active_sessions.iter().take(4) {
+            session_bar = session_bar.push(
+                button(
+                    text(format!("{sess} ({sess_count})"))
+                        .font(FONT_MONO)
+                        .size(10),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([4, 8])
+                .on_press(Message::RequestRenewSession(Some(sess.clone()))),
+            );
+        }
+
         let mut rows = column![
             panel_header(
                 p,
                 "ACTIVE FLEET CLAIMS",
                 "HARDENED BOUNDS · 30M MACHINE / 60M DEFAULT / 4H REPO",
             ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(session_bar)
+                .padding([8, 16])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
         ];
 
@@ -3467,31 +4004,43 @@ impl CockpitApp {
             }
             count += 1;
 
+            let claim_meta = self.snapshot.claim_meta.get(&c.identity);
+            let mut title_row = row![
+                text(&c.scope)
+                    .font(FONT_MONO_BOLD)
+                    .size(13)
+                    .color(p.foreground),
+                signal_badge(p, SignalTone::Info, format!("#{}", c.fence)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some(expires_ms) = claim_meta.and_then(|m| m.expires_ms) {
+                let ttl = classify_claim_ttl_badge(expires_ms, now_ms);
+                title_row = title_row.push(signal_badge(p, ttl.tone, ttl.label));
+            }
+
             let claim_row = row![
                 column![
-                    row![
-                        text(&c.scope)
-                            .font(FONT_MONO_BOLD)
-                            .size(13)
-                            .color(p.foreground),
-                        signal_badge(p, SignalTone::Info, format!("#{}", c.fence)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    title_row,
                     text(format!("{}  ·  {}", c.holder, c.purpose))
                         .size(12)
                         .color(p.muted_foreground),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
-                button(text("+30M").font(FONT_MONO_BOLD).size(11))
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 10])
-                    .on_press(Message::RequestMutation(PendingMutation::RenewClaim {
-                        identity: c.identity.clone(),
-                        fence: c.fence,
-                        scope: c.scope.clone(),
-                    })),
+                button(
+                    text(format!("+{CLAIM_RENEW_MINUTES}M RENEW"))
+                        .font(FONT_MONO_BOLD)
+                        .size(11),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::RequestMutation(PendingMutation::RenewClaim {
+                    identity: c.identity.clone(),
+                    fence: c.fence,
+                    scope: c.scope.clone(),
+                })),
                 button(text("RELEASE").font(FONT_MONO_BOLD).size(11))
                     .style(theme::danger_button_style(p))
                     .padding([5, 10])
@@ -5102,8 +5651,11 @@ impl CockpitApp {
                 HcTransportKind::CoordinatorStream => SignalTone::Info,
                 HcTransportKind::HttpSnapshot => SignalTone::Queued,
             };
-            let ctrl_ui =
-                derive_pane_control_ui(self.pane_control.as_ref(), self.snapshot.whoami.as_ref());
+            let ctrl_ui = derive_pane_control_ui_at(
+                self.pane_control.as_ref(),
+                self.snapshot.whoami.as_ref(),
+                Some(client::unix_now_ms()),
+            );
             let mut header_row = row![
                 text(format!(
                     "RIO · {}:{}  {}×{}",
