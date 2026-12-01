@@ -26,13 +26,8 @@
             # /nix/store paths that Nix forbids inside fixed-output derivations.
             postFetch = ''
               rm -rf "$out/.cairn" "$out/web/herdr-viewer/rio"
-              if [ -f "$out/vendor/rio/Cargo.toml" ]; then
-                sed -i '/= { path = "\(teletypewriter\|rio-backend\|rio-window\|sugarloaf\|corcovado\|rio-grid\)"/d' "$out/vendor/rio/Cargo.toml"
-                sed -i '/\(corcovado\|teletypewriter\|sugarloaf\|rio-window\) = { workspace = true/d' "$out/vendor/rio/librio/Cargo.toml" "$out/vendor/rio/rio-vt/Cargo.toml"
-                sed -i 's/^default = \[.*\]/default = []/; s/^pty = \[.*\]/pty = []/; s/^renderer = \[.*\]/renderer = []/; s/^rio-window = \[.*\]/rio-window = []/; s/^wgpu = \[.*\]/wgpu = []/' "$out/vendor/rio/librio/Cargo.toml" "$out/vendor/rio/rio-vt/Cargo.toml"
-              fi
-              find "$out" \( -path "$out/crates/kiln-ui-core" -o -path "$out/crates/kiln-rio-terminal" -o -path "$out/vendor/rio" \) -prune -o -type l -exec rm -f {} +
-              find "$out" \( -path "$out/crates/kiln-ui-core" -o -path "$out/crates/kiln-rio-terminal" -o -path "$out/vendor/rio" \) -prune -o -type f -exec sed -i 's|/nix/store/|/nix/STORE/|g' {} +
+              find "$out" \( -path "$out/crates/kiln-ui-core" -o -path "$out/crates/kiln-rio-terminal" -o -path "$out/crates/kiln-fleet-core" -o -path "$out/vendor/rio" \) -prune -o -type l -exec rm -f {} +
+              find "$out" \( -path "$out/crates/kiln-ui-core" -o -path "$out/crates/kiln-rio-terminal" -o -path "$out/crates/kiln-fleet-core" -o -path "$out/vendor/rio" \) -prune -o -type f -exec sed -i 's|/nix/store/|/nix/STORE/|g' {} +
             '';
           });
       };
@@ -43,8 +38,9 @@
         cargoDeps = importCargoLock {
           lockFile = ./Cargo.lock;
           outputHashes = {
-            "kiln-ui-core-0.1.0" = "sha256-BYjQy8AG1PhvjXpSmg+kxC1EM2PjZ3tgMVNKj7IO4Ac=";
-            "kiln-rio-terminal-0.1.0" = "sha256-mvOz6truaUwr4qfmLmpWkhcK6+eVh6TVRn4aNdGdt48=";
+            "kiln-fleet-core-0.1.0" = "sha256-JHb8NkmqgaaoHplGqJ/Mqcz3awd3mgiwyVTUm+JiaVU=";
+            "kiln-rio-terminal-0.1.0" = "sha256-JHb8NkmqgaaoHplGqJ/Mqcz3awd3mgiwyVTUm+JiaVU=";
+            "kiln-ui-core-0.1.0" = "sha256-JHb8NkmqgaaoHplGqJ/Mqcz3awd3mgiwyVTUm+JiaVU=";
           };
         };
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];

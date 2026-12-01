@@ -7979,6 +7979,7 @@ mod tests {
             priority: 50,
             blocked: true,
             interactive: false,
+            ..WorkRow::default()
         };
         assert!(work_matches_filter(&blocked_work, None, "blocked"));
         assert!(work_matches_filter(&blocked_work, None, "p50"));
@@ -8744,6 +8745,7 @@ mod tests {
             pane_id: "t2p".to_owned(),
             title: "kiln".to_owned(),
             command: "codex".to_owned(),
+            ..PaneRow::default()
         }];
         let empty_meta = BTreeMap::new();
         let model = build_panes_view_model(&attempts, &panes, &empty_meta, "");
