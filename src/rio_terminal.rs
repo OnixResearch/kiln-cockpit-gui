@@ -20,8 +20,8 @@ use kiln_rio_terminal::{
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::core::{
-    CoordinatorStreamEvent, parse_coordinator_stream_event, resolve_hc_target_address,
-    summarize_pane_osc7501,
+    CoordinatorStreamEvent, HC_ALL_CONNECTION_ID, parse_coordinator_stream_event,
+    resolve_hc_target_address, summarize_pane_osc7501,
 };
 
 /// Nominal monospace glyph metrics for Berkeley Mono at `FONT_SIZE` (`13.0px`).
@@ -75,6 +75,7 @@ enum PtyEvent {
 pub struct HcRioSession {
     pub machine: String,
     pub pane_id: String,
+    pub connection_id: String,
     pub target_address: String,
     pub interactive: bool,
     pub transport: HcTransportKind,
@@ -86,6 +87,7 @@ pub struct HcRioSession {
     pub needs_http_fallback: bool,
     pub http_truncated: bool,
     pub http_format: Option<String>,
+    socket_path: Option<String>,
     stream_url: Option<String>,
     auth_header: Option<String>,
     coordinator_stream_tried: bool,
@@ -103,12 +105,14 @@ impl Drop for HcRioSession {
 }
 
 impl HcRioSession {
-    /// Attach to `(machine, pane_id)` via local `hc attach [--observe] --history 500 <addr>`,
-    /// automatically falling back to the coordinator SSE stream (`GET /v1/machines/{m}/windows/{p}/stream`)
-    /// when local `hc` fails or coordinator streaming is preferred, and to HTTP snapshot only
-    /// if coordinator streaming is also unavailable.
+    /// Attach to `(machine, pane_id)` via local `hc attach [--observe] --history 500 <addr>`
+    /// (passing `HERDR_SOCKET=<socket_path>` when a per-user local socket is configured),
+    /// automatically falling back to the coordinator SSE stream
+    /// (`GET /v1/machines/{m}/windows/{p}/stream[&connection=<id>]`) when local `hc` fails
+    /// or coordinator streaming is preferred, and to HTTP snapshot only if coordinator
+    /// streaming is also unavailable.
     #[allow(clippy::too_many_arguments)]
-    pub fn attach(
+    pub fn open_with_transport(
         machine: &str,
         pane_id: &str,
         terminal_id: Option<&str>,
@@ -118,6 +122,8 @@ impl HcRioSession {
         stream_url: Option<String>,
         auth_header: Option<String>,
         prefer_coordinator_stream: bool,
+        connection_id: &str,
+        socket_path: Option<&str>,
     ) -> Self {
         let cols = cols.clamp(MIN_SIDE, MAX_COLUMNS);
         let rows = rows.clamp(MIN_SIDE, MAX_ROWS);
@@ -131,10 +137,23 @@ impl HcRioSession {
         let local_host = read_local_hostname();
         let target_address =
             resolve_hc_target_address(machine, local_host.as_deref(), pane_id, terminal_id);
+        let normalized_conn = {
+            let trimmed = connection_id.trim();
+            if trimmed.is_empty() {
+                HC_ALL_CONNECTION_ID.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let normalized_socket = socket_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         let mut session = Self {
             machine: machine.to_owned(),
             pane_id: pane_id.to_owned(),
+            connection_id: normalized_conn,
             target_address,
             interactive,
             transport: HcTransportKind::HttpSnapshot,
@@ -146,6 +165,7 @@ impl HcRioSession {
             needs_http_fallback: false,
             http_truncated: false,
             http_format: None,
+            socket_path: normalized_socket,
             stream_url,
             auth_header,
             coordinator_stream_tried: false,
@@ -165,7 +185,8 @@ impl HcRioSession {
             return session;
         }
 
-        if let Err(pty_err) = session.try_start_pty(cols, rows)
+        let sock = session.socket_path.clone();
+        if let Err(pty_err) = session.spawn_local_hc_pty(cols, rows, sock.as_deref())
             && let Err(stream_err) = session.try_start_coordinator_stream()
         {
             session.transport = HcTransportKind::HttpSnapshot;
@@ -284,7 +305,12 @@ impl HcRioSession {
         Ok(())
     }
 
-    fn try_start_pty(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+    fn spawn_local_hc_pty(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        socket_path: Option<&str>,
+    ) -> Result<(), String> {
         let Some(hc_bin) = resolve_hc_binary() else {
             return Err("hc binary not found; using HTTP capture fallback".to_owned());
         };
@@ -298,15 +324,12 @@ impl HcRioSession {
             })
             .map_err(|err| format!("openpty failed: {err}"))?;
 
-        let mut cmd = CommandBuilder::new(hc_bin);
-        cmd.arg("attach");
-        if !self.interactive {
-            cmd.arg("--observe");
-        }
-        cmd.arg("--history");
-        cmd.arg(HC_HISTORY_LINES);
-        cmd.arg(&self.target_address);
-        cmd.env("TERM", "xterm-256color");
+        let cmd = build_local_hc_attach_command(
+            hc_bin,
+            &self.target_address,
+            self.interactive,
+            socket_path,
+        );
 
         let child = pair
             .slave
@@ -511,6 +534,30 @@ impl HcRioSession {
         writer.flush().map_err(|err| format!("PTY flush: {err}"))?;
         Ok(())
     }
+}
+
+/// Build the `portable-pty` [`CommandBuilder`] for local `hc attach`, injecting
+/// `HERDR_SOCKET=<socket_path>` when the selected per-user `hc` connection specifies a local socket.
+#[must_use]
+fn build_local_hc_attach_command(
+    hc_bin: PathBuf,
+    target_address: &str,
+    interactive: bool,
+    socket_path: Option<&str>,
+) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(hc_bin);
+    cmd.arg("attach");
+    if !interactive {
+        cmd.arg("--observe");
+    }
+    cmd.arg("--history");
+    cmd.arg(HC_HISTORY_LINES);
+    cmd.arg(target_address);
+    cmd.env("TERM", "xterm-256color");
+    if let Some(sock) = socket_path.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("HERDR_SOCKET", sock);
+    }
+    cmd
 }
 
 /// Resolve the local `hc` executable from `PATH`, `~/.local/bin/hc`, or NixOS system profile.
@@ -1092,5 +1139,37 @@ mod tests {
             "COORDINATOR STREAM"
         );
         assert_eq!(HcTransportKind::HttpSnapshot.badge_label(), "HTTP SNAPSHOT");
+    }
+
+    #[test]
+    fn local_hc_attach_command_sets_herdr_socket_only_when_configured() {
+        let with_sock = build_local_hc_attach_command(
+            PathBuf::from("/usr/bin/hc"),
+            "aspen3:t2p",
+            false,
+            Some("/run/user/1001/herdr-core/daemon.sock"),
+        );
+        assert_eq!(
+            with_sock.get_env("HERDR_SOCKET"),
+            Some(std::ffi::OsStr::new(
+                "/run/user/1001/herdr-core/daemon.sock"
+            ))
+        );
+        assert_eq!(
+            with_sock.get_env("TERM"),
+            Some(std::ffi::OsStr::new("xterm-256color"))
+        );
+
+        let without_sock =
+            build_local_hc_attach_command(PathBuf::from("/usr/bin/hc"), "aspen3:t2p", true, None);
+        assert_eq!(without_sock.get_env("HERDR_SOCKET"), None);
+
+        let blank_sock = build_local_hc_attach_command(
+            PathBuf::from("/usr/bin/hc"),
+            "aspen3:t2p",
+            true,
+            Some("   "),
+        );
+        assert_eq!(blank_sock.get_env("HERDR_SOCKET"), None);
     }
 }

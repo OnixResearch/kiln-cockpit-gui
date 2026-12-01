@@ -6,7 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiln_fleet_core::wire_types::{
-    CallerWhoamiDto, FairnessStatusDto, PaneControlStateDto, PresenceEntryDto,
+    CallerWhoamiDto, FairnessStatusDto, HcConnectionProfileDto, HcConnectionRegisterRequest,
+    HcConnectionRemoveRequest, HcConnectionsListResponse, PaneControlStateDto, PresenceEntryDto,
     PresenceHeartbeatRequest, RenewSessionRequest, RenewSessionResponse, SlurmCancelRequest,
     SlurmClusterStatusDto, SlurmJobSummaryDto, SlurmSubmitRequest,
 };
@@ -17,33 +18,37 @@ use crate::core::{
     ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CairnChangeDetailView,
     CairnChangeSummaryView, CairnValidationResultView, CockpitSnapshot, ComputeScaleInput,
     ConflictBanner, DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES,
-    DEFAULT_REMOTE_URL, DEFAULT_STREAM_HISTORY_LINES, EtagCache, FetchOutcome, HerdrPaneMeta,
-    LivePolicyView, MergeTrainStatusView, PaneRow, PendingMutation, PrApprovalView,
-    ProjectRecordView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch, WorkItemMeta,
-    WorkQueueSummary, WorkRow, WorkloadIdentityView, abbreviate_id, api_prefix,
-    build_admit_work_request, build_attempt_prompt_payload, build_cairn_archive_request,
-    build_cairn_artifact_request_cas, build_cairn_create_request, build_cairn_depend_request,
-    build_cairn_detail_subpath, build_cairn_promote_request, build_cairn_validate_request,
-    build_cancel_work_typed, build_compute_scale_payload, build_enroll_project_request_cas,
-    build_force_clear_request, build_merge_train_dequeue_request, build_merge_train_pause_request,
-    build_merge_train_resume_request, build_pane_capture_ansi_subpath, build_pane_capture_subpath,
-    build_pane_control_acquire_request, build_pane_control_release_request,
-    build_pane_control_subpath, build_pane_stream_subpath, build_promote_work_fleet_typed,
+    DEFAULT_REMOTE_URL, DEFAULT_STREAM_HISTORY_LINES, EtagCache, FetchOutcome,
+    HC_ALL_CONNECTION_ID, HerdrPaneMeta, LivePolicyView, MergeTrainStatusView, PaneRow,
+    PendingMutation, PrApprovalView, ProjectRecordView, ReconcilePlanSummary, RemediationPreview,
+    WatchPollBatch, WorkItemMeta, WorkQueueSummary, WorkRow, WorkloadIdentityView, abbreviate_id,
+    api_prefix, build_admit_work_request, build_attempt_prompt_payload,
+    build_cairn_archive_request, build_cairn_artifact_request_cas, build_cairn_create_request,
+    build_cairn_depend_request, build_cairn_detail_subpath, build_cairn_promote_request,
+    build_cairn_validate_request, build_cancel_work_typed, build_compute_scale_payload,
+    build_enroll_project_request_cas, build_force_clear_request, build_machine_windows_subpath,
+    build_merge_train_dequeue_request, build_merge_train_pause_request,
+    build_merge_train_resume_request, build_pane_capture_ansi_subpath_for_connection,
+    build_pane_capture_subpath_for_connection, build_pane_control_acquire_request,
+    build_pane_control_release_request, build_pane_control_subpath,
+    build_pane_stream_subpath_for_connection, build_promote_work_fleet_typed,
     build_remove_project_request_cas, build_renew_session_request,
     build_reprioritize_work_typed_cas, build_reset_work_budget_typed, build_slurm_cancel_request,
-    build_window_interrupt_request, build_window_keys_typed, build_window_send_typed,
-    classify_conflict_response, enrich_work_meta_with_fallbacks, format_renew_claim_notice,
-    format_renew_session_notice, pane_meta_key, parse_approvals_json, parse_attempts_json,
-    parse_autoscale_decision_json, parse_bulk_windows_json, parse_cairn_changes_json,
-    parse_cairn_detail_json, parse_cairn_validation_json, parse_claim_meta_json, parse_claims_json,
-    parse_fairness_status_json, parse_live_policy_json, parse_machines_json,
-    parse_merge_train_status_json, parse_pane_control_state_json, parse_presence_list_json,
-    parse_projects_json, parse_reconcile_plan_json, parse_remediation_plan_json,
-    parse_renew_claim_bumped_fence, parse_renew_session_response_json,
-    parse_slurm_job_summary_json, parse_slurm_status_json, parse_snapshot_json, parse_tokens_json,
-    parse_watch_poll_batch, parse_whoami_json, parse_windows_json, parse_windows_meta_json,
-    parse_work_json, parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
-    sanitize_bearer_token, summarize_pane_osc7501,
+    build_window_interrupt_request_for_connection, build_window_keys_typed_for_connection,
+    build_window_send_typed_for_connection, build_windows_list_subpath, classify_conflict_response,
+    enrich_work_meta_with_fallbacks, format_renew_claim_notice, format_renew_session_notice,
+    pane_meta_key, parse_approvals_json, parse_attempts_json, parse_autoscale_decision_json,
+    parse_bulk_windows_json, parse_cairn_changes_json, parse_cairn_detail_json,
+    parse_cairn_validation_json, parse_claim_meta_json, parse_claims_json,
+    parse_fairness_status_json, parse_hc_connection_profile_json, parse_hc_connections_json,
+    parse_live_policy_json, parse_machines_json, parse_merge_train_status_json,
+    parse_pane_control_state_json, parse_presence_list_json, parse_projects_json,
+    parse_reconcile_plan_json, parse_remediation_plan_json, parse_renew_claim_bumped_fence,
+    parse_renew_session_response_json, parse_slurm_job_summary_json, parse_slurm_status_json,
+    parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch, parse_whoami_json,
+    parse_windows_json, parse_windows_meta_json, parse_work_json, parse_work_meta_and_summary,
+    parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
+    summarize_pane_osc7501, synthetic_all_hc_connections_response,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -99,16 +104,24 @@ fn store_etag_for(url: &str, etag: &str) {
     }
 }
 
-/// Build the full coordinator SSE terminal stream URL for `(machine, pane_id)`.
+/// Build the full coordinator SSE terminal stream URL for `(machine, pane_id)`,
+/// appending `&connection=<id>` when `connection != "all"`.
 #[must_use]
 pub fn build_pane_stream_url(
     base_url: &str,
     machine: &str,
     pane_id: &str,
     observe: bool,
+    connection: &str,
 ) -> Option<String> {
-    let subpath =
-        build_pane_stream_subpath(machine, pane_id, DEFAULT_STREAM_HISTORY_LINES, observe).ok()?;
+    let subpath = build_pane_stream_subpath_for_connection(
+        machine,
+        pane_id,
+        DEFAULT_STREAM_HISTORY_LINES,
+        observe,
+        connection,
+    )
+    .ok()?;
     let prefix = api_prefix(base_url);
     Some(format!("{base_url}{prefix}{subpath}"))
 }
@@ -314,15 +327,14 @@ fn fetch_panes_for_machines(
     base_url: &str,
     prefix: &str,
     machines: &[crate::core::MachineRow],
+    connection: &str,
 ) -> (Vec<PaneRow>, BTreeMap<String, HerdrPaneMeta>) {
     let mut panes = Vec::new();
     let mut pane_meta = BTreeMap::new();
     for m in machines {
         if m.health == "available"
-            && let Ok(win_val) = fetch_json(
-                client,
-                &format!("{base_url}{prefix}/machines/{}/windows", m.name),
-            )
+            && let Ok(subpath) = build_machine_windows_subpath(&m.name, connection)
+            && let Ok(win_val) = fetch_json(client, &format!("{base_url}{prefix}{subpath}"))
         {
             panes.extend(parse_windows_json(&m.name, &win_val));
             for meta in parse_windows_meta_json(&m.name, &win_val) {
@@ -333,30 +345,172 @@ fn fetch_panes_for_machines(
     (panes, pane_meta)
 }
 
-/// Fetch all fleet terminal windows via single bulk `GET /v1/windows` (with `ETag`/`304`),
-/// falling back transparently to per-machine `/v1/machines/{m}/windows` on HTTP `404`.
+/// Conditional `GET {prefix}/hc/connections` with `If-None-Match` / `304 Not Modified`,
+/// falling back gracefully to a synthetic `"all"` profile on HTTP `404` (older servers).
+pub fn fetch_hc_connections(
+    base_url: &str,
+    cache: &mut EtagCache,
+) -> Result<FetchOutcome<HcConnectionsListResponse>, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/hc/connections");
+    let mut req = apply_auth(agent().get(&url));
+    if let Some(etag) = cache.get(&url) {
+        req = req.set("If-None-Match", etag);
+    }
+    match req.call() {
+        Ok(resp) => {
+            if let Some(etag) = resp.header("ETag") {
+                cache.record(&url, etag);
+            }
+            if resp.status() == 304 {
+                return Ok(FetchOutcome::NotModified);
+            }
+            let val = resp
+                .into_json::<Value>()
+                .map_err(|err| format!("decode {url}: {err}"))?;
+            parse_hc_connections_json(&val)
+                .map(FetchOutcome::Modified)
+                .ok_or_else(|| format!("decode {url}: unexpected hc connections payload"))
+        }
+        Err(ureq::Error::Status(304, resp)) => {
+            if let Some(etag) = resp.header("ETag") {
+                cache.record(&url, etag);
+            }
+            Ok(FetchOutcome::NotModified)
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(FetchOutcome::Modified(
+            synthetic_all_hc_connections_response(),
+        )),
+        Err(err) => Err(format!("GET {url}: {err}")),
+    }
+}
+
+fn fetch_hc_connections_global(base_url: &str) -> Option<FetchOutcome<HcConnectionsListResponse>> {
+    let mut guard = etag_cache().lock().ok()?;
+    fetch_hc_connections(base_url, &mut guard).ok()
+}
+
+/// Register a dynamic per-user `hc` connection via `POST {prefix}/hc/connections/register`,
+/// preserving HTTP `409 Conflict` as [`MutationError::Conflict`].
+pub fn register_hc_connection(
+    base_url: &str,
+    request: &HcConnectionRegisterRequest,
+) -> Result<HcConnectionProfileDto, MutationError> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/hc/connections/register");
+    let val = post_json_value(agent(), base_url, &url, request)?;
+    parse_hc_connection_profile_json(&val).ok_or_else(|| {
+        MutationError::Message(format!("decode {url}: unexpected hc connection profile"))
+    })
+}
+
+/// Remove a dynamic per-user `hc` connection via `POST {prefix}/hc/connections/remove`,
+/// preserving HTTP `409 Conflict` as [`MutationError::Conflict`].
+pub fn remove_hc_connection(
+    base_url: &str,
+    request: &HcConnectionRemoveRequest,
+) -> Result<String, MutationError> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/hc/connections/remove");
+    post_json(agent(), base_url, &url, request)?;
+    Ok(format!("Removed hc connection '{}'.", request.id))
+}
+
+/// Decoded fleet terminal windows batch (`panes`, `pane_meta`).
+pub type WindowsBatch = (Vec<PaneRow>, BTreeMap<String, HerdrPaneMeta>);
+
+/// Conditional `GET {prefix}/windows` (when `connection == "all"`) or
+/// `GET {prefix}/windows?connection=<id>` backed by `cache` (`If-None-Match` / `304 Not Modified`).
+pub fn fetch_windows_for_connection(
+    base_url: &str,
+    connection: &str,
+    cache: &mut EtagCache,
+) -> Result<FetchOutcome<WindowsBatch>, String> {
+    let prefix = api_prefix(base_url);
+    let subpath = build_windows_list_subpath(connection)?;
+    let url = format!("{base_url}{prefix}{subpath}");
+    let mut req = apply_auth(agent().get(&url));
+    if let Some(etag) = cache.get(&url) {
+        req = req.set("If-None-Match", etag);
+    }
+    match req.call() {
+        Ok(resp) => {
+            if let Some(etag) = resp.header("ETag") {
+                cache.record(&url, etag);
+            }
+            if resp.status() == 304 {
+                return Ok(FetchOutcome::NotModified);
+            }
+            let val = resp
+                .into_json::<Value>()
+                .map_err(|err| format!("decode {url}: {err}"))?;
+            parse_bulk_windows_json(&val)
+                .map(FetchOutcome::Modified)
+                .ok_or_else(|| format!("decode {url}: unexpected bulk windows payload"))
+        }
+        Err(ureq::Error::Status(304, resp)) => {
+            if let Some(etag) = resp.header("ETag") {
+                cache.record(&url, etag);
+            }
+            Ok(FetchOutcome::NotModified)
+        }
+        Err(err) => Err(format!("GET {url}: {err}")),
+    }
+}
+
+/// Fetch panes immediately for a newly selected `hc` connection, bypassing cached ETags
+/// so switching connection chips always replaces the viewport with fresh panes.
+pub fn fetch_panes_for_connection_fresh(
+    base_url: &str,
+    connection: &str,
+    machines: &[crate::core::MachineRow],
+) -> Result<(Vec<PaneRow>, BTreeMap<String, HerdrPaneMeta>), String> {
+    let mut fresh_cache = EtagCache::new();
+    match fetch_windows_for_connection(base_url, connection, &mut fresh_cache) {
+        Ok(FetchOutcome::Modified(pair)) => {
+            if let Ok(subpath) = build_windows_list_subpath(connection) {
+                let prefix = api_prefix(base_url);
+                let url = format!("{base_url}{prefix}{subpath}");
+                if let Some(etag) = fresh_cache.get(&url) {
+                    store_etag_for(&url, etag);
+                }
+            }
+            Ok(pair)
+        }
+        Ok(FetchOutcome::NotModified) => Ok((Vec::new(), BTreeMap::new())),
+        Err(_) => {
+            let prefix = api_prefix(base_url);
+            Ok(fetch_panes_for_machines(
+                agent(),
+                base_url,
+                prefix,
+                machines,
+                connection,
+            ))
+        }
+    }
+}
+
+/// Fetch fleet terminal windows for `connection` via bulk `GET /v1/windows[?connection=<id>]`
+/// (with `ETag`/`304`), falling back transparently to per-machine `/v1/machines/{m}/windows`
+/// on HTTP `404` or transport/decode error.
 fn fetch_windows(
     client: &ureq::Agent,
     base_url: &str,
     prefix: &str,
     machines: &[crate::core::MachineRow],
+    connection: &str,
 ) -> FetchOutcome<(Vec<PaneRow>, BTreeMap<String, HerdrPaneMeta>)> {
-    let bulk_url = format!("{base_url}{prefix}/windows");
-    match fetch_json_conditional(client, &bulk_url) {
-        Ok(FetchOutcome::NotModified) => FetchOutcome::NotModified,
-        Ok(FetchOutcome::Modified(val)) => {
-            if let Some(parsed) = parse_bulk_windows_json(&val) {
-                FetchOutcome::Modified(parsed)
-            } else {
-                FetchOutcome::Modified(fetch_panes_for_machines(client, base_url, prefix, machines))
-            }
-        }
-        Err(ConditionalGetError::NotFound) => {
-            FetchOutcome::Modified(fetch_panes_for_machines(client, base_url, prefix, machines))
-        }
-        Err(ConditionalGetError::Other(_)) => {
-            FetchOutcome::Modified(fetch_panes_for_machines(client, base_url, prefix, machines))
-        }
+    let outcome = etag_cache()
+        .lock()
+        .ok()
+        .and_then(|mut guard| fetch_windows_for_connection(base_url, connection, &mut guard).ok());
+    match outcome {
+        Some(FetchOutcome::NotModified) => FetchOutcome::NotModified,
+        Some(FetchOutcome::Modified(pair)) => FetchOutcome::Modified(pair),
+        None => FetchOutcome::Modified(fetch_panes_for_machines(
+            client, base_url, prefix, machines, connection,
+        )),
     }
 }
 
@@ -719,25 +873,29 @@ pub enum WatchStepOutcome {
 }
 
 /// Poll `/v1/watch?since=<rv>` and return the incremental [`WatchPollBatch`] directly
-/// for in-place application, falling back to a full `/v1/snapshot` fetch only on
-/// `410 Gone` / `resync_required` / stale RV or transport error.
+/// for in-place application, falling back to a full `/v1/snapshot` fetch (scoped to
+/// `connection`) only on `410 Gone` / `resync_required` / stale RV or transport error.
 #[must_use]
-pub fn poll_watch_or_resync(base_url: &str, current_rv: u64) -> WatchStepOutcome {
+pub fn poll_watch_or_resync_for_connection(
+    base_url: &str,
+    current_rv: u64,
+    connection: &str,
+) -> WatchStepOutcome {
     if current_rv == 0 {
         return WatchStepOutcome::Resynced {
             reason: "initial snapshot sync".to_owned(),
-            snapshot: Box::new(fetch_snapshot(base_url)),
+            snapshot: Box::new(fetch_snapshot_for_connection(base_url, connection)),
         };
     }
     match poll_watch(base_url, current_rv) {
         Ok(batch) if !batch.resync_required => WatchStepOutcome::Batch(batch),
         Ok(_) => WatchStepOutcome::Resynced {
             reason: "410 resync_required".to_owned(),
-            snapshot: Box::new(fetch_snapshot(base_url)),
+            snapshot: Box::new(fetch_snapshot_for_connection(base_url, connection)),
         },
         Err(err) => WatchStepOutcome::Resynced {
             reason: format!("watch fallback: {err}"),
-            snapshot: Box::new(fetch_snapshot(base_url)),
+            snapshot: Box::new(fetch_snapshot_for_connection(base_url, connection)),
         },
     }
 }
@@ -748,6 +906,7 @@ fn fetch_legacy_snapshot(
     prefix: &str,
     now_ms: u64,
     prev: Option<&CockpitSnapshot>,
+    connection: &str,
 ) -> CockpitSnapshot {
     let machines_res = fetch_json(client, &format!("{base_url}{prefix}/machines"));
     let claims_res = fetch_json(client, &format!("{base_url}{prefix}/claims"));
@@ -784,6 +943,13 @@ fn fetch_legacy_snapshot(
         Some(FetchOutcome::Modified(s)) => s,
         Some(FetchOutcome::NotModified) | None => prev.and_then(|s| s.slurm_status.clone()),
     };
+    let (hc_connections, hc_connections_rv) = match fetch_hc_connections_global(base_url) {
+        Some(FetchOutcome::Modified(list)) => (list.connections, list.rv),
+        Some(FetchOutcome::NotModified) | None => prev.map_or_else(
+            || (synthetic_all_hc_connections_response().connections, 0),
+            |s| (s.hc_connections.clone(), s.hc_connections_rv),
+        ),
+    };
 
     match machines_res {
         Ok(machines_val) => {
@@ -818,13 +984,14 @@ fn fetch_legacy_snapshot(
                 .as_ref()
                 .map(parse_attempts_json)
                 .unwrap_or_default();
-            let (panes, pane_meta) = match fetch_windows(client, base_url, prefix, &machines) {
-                FetchOutcome::Modified(pair) => pair,
-                FetchOutcome::NotModified => prev.map_or_else(
-                    || (Vec::new(), BTreeMap::new()),
-                    |s| (s.panes.clone(), s.pane_meta.clone()),
-                ),
-            };
+            let (panes, pane_meta) =
+                match fetch_windows(client, base_url, prefix, &machines, connection) {
+                    FetchOutcome::Modified(pair) => pair,
+                    FetchOutcome::NotModified => prev.map_or_else(
+                        || (Vec::new(), BTreeMap::new()),
+                        |s| (s.panes.clone(), s.pane_meta.clone()),
+                    ),
+                };
             CockpitSnapshot {
                 machines,
                 claims,
@@ -852,6 +1019,8 @@ fn fetch_legacy_snapshot(
                 fairness,
                 presence,
                 slurm_status,
+                hc_connections,
+                hc_connections_rv,
             }
         }
         Err(err) => CockpitSnapshot {
@@ -864,14 +1033,15 @@ fn fetch_legacy_snapshot(
 }
 
 /// Conditional snapshot refresh using `If-None-Match` / `ETag` across `/v1/snapshot`,
-/// `/v1/windows`, `/v1/projects`, and `/v1/cairn/changes`.
+/// `/v1/windows[?connection=<id>]`, `/v1/hc/connections`, `/v1/projects`, and `/v1/cairn/changes`.
 ///
 /// Returns `FetchOutcome::NotModified` when the server confirms via HTTP `304` that none of
 /// the snapshot or auxiliary collections changed, avoiding unnecessary JSON re-parsing and UI churn.
 #[must_use]
-pub fn fetch_snapshot_cached(
+pub fn fetch_snapshot_cached_for_connection(
     base_url: &str,
     prev: Option<&CockpitSnapshot>,
+    connection: &str,
 ) -> FetchOutcome<CockpitSnapshot> {
     let client = agent();
     let prefix = api_prefix(base_url);
@@ -883,7 +1053,7 @@ pub fn fetch_snapshot_cached(
             let Some(prev_snap) = prev else {
                 // No previous snapshot in memory; clear cache and force a fresh read.
                 clear_etag_cache();
-                return FetchOutcome::Modified(fetch_snapshot(base_url));
+                return FetchOutcome::Modified(fetch_snapshot_for_connection(base_url, connection));
             };
             let mut next = prev_snap.clone();
             next.observed_at_ms = now_ms;
@@ -891,11 +1061,19 @@ pub fn fetch_snapshot_cached(
             let mut changed = false;
 
             if let FetchOutcome::Modified((panes, pane_meta)) =
-                fetch_windows(client, base_url, prefix, &next.machines)
+                fetch_windows(client, base_url, prefix, &next.machines, connection)
                 && (next.panes != panes || next.pane_meta != pane_meta)
             {
                 next.panes = panes;
                 next.pane_meta = pane_meta;
+                changed = true;
+            }
+            if let Some(FetchOutcome::Modified(hc_list)) = fetch_hc_connections_global(base_url)
+                && (next.hc_connections != hc_list.connections
+                    || next.hc_connections_rv != hc_list.rv)
+            {
+                next.hc_connections = hc_list.connections;
+                next.hc_connections_rv = hc_list.rv;
                 changed = true;
             }
             if let Some(FetchOutcome::Modified(projects)) =
@@ -955,7 +1133,7 @@ pub fn fetch_snapshot_cached(
                     None,
                     dispatch_val.as_ref(),
                 );
-                match fetch_windows(client, base_url, prefix, &snap.machines) {
+                match fetch_windows(client, base_url, prefix, &snap.machines, connection) {
                     FetchOutcome::Modified((panes, pane_meta)) => {
                         snap.panes = panes;
                         snap.pane_meta = pane_meta;
@@ -964,6 +1142,27 @@ pub fn fetch_snapshot_cached(
                         if let Some(prev_snap) = prev {
                             snap.panes = prev_snap.panes.clone();
                             snap.pane_meta = prev_snap.pane_meta.clone();
+                        }
+                    }
+                }
+                match fetch_hc_connections_global(base_url) {
+                    Some(FetchOutcome::Modified(hc_list)) => {
+                        snap.hc_connections = hc_list.connections;
+                        snap.hc_connections_rv = hc_list.rv;
+                    }
+                    Some(FetchOutcome::NotModified) => {
+                        if let Some(prev_snap) = prev {
+                            snap.hc_connections = prev_snap.hc_connections.clone();
+                            snap.hc_connections_rv = prev_snap.hc_connections_rv;
+                        }
+                    }
+                    None => {
+                        if let Some(prev_snap) = prev {
+                            snap.hc_connections = prev_snap.hc_connections.clone();
+                            snap.hc_connections_rv = prev_snap.hc_connections_rv;
+                        } else {
+                            snap.hc_connections =
+                                synthetic_all_hc_connections_response().connections;
                         }
                     }
                 }
@@ -1020,12 +1219,12 @@ pub fn fetch_snapshot_cached(
                 FetchOutcome::Modified(snap)
             } else {
                 FetchOutcome::Modified(fetch_legacy_snapshot(
-                    client, base_url, prefix, now_ms, prev,
+                    client, base_url, prefix, now_ms, prev, connection,
                 ))
             }
         }
         Err(ConditionalGetError::NotFound) => FetchOutcome::Modified(fetch_legacy_snapshot(
-            client, base_url, prefix, now_ms, prev,
+            client, base_url, prefix, now_ms, prev, connection,
         )),
         Err(ConditionalGetError::Other(err)) => FetchOutcome::Modified(CockpitSnapshot {
             dispatch_state: "unreachable".to_owned(),
@@ -1037,12 +1236,17 @@ pub fn fetch_snapshot_cached(
 }
 
 #[must_use]
-pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
+pub fn fetch_snapshot_for_connection(base_url: &str, connection: &str) -> CockpitSnapshot {
     clear_etag_cache();
-    match fetch_snapshot_cached(base_url, None) {
+    match fetch_snapshot_cached_for_connection(base_url, None, connection) {
         FetchOutcome::Modified(snap) => snap,
         FetchOutcome::NotModified => CockpitSnapshot::default(),
     }
+}
+
+#[must_use]
+pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
+    fetch_snapshot_for_connection(base_url, HC_ALL_CONNECTION_ID)
 }
 
 /// Probe the live `/api/events` SSE stream on `base_url` and return `Ok(true)`
@@ -1117,6 +1321,8 @@ pub struct MutationOutcome {
     pub live_policy: Option<LivePolicyView>,
     pub autoscale_decision: Option<AutoscaleDecisionView>,
     pub cairn_validation: Option<CairnValidationResultView>,
+    pub registered_hc_connection: Option<HcConnectionProfileDto>,
+    pub removed_hc_connection_id: Option<String>,
 }
 
 impl MutationOutcome {
@@ -1126,13 +1332,16 @@ impl MutationOutcome {
             live_policy: None,
             autoscale_decision: None,
             cairn_validation: None,
+            registered_hc_connection: None,
+            removed_hc_connection_id: None,
         }
     }
 }
 
-pub fn execute_mutation(
+pub fn execute_mutation_for_connection(
     base_url: &str,
     mutation: &PendingMutation,
+    connection: &str,
 ) -> Result<MutationOutcome, MutationError> {
     let client = agent();
     let prefix = api_prefix(base_url);
@@ -1302,10 +1511,8 @@ pub fn execute_mutation(
                 None => "Live policy reloaded.".to_owned(),
             };
             return Ok(MutationOutcome {
-                message,
                 live_policy,
-                autoscale_decision: None,
-                cairn_validation: None,
+                ..MutationOutcome::text(message)
             });
         }
         PendingMutation::ApplyRemediation {
@@ -1407,10 +1614,8 @@ pub fn execute_mutation(
                 ),
             };
             return Ok(MutationOutcome {
-                message,
-                live_policy: None,
                 autoscale_decision,
-                cairn_validation: None,
+                ..MutationOutcome::text(message)
             });
         }
         PendingMutation::MergeTrainPause { pause } => {
@@ -1519,7 +1724,8 @@ pub fn execute_mutation(
             pane_id,
             text,
         } => {
-            let (path, req) = build_window_send_typed(machine, pane_id, text)?;
+            let (path, req) =
+                build_window_send_typed_for_connection(machine, pane_id, text, connection)?;
             let url = format!("{base_url}{prefix}{path}");
             post_json(client, base_url, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
@@ -1531,7 +1737,8 @@ pub fn execute_mutation(
             pane_id,
             keys,
         } => {
-            let (path, req) = build_window_keys_typed(machine, pane_id, keys)?;
+            let (path, req) =
+                build_window_keys_typed_for_connection(machine, pane_id, keys, connection)?;
             let url = format!("{base_url}{prefix}{path}");
             post_json(client, base_url, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
@@ -1540,7 +1747,8 @@ pub fn execute_mutation(
             )));
         }
         PendingMutation::InterruptWindow { machine, pane_id } => {
-            let (path, body) = build_window_interrupt_request(machine, pane_id)?;
+            let (path, body) =
+                build_window_interrupt_request_for_connection(machine, pane_id, connection)?;
             (path, body, format!("Interrupted {machine}:{pane_id}."))
         }
         PendingMutation::EnrollProject {
@@ -1632,10 +1840,8 @@ pub fn execute_mutation(
                 None => format!("Validated Cairn change '{change_id}' on {repository}."),
             };
             return Ok(MutationOutcome {
-                message,
-                live_policy: None,
-                autoscale_decision: None,
                 cairn_validation: validation,
+                ..MutationOutcome::text(message)
             });
         }
         PendingMutation::CairnDepend {
@@ -1718,6 +1924,25 @@ pub fn execute_mutation(
                 abbreviate_id(job_id, 12),
             )));
         }
+        PendingMutation::RegisterHcConnection { request } => {
+            let profile = register_hc_connection(base_url, request)?;
+            let msg = format!(
+                "Registered hc connection '{}' (@{}).",
+                profile.label, profile.owner
+            );
+            return Ok(MutationOutcome {
+                registered_hc_connection: Some(profile),
+                ..MutationOutcome::text(msg)
+            });
+        }
+        PendingMutation::RemoveHcConnection { request, label } => {
+            let _ = remove_hc_connection(base_url, request)?;
+            let msg = format!("Removed hc connection '{label}' ({}).", request.id);
+            return Ok(MutationOutcome {
+                removed_hc_connection_id: Some(request.id.as_str().to_owned()),
+                ..MutationOutcome::text(msg)
+            });
+        }
     };
     let url = format!("{base_url}{prefix}{subpath}");
     post_json(client, base_url, &url, &payload)?;
@@ -1778,19 +2003,28 @@ pub fn capture_pane(
     base_url: &str,
     machine: &str,
     pane_id: &str,
+    connection: &str,
 ) -> Result<PaneCaptureResult, String> {
     let client = agent();
     let prefix = api_prefix(base_url);
-    let ansi_subpath =
-        build_pane_capture_ansi_subpath(machine, pane_id, DEFAULT_ANSI_CAPTURE_LINES)?;
+    let ansi_subpath = build_pane_capture_ansi_subpath_for_connection(
+        machine,
+        pane_id,
+        DEFAULT_ANSI_CAPTURE_LINES,
+        connection,
+    )?;
     let ansi_url = format!("{base_url}{prefix}{ansi_subpath}");
 
     let (val, used_ansi_request) =
         match post_json_value_allow_400_404(client, base_url, &ansi_url, serde_json::json!({})) {
             PostJsonFallbackOutcome::Ok(val) => (val, true),
             PostJsonFallbackOutcome::Unsupported => {
-                let legacy_subpath =
-                    build_pane_capture_subpath(machine, pane_id, DEFAULT_PANE_CAPTURE_LINES)?;
+                let legacy_subpath = build_pane_capture_subpath_for_connection(
+                    machine,
+                    pane_id,
+                    DEFAULT_PANE_CAPTURE_LINES,
+                    connection,
+                )?;
                 let legacy_url = format!("{base_url}{prefix}{legacy_subpath}");
                 let val = post_json_value(client, base_url, &legacy_url, &serde_json::json!({}))
                     .map_err(MutationError::into_message)?;

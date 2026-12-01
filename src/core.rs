@@ -17,16 +17,18 @@ use kiln_fleet_core::wire_types::{
     CairnArtifactKind, CairnArtifactRequest, CairnChangeDetailDto, CairnChangeId,
     CairnChangeSummaryDto, CairnCreateRequest, CairnDependAction, CairnDependRequest,
     CairnPromoteRequest, CairnStage, CairnValidateRequest, CairnValidationResultDto,
-    CallerWhoamiDto, FairnessStatusDto, HexIdentity, MachineLabel, MergeTrainDequeueRequest,
-    MergeTrainMetricsDto, MergeTrainPauseRequest, MergeTrainQueuedEntryDto,
-    MergeTrainResumeRequest, MergeTrainStatusDto, PaneControlAcquireRequest,
-    PaneControlReleaseRequest, PaneControlStateDto, PaneHandle, PresenceEntryDto,
-    PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode, ProjectRecordDto,
-    ProjectRemoveRequest, ProjectSource, RenewSessionRequest, RenewSessionResponse, RepoSlug,
-    SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto, SlurmSubmitRequest,
-    WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane, WorkAdmitRequest,
-    WorkCancelRequest, WorkPriority, WorkPriorityRequest, WorkPromoteFleetRequest,
-    WorkResetBudgetRequest,
+    CallerWhoamiDto, FairnessStatusDto, HC_CONNECTION_ALL_ID, HcConnectionId,
+    HcConnectionProfileDto, HcConnectionRegisterRequest, HcConnectionRemoveRequest,
+    HcConnectionScope, HcConnectionsListResponse, HexIdentity, MachineLabel,
+    MergeTrainDequeueRequest, MergeTrainMetricsDto, MergeTrainPauseRequest,
+    MergeTrainQueuedEntryDto, MergeTrainResumeRequest, MergeTrainStatusDto,
+    PaneControlAcquireRequest, PaneControlReleaseRequest, PaneControlStateDto, PaneHandle,
+    PresenceEntryDto, PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode,
+    ProjectRecordDto, ProjectRemoveRequest, ProjectSource, RenewSessionRequest,
+    RenewSessionResponse, RepoSlug, SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto,
+    SlurmSubmitRequest, WindowSendKeysRequest, WindowSendTextRequest, WireHerdrPane,
+    WorkAdmitRequest, WorkCancelRequest, WorkPriority, WorkPriorityRequest,
+    WorkPromoteFleetRequest, WorkResetBudgetRequest,
 };
 use kiln_ui_core::fleet_snapshot;
 use kiln_ui_core::terminal_protocol::{ProgramStatusStore, extract_osc7501_sequences};
@@ -34,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use kiln_fleet_core::autoscaler::ComputeProviderKind as AutoscaleProviderKind;
+pub use kiln_fleet_core::wire_types::HC_CONNECTION_ALL_ID as HC_ALL_CONNECTION_ID;
 pub use kiln_ui_core::DEFAULT_NUDGE_TEMPLATE;
 pub use kiln_ui_core::fleet_snapshot::{
     ClaimSnapshot as ClaimRow, FinalizerSnapshot as FinalizerRow, PaneSnapshot as PaneRow,
@@ -65,6 +68,12 @@ pub const MAX_SLURM_JOB_ID_BYTES: usize = 128;
 pub const MAX_SLURM_CANCEL_REASON_BYTES: usize = 256;
 /// Default cancellation reason sent on `POST /v1/slurm/jobs/{id}/cancel`.
 pub const DEFAULT_SLURM_CANCEL_REASON: &str = "cancelled via kiln-cockpit-gui";
+/// Maximum UTF-8 byte length for a per-user `hc` connection display label.
+pub const MAX_HC_CONNECTION_LABEL_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for a local per-user `HERDR_SOCKET` path.
+pub const MAX_HC_SOCKET_PATH_BYTES: usize = 512;
+/// Maximum UTF-8 byte length for a per-user `herdr_machine` alias.
+pub const MAX_HC_HERDR_MACHINE_BYTES: usize = 64;
 /// Maximum UTF-8 byte length for a session identifier in `POST /v1/claims/renew-session`.
 pub const MAX_SESSION_ID_BYTES: usize = 128;
 /// Hard upper bound on `max_slots` for any single machine live policy override.
@@ -204,10 +213,10 @@ impl CockpitTab {
         }
     }
 
-    /// Parse a CLI or query view name into a [`CockpitTab`].
-    #[cfg(test)]
+    /// Parse a CLI, env, or config module/view identifier into a [`CockpitTab`].
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
             "machines" => Ok(Self::Machines),
             "claims" => Ok(Self::Claims),
             "work" => Ok(Self::Work),
@@ -235,6 +244,404 @@ impl CockpitTab {
     }
 }
 
+/// Static descriptor for a modular cockpit view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CockpitModuleSpec {
+    pub tab: CockpitTab,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub short_label: &'static str,
+    pub kicker: &'static str,
+    pub title: &'static str,
+    pub default_enabled: bool,
+}
+
+/// Canonical ordered registry of all cockpit UI modules.
+///
+/// `Egglog` is opt-in (`default_enabled: false`) so the default cockpit loads
+/// only the 5 core Factory views (`Machines`, `Claims`, `Work`, `Panes`, `Cairn`).
+pub const COCKPIT_MODULES: [CockpitModuleSpec; 6] = [
+    CockpitModuleSpec {
+        tab: CockpitTab::Machines,
+        id: "machines",
+        label: "Machines",
+        short_label: "MACHINES",
+        kicker: "FLEET TELEMETRY · PRESSURE & OIDC",
+        title: "Enrolled Machines",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
+        tab: CockpitTab::Claims,
+        id: "claims",
+        label: "Claims",
+        short_label: "CLAIMS",
+        kicker: "COORDINATOR AUTHORITY · FENCES & API TOKENS",
+        title: "Active Claims & Tokens",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
+        tab: CockpitTab::Work,
+        id: "work",
+        label: "Work Queue",
+        short_label: "WORK",
+        kicker: "MERGE TRAIN · WORK QUEUE · PR GATES",
+        title: "Merge & Work Queue",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
+        tab: CockpitTab::Panes,
+        id: "panes",
+        label: "Live Panes",
+        short_label: "PANES",
+        kicker: "LIVE HERDR CORE (HC) · OSC 7501",
+        title: "Active Attempts & Panes",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
+        tab: CockpitTab::Cairn,
+        id: "cairn",
+        label: "Cairn & Projects",
+        short_label: "CAIRN",
+        kicker: "CAIRN LIFECYCLE · DYNAMIC PROJECTS",
+        title: "Cairn & Projects",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
+        tab: CockpitTab::Egglog,
+        id: "egglog",
+        label: "Egglog Verifier",
+        short_label: "EGGLOG",
+        kicker: "FORMAL VERIFICATION · E-GRAPHS",
+        title: "Egglog Proof Runner",
+        default_enabled: false,
+    },
+];
+
+/// Return the static [`CockpitModuleSpec`] for a [`CockpitTab`].
+#[must_use]
+pub const fn module_spec(tab: CockpitTab) -> &'static CockpitModuleSpec {
+    let [machines, claims, work, panes, cairn, egglog] = &COCKPIT_MODULES;
+    match tab {
+        CockpitTab::Machines => machines,
+        CockpitTab::Claims => claims,
+        CockpitTab::Work => work,
+        CockpitTab::Panes => panes,
+        CockpitTab::Cairn => cairn,
+        CockpitTab::Egglog => egglog,
+    }
+}
+
+/// Runtime-configurable set of enabled cockpit views.
+///
+/// Invariants:
+/// - Always ordered according to [`COCKPIT_MODULES`].
+/// - Always deduplicated.
+/// - Guaranteed non-empty (refuses to disable the last remaining module).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CockpitModuleConfig {
+    enabled: Vec<CockpitTab>,
+}
+
+impl Default for CockpitModuleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: COCKPIT_MODULES
+                .iter()
+                .filter(|spec| spec.default_enabled)
+                .map(|spec| spec.tab)
+                .collect(),
+        }
+    }
+}
+
+impl CockpitModuleConfig {
+    fn canonicalize(tabs: &[CockpitTab]) -> Vec<CockpitTab> {
+        COCKPIT_MODULES
+            .iter()
+            .map(|spec| spec.tab)
+            .filter(|tab| tabs.contains(tab))
+            .collect()
+    }
+
+    /// Whether `tab` is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self, tab: CockpitTab) -> bool {
+        self.enabled.contains(&tab)
+    }
+
+    /// Enabled tabs in canonical navigation order.
+    #[must_use]
+    pub fn enabled_tabs(&self) -> &[CockpitTab] {
+        &self.enabled
+    }
+
+    /// Enable `tab`, maintaining canonical order and deduplication.
+    pub fn enable(&mut self, tab: CockpitTab) {
+        if !self.is_enabled(tab) {
+            self.enabled.push(tab);
+            self.enabled = Self::canonicalize(&self.enabled);
+        }
+    }
+
+    /// Disable `tab`. Refuses to disable the last remaining enabled module,
+    /// returning `false` when refused or when `tab` was already disabled.
+    pub fn disable(&mut self, tab: CockpitTab) -> bool {
+        if !self.is_enabled(tab) || self.enabled.len() <= 1 {
+            return false;
+        }
+        self.enabled.retain(|candidate| *candidate != tab);
+        true
+    }
+
+    /// Toggle `tab` on or off. Returns `true` if the enabled module set changed,
+    /// or `false` if disabling the last remaining enabled module was refused.
+    pub fn toggle(&mut self, tab: CockpitTab) -> bool {
+        if self.is_enabled(tab) {
+            self.disable(tab)
+        } else {
+            self.enable(tab);
+            true
+        }
+    }
+
+    /// Return `current` if it is enabled, otherwise fall back to the first enabled tab.
+    #[must_use]
+    pub fn ensure_active_tab(&self, current: CockpitTab) -> CockpitTab {
+        if self.is_enabled(current) {
+            current
+        } else {
+            self.enabled
+                .first()
+                .copied()
+                .unwrap_or(CockpitTab::Machines)
+        }
+    }
+
+    /// Cycle to the next enabled tab in canonical order, skipping disabled modules.
+    #[must_use]
+    pub fn next_enabled(&self, current: CockpitTab) -> CockpitTab {
+        if let Some(pos) = self.enabled.iter().position(|tab| *tab == current) {
+            return self
+                .enabled
+                .get(pos + 1)
+                .or_else(|| self.enabled.first())
+                .copied()
+                .unwrap_or(CockpitTab::Machines);
+        }
+        if let Some(cur_canonical) = COCKPIT_MODULES.iter().position(|spec| spec.tab == current) {
+            for offset in 1..=COCKPIT_MODULES.len() {
+                let idx = (cur_canonical + offset) % COCKPIT_MODULES.len();
+                if let Some(spec) = COCKPIT_MODULES.get(idx)
+                    && self.is_enabled(spec.tab)
+                {
+                    return spec.tab;
+                }
+            }
+        }
+        self.enabled
+            .first()
+            .copied()
+            .unwrap_or(CockpitTab::Machines)
+    }
+
+    /// Map a 1-based hotkey (`1..=enabled.len()`) dynamically to the enabled tab.
+    #[must_use]
+    pub fn tab_for_hotkey(&self, one_based_index: usize) -> Option<CockpitTab> {
+        let zero_based = one_based_index.checked_sub(1)?;
+        self.enabled.get(zero_based).copied()
+    }
+
+    /// Parse a comma-separated module list (e.g. `"machines,panes,work"`).
+    /// Rejects empty lists, empty entries, and unknown module identifiers.
+    pub fn from_csv(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err("module list cannot be empty".to_owned());
+        }
+        let mut parsed = Vec::new();
+        for part in trimmed.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                return Err(format!("empty module identifier in '{spec}'"));
+            }
+            parsed.push(CockpitTab::parse(token)?);
+        }
+        let canonical = Self::canonicalize(&parsed);
+        if canonical.is_empty() {
+            return Err("module list must enable at least one module".to_owned());
+        }
+        Ok(Self { enabled: canonical })
+    }
+
+    /// Apply explicit enable and disable overrides while preserving the non-empty invariant.
+    pub fn apply_overrides(&mut self, enable: &[CockpitTab], disable: &[CockpitTab]) {
+        for &tab in enable {
+            self.enable(tab);
+        }
+        for &tab in disable {
+            let _ = self.disable(tab);
+        }
+    }
+
+    /// Parse a persisted JSON module configuration, normalizing order and rejecting empty sets.
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let parsed: Self =
+            serde_json::from_str(raw).map_err(|err| format!("invalid modules.json: {err}"))?;
+        let canonical = Self::canonicalize(&parsed.enabled);
+        if canonical.is_empty() {
+            return Err("modules.json must enable at least one module".to_owned());
+        }
+        Ok(Self { enabled: canonical })
+    }
+
+    /// Serialize this module configuration as pretty-printed JSON for persistence.
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|err| format!("failed to serialize modules.json: {err}"))
+    }
+}
+
+/// Parsed command-line launch arguments for `kiln-cockpit-gui`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LaunchArgs {
+    pub url_override: Option<String>,
+    pub once: bool,
+    pub show_help: bool,
+    pub initial_view: Option<CockpitTab>,
+    pub modules_override: Option<CockpitModuleConfig>,
+    pub enable_modules: Vec<CockpitTab>,
+    pub disable_modules: Vec<CockpitTab>,
+}
+
+/// Pure CLI argument parser for `kiln-cockpit-gui`.
+pub fn parse_cli_args<I, S>(args: I) -> Result<LaunchArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = LaunchArgs::default();
+    let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--url=") {
+            let trimmed = val.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err("--url requires a non-empty URL".to_owned());
+            }
+            out.url_override = Some(trimmed.to_owned());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--view=") {
+            out.initial_view = Some(CockpitTab::parse(val)?);
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--modules=") {
+            out.modules_override = Some(CockpitModuleConfig::from_csv(val)?);
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--enable-module=") {
+            out.enable_modules.push(CockpitTab::parse(val)?);
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--disable-module=") {
+            out.disable_modules.push(CockpitTab::parse(val)?);
+            continue;
+        }
+        match arg.as_str() {
+            "--once" => out.once = true,
+            "--help" | "-h" => out.show_help = true,
+            "--url" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--url requires a URL argument".to_owned())?;
+                let trimmed = raw.trim().trim_end_matches('/');
+                if trimmed.is_empty() {
+                    return Err("--url requires a non-empty URL".to_owned());
+                }
+                out.url_override = Some(trimmed.to_owned());
+            }
+            "--view" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--view requires a module name".to_owned())?;
+                out.initial_view = Some(CockpitTab::parse(&raw)?);
+            }
+            "--modules" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--modules requires a comma-separated module list".to_owned())?;
+                out.modules_override = Some(CockpitModuleConfig::from_csv(&raw)?);
+            }
+            "--enable-module" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--enable-module requires a module name".to_owned())?;
+                out.enable_modules.push(CockpitTab::parse(&raw)?);
+            }
+            "--disable-module" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--disable-module requires a module name".to_owned())?;
+                out.disable_modules.push(CockpitTab::parse(&raw)?);
+            }
+            other => {
+                return Err(format!("unknown argument '{other}' (run with --help)"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve the startup [`CockpitModuleConfig`] and initial active [`CockpitTab`]
+/// from persisted user config, `KILN_COCKPIT_MODULES`, and CLI flags.
+///
+/// Explicit `--view <tab>` automatically enables `<tab>` (so `--view egglog`
+/// works seamlessly even though Egglog is disabled by default).
+pub fn resolve_launch_modules(
+    persisted: Option<CockpitModuleConfig>,
+    env_modules: Option<&str>,
+    cli: &LaunchArgs,
+) -> Result<(CockpitModuleConfig, CockpitTab), String> {
+    let mut modules = persisted.unwrap_or_default();
+    if let Some(raw_env) = env_modules
+        && !raw_env.trim().is_empty()
+    {
+        modules = CockpitModuleConfig::from_csv(raw_env)?;
+    }
+    if let Some(ref override_cfg) = cli.modules_override {
+        modules = override_cfg.clone();
+    }
+    modules.apply_overrides(&cli.enable_modules, &cli.disable_modules);
+
+    let initial_tab = if let Some(view) = cli.initial_view {
+        modules.enable(view);
+        modules.ensure_active_tab(view)
+    } else {
+        modules.ensure_active_tab(CockpitTab::Machines)
+    };
+    Ok((modules, initial_tab))
+}
+
+/// Compute the persistent `modules.json` path from `XDG_CONFIG_HOME` or `HOME`.
+#[must_use]
+pub fn resolve_module_config_path(
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            std::path::PathBuf::from(xdg)
+                .join("kiln-cockpit")
+                .join("modules.json"),
+        );
+    }
+    home.map(str::trim).filter(|s| !s.is_empty()).map(|h| {
+        std::path::PathBuf::from(h)
+            .join(".config")
+            .join("kiln-cockpit")
+            .join("modules.json")
+    })
+}
+
 /// Sample Egglog workflow-equivalence request pre-loaded into the Verifier tab.
 pub const SAMPLE_EGGLOG_WORKFLOW: &str = r#"{
   "mode": "workflow_equivalence",
@@ -259,23 +666,10 @@ pub const SAMPLE_EGGLOG_MERGE: &str = r#"{
   "candidate": { "a": 10, "b": 20 }
 }"#;
 
-/// Ordered cockpit tabs paired with their desktop UI labels.
-pub const COCKPIT_TABS: [(CockpitTab, &str); 6] = [
-    (CockpitTab::Machines, "Machines"),
-    (CockpitTab::Claims, "Claims"),
-    (CockpitTab::Work, "Work Queue"),
-    (CockpitTab::Panes, "Live Panes"),
-    (CockpitTab::Cairn, "Cairn & Projects"),
-    (CockpitTab::Egglog, "Egglog Verifier"),
-];
-
 /// Return the display label for a [`CockpitTab`].
 #[must_use]
 pub fn tab_label(tab: CockpitTab) -> &'static str {
-    COCKPIT_TABS
-        .iter()
-        .find(|(candidate, _)| *candidate == tab)
-        .map_or(tab.as_str(), |(_, label)| *label)
+    module_spec(tab).label
 }
 
 /// One typed Kubernetes-style machine condition parsed from `/status/conditions`.
@@ -962,6 +1356,15 @@ impl Default for SlurmSubmitForm {
     }
 }
 
+/// Editable form state for the inline View 2 `+ CONNECT HC` per-user registration form.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HcConnectionRegisterForm {
+    pub label: String,
+    pub socket_path: String,
+    pub herdr_machine: String,
+    pub machine: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
@@ -1005,6 +1408,10 @@ pub struct CockpitSnapshot {
     pub presence: Vec<PresenceEntryDto>,
     #[serde(default)]
     pub slurm_status: Option<SlurmClusterStatusDto>,
+    #[serde(default)]
+    pub hc_connections: Vec<HcConnectionProfileDto>,
+    #[serde(default)]
+    pub hc_connections_rv: u64,
 }
 
 /// One typed watch delta frame parsed from `GET /v1/watch?since=<rv>`.
@@ -1224,6 +1631,13 @@ pub enum PendingMutation {
         job_id: String,
         external_ref: String,
         reason: String,
+    },
+    RegisterHcConnection {
+        request: HcConnectionRegisterRequest,
+    },
+    RemoveHcConnection {
+        request: HcConnectionRemoveRequest,
+        label: String,
     },
 }
 
@@ -1517,6 +1931,33 @@ impl PendingMutation {
                 "CANCEL SLURM JOB {} ({external_ref}, reason: \"{reason}\")?",
                 abbreviate_id(job_id, 12),
             ),
+            Self::RegisterHcConnection { request } => {
+                let mut details = Vec::new();
+                if let Some(sock) = request.socket_path.as_deref() {
+                    details.push(format!("socket={sock}"));
+                }
+                if let Some(hm) = request.herdr_machine.as_deref() {
+                    details.push(format!("herdr={hm}"));
+                }
+                if let Some(m) = request.machine.as_ref() {
+                    details.push(format!("machine={m}"));
+                }
+                if details.is_empty() {
+                    format!("REGISTER per-user hc connection '{}'?", request.label)
+                } else {
+                    format!(
+                        "REGISTER per-user hc connection '{}' ({})?",
+                        request.label,
+                        details.join(", ")
+                    )
+                }
+            }
+            Self::RemoveHcConnection { request, label } => {
+                format!(
+                    "REMOVE per-user hc connection '{}' ({})?",
+                    label, request.id
+                )
+            }
         }
     }
 }
@@ -3844,6 +4285,8 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         fairness: None,
         presence: Vec::new(),
         slurm_status,
+        hc_connections: Vec::new(),
+        hc_connections_rv: 0,
     })
 }
 
@@ -8425,6 +8868,381 @@ pub const fn slurm_mutation_allowed(perms: CallerPermissions) -> bool {
     perms.can_mutate_work || perms.is_admin
 }
 
+/// Synthetic built-in `"all"` fleet connection profile returned as a graceful 404 fallback
+/// when talking to older coordinators without `/v1/hc/connections`.
+#[must_use]
+pub fn synthetic_all_hc_connection_profile() -> HcConnectionProfileDto {
+    HcConnectionProfileDto {
+        id: HC_CONNECTION_ALL_ID.to_owned(),
+        owner: HC_CONNECTION_ALL_ID.to_owned(),
+        label: "All Fleet Hosts".to_owned(),
+        scope: HcConnectionScope::All,
+        backend: "herdr".to_owned(),
+        machine: None,
+        socket_path: None,
+        herdr_machine: None,
+        active: true,
+        source: "builtin".to_owned(),
+        created_at_ms: 0,
+    }
+}
+
+/// Synthetic `HcConnectionsListResponse` containing only the built-in `"all"` profile.
+#[must_use]
+pub fn synthetic_all_hc_connections_response() -> HcConnectionsListResponse {
+    HcConnectionsListResponse {
+        rv: 0,
+        active_principal: String::new(),
+        connections: vec![synthetic_all_hc_connection_profile()],
+    }
+}
+
+/// Parse `GET /v1/hc/connections` JSON into [`HcConnectionsListResponse`].
+#[must_use]
+pub fn parse_hc_connections_json(value: &Value) -> Option<HcConnectionsListResponse> {
+    if !value.is_object() {
+        return None;
+    }
+    value.get("connections").and_then(Value::as_array)?;
+    serde_json::from_value::<HcConnectionsListResponse>(value.clone()).ok()
+}
+
+/// Parse `POST /v1/hc/connections/register` JSON (either bare [`HcConnectionProfileDto`]
+/// or `{ "connection": ... }` / `{ "profile": ... }`).
+#[must_use]
+pub fn parse_hc_connection_profile_json(value: &Value) -> Option<HcConnectionProfileDto> {
+    let target = value
+        .get("connection")
+        .or_else(|| value.get("profile"))
+        .unwrap_or(value);
+    serde_json::from_value::<HcConnectionProfileDto>(target.clone()).ok()
+}
+
+/// Return the ordered list of `hc` connections for the View 2 selector strip,
+/// always ensuring the built-in `"all"` fleet profile appears first without duplicates.
+#[must_use]
+pub fn effective_hc_connections(
+    connections: &[HcConnectionProfileDto],
+) -> Vec<HcConnectionProfileDto> {
+    let all_profile = connections
+        .iter()
+        .find(|c| {
+            c.scope == HcConnectionScope::All || c.id.eq_ignore_ascii_case(HC_CONNECTION_ALL_ID)
+        })
+        .cloned()
+        .unwrap_or_else(synthetic_all_hc_connection_profile);
+    let mut out = Vec::with_capacity(connections.len().saturating_add(1));
+    out.push(all_profile);
+    for conn in connections {
+        if conn.scope == HcConnectionScope::All
+            || conn.id.eq_ignore_ascii_case(HC_CONNECTION_ALL_ID)
+        {
+            continue;
+        }
+        out.push(conn.clone());
+    }
+    out
+}
+
+/// Normalize an optional `hc` connection selector into `Ok(None)` for `"all"`/empty,
+/// or `Ok(Some(HcConnectionId))` for a validated per-user connection ID.
+pub fn normalize_hc_connection_param(
+    connection: Option<&str>,
+) -> Result<Option<HcConnectionId>, String> {
+    let Some(raw) = connection else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(HC_CONNECTION_ALL_ID) {
+        return Ok(None);
+    }
+    let parsed = HcConnectionId::parse(trimmed)?;
+    if parsed.is_all() {
+        Ok(None)
+    } else {
+        Ok(Some(parsed))
+    }
+}
+
+/// Resolve `active_id` against the latest `connections` list, falling back cleanly
+/// to `"all"` when a previously selected per-user connection is removed or unavailable.
+#[must_use]
+pub fn resolve_active_hc_connection(
+    active_id: &str,
+    connections: &[HcConnectionProfileDto],
+) -> String {
+    let trimmed = active_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(HC_CONNECTION_ALL_ID) {
+        return HC_CONNECTION_ALL_ID.to_owned();
+    }
+    if let Some(found) = connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(trimmed))
+    {
+        found.id.clone()
+    } else {
+        HC_CONNECTION_ALL_ID.to_owned()
+    }
+}
+
+/// Look up the [`HcConnectionProfileDto`] matching `active_id` (case-insensitive).
+#[must_use]
+pub fn find_hc_connection_profile<'a>(
+    active_id: &str,
+    connections: &'a [HcConnectionProfileDto],
+) -> Option<&'a HcConnectionProfileDto> {
+    let trimmed = active_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(trimmed))
+}
+
+/// Format the clickable chip text for View 2's `HC CONNECTION` selector strip:
+/// `ALL (FLEET)` for `"all"` or `<label> · @<owner>` for per-user profiles.
+#[must_use]
+pub fn format_hc_connection_chip_label(profile: &HcConnectionProfileDto) -> String {
+    if profile.scope == HcConnectionScope::All
+        || profile.id.eq_ignore_ascii_case(HC_CONNECTION_ALL_ID)
+    {
+        return "ALL (FLEET)".to_owned();
+    }
+    let label = clean_inline_text(&profile.label);
+    let display = if label.is_empty() {
+        profile.id.clone()
+    } else {
+        label
+    };
+    let owner = clean_inline_text(&profile.owner);
+    if owner.is_empty() {
+        display
+    } else {
+        format!("{display} · @{owner}")
+    }
+}
+
+/// Format the Rio terminal header badge for the active `hc` connection:
+/// `HC: ALL` vs `HC: <label>`.
+#[must_use]
+pub fn format_hc_connection_header_badge(
+    active_id: &str,
+    connections: &[HcConnectionProfileDto],
+) -> String {
+    let trimmed = active_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(HC_CONNECTION_ALL_ID) {
+        return "HC: ALL".to_owned();
+    }
+    if let Some(profile) = find_hc_connection_profile(trimmed, connections) {
+        let label = clean_inline_text(&profile.label);
+        if !label.is_empty() {
+            return format!("HC: {label}");
+        }
+    }
+    format!("HC: {trimmed}")
+}
+
+/// Returns `true` when `profile` is a dynamic per-user connection eligible for `REMOVE`.
+#[must_use]
+pub fn is_removable_hc_connection(profile: &HcConnectionProfileDto) -> bool {
+    profile.scope == HcConnectionScope::User
+        && profile.source.eq_ignore_ascii_case("dynamic")
+        && !profile.id.eq_ignore_ascii_case(HC_CONNECTION_ALL_ID)
+}
+
+/// Build validated relative subpath for `GET {prefix}/windows[?connection=<id>]`.
+pub fn build_windows_list_subpath(connection: &str) -> Result<String, String> {
+    match normalize_hc_connection_param(Some(connection))? {
+        None => Ok("/windows".to_owned()),
+        Some(id) => Ok(format!("/windows?connection={id}")),
+    }
+}
+
+/// Build validated relative subpath for `GET {prefix}/machines/{machine}/windows[?connection=<id>]`.
+pub fn build_machine_windows_subpath(machine: &str, connection: &str) -> Result<String, String> {
+    let m = MachineLabel::parse(machine.trim())?;
+    match normalize_hc_connection_param(Some(connection))? {
+        None => Ok(format!("/machines/{m}/windows")),
+        Some(id) => Ok(format!("/machines/{m}/windows?connection={id}")),
+    }
+}
+
+/// Build validated capture subpath with optional `&connection=<id>` query parameter.
+pub fn build_pane_capture_subpath_for_connection(
+    machine: &str,
+    pane_id: &str,
+    lines: u16,
+    connection: &str,
+) -> Result<String, String> {
+    let base = build_pane_capture_subpath(machine, pane_id, lines)?;
+    match normalize_hc_connection_param(Some(connection))? {
+        None => Ok(base),
+        Some(id) => Ok(format!("{base}&connection={id}")),
+    }
+}
+
+/// Build validated ANSI capture subpath with optional `&connection=<id>` query parameter.
+pub fn build_pane_capture_ansi_subpath_for_connection(
+    machine: &str,
+    pane_id: &str,
+    lines: u16,
+    connection: &str,
+) -> Result<String, String> {
+    let base = build_pane_capture_ansi_subpath(machine, pane_id, lines)?;
+    match normalize_hc_connection_param(Some(connection))? {
+        None => Ok(base),
+        Some(id) => Ok(format!("{base}&connection={id}")),
+    }
+}
+
+/// Build validated SSE stream subpath with optional `&connection=<id>` query parameter.
+pub fn build_pane_stream_subpath_for_connection(
+    machine: &str,
+    pane_id: &str,
+    history: u16,
+    observe: bool,
+    connection: &str,
+) -> Result<String, String> {
+    let base = build_pane_stream_subpath(machine, pane_id, history, observe)?;
+    match normalize_hc_connection_param(Some(connection))? {
+        None => Ok(base),
+        Some(id) => Ok(format!("{base}&connection={id}")),
+    }
+}
+
+/// Build `(subpath, WindowSendTextRequest)` with optional `?connection=<id>`.
+pub fn build_window_send_typed_for_connection(
+    machine: &str,
+    pane_id: &str,
+    text: &str,
+    connection: &str,
+) -> Result<(String, WindowSendTextRequest), String> {
+    let (base, req) = build_window_send_typed(machine, pane_id, text)?;
+    let path = match normalize_hc_connection_param(Some(connection))? {
+        None => base,
+        Some(id) => format!("{base}?connection={id}"),
+    };
+    Ok((path, req))
+}
+
+/// Build `(subpath, WindowSendKeysRequest)` with optional `?connection=<id>`.
+pub fn build_window_keys_typed_for_connection(
+    machine: &str,
+    pane_id: &str,
+    keys: &[String],
+    connection: &str,
+) -> Result<(String, WindowSendKeysRequest), String> {
+    let (base, req) = build_window_keys_typed(machine, pane_id, keys)?;
+    let path = match normalize_hc_connection_param(Some(connection))? {
+        None => base,
+        Some(id) => format!("{base}?connection={id}"),
+    };
+    Ok((path, req))
+}
+
+/// Build `(subpath, payload)` for pane interrupt with optional `?connection=<id>`.
+pub fn build_window_interrupt_request_for_connection(
+    machine: &str,
+    pane_id: &str,
+    connection: &str,
+) -> Result<(String, Value), String> {
+    let (base, body) = build_window_interrupt_request(machine, pane_id)?;
+    let path = match normalize_hc_connection_param(Some(connection))? {
+        None => base,
+        Some(id) => format!("{base}?connection={id}"),
+    };
+    Ok((path, body))
+}
+
+/// Validate the inline `+ CONNECT HC` form and build [`HcConnectionRegisterRequest`].
+pub fn build_hc_connection_register_request(
+    form: &HcConnectionRegisterForm,
+    expected_rv: Option<u64>,
+) -> Result<HcConnectionRegisterRequest, String> {
+    let label = form.label.trim();
+    if label.is_empty() || label.len() > MAX_HC_CONNECTION_LABEL_BYTES {
+        return Err(format!(
+            "Connection label must be 1..={MAX_HC_CONNECTION_LABEL_BYTES} characters."
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Err("Connection label must not contain control characters.".to_owned());
+    }
+
+    let socket_raw = form.socket_path.trim();
+    let socket_path = if socket_raw.is_empty() {
+        None
+    } else {
+        if socket_raw.len() > MAX_HC_SOCKET_PATH_BYTES {
+            return Err(format!(
+                "Socket path must be <= {MAX_HC_SOCKET_PATH_BYTES} bytes."
+            ));
+        }
+        if !socket_raw.starts_with('/') {
+            return Err("Socket path must be an absolute path starting with '/'.".to_owned());
+        }
+        if socket_raw.contains("..") || socket_raw.chars().any(char::is_control) {
+            return Err(
+                "Socket path must not contain '..' traversal or control characters.".to_owned(),
+            );
+        }
+        Some(socket_raw.to_owned())
+    };
+
+    let hm_raw = form.herdr_machine.trim();
+    let herdr_machine = if hm_raw.is_empty() {
+        None
+    } else {
+        if hm_raw.len() > MAX_HC_HERDR_MACHINE_BYTES {
+            return Err(format!(
+                "herdr_machine alias must be <= {MAX_HC_HERDR_MACHINE_BYTES} bytes."
+            ));
+        }
+        if !hm_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "herdr_machine alias '{hm_raw}' contains disallowed characters."
+            ));
+        }
+        Some(hm_raw.to_owned())
+    };
+
+    let machine_raw = form.machine.trim();
+    let machine = if machine_raw.is_empty() {
+        None
+    } else {
+        Some(MachineLabel::parse(machine_raw)?)
+    };
+
+    Ok(HcConnectionRegisterRequest {
+        id: None,
+        label: label.to_owned(),
+        owner: None,
+        machine,
+        socket_path,
+        herdr_machine,
+        expected_rv,
+    })
+}
+
+/// Validate a connection ID and build [`HcConnectionRemoveRequest`] (rejecting `"all"`).
+pub fn build_hc_connection_remove_request(
+    id: &str,
+    expected_rv: Option<u64>,
+) -> Result<HcConnectionRemoveRequest, String> {
+    let parsed = HcConnectionId::parse(id.trim())?;
+    if parsed.is_all() {
+        return Err("Cannot remove the built-in 'all' fleet connection.".to_owned());
+    }
+    Ok(HcConnectionRemoveRequest {
+        id: parsed,
+        expected_rv,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12868,5 +13686,573 @@ mod tests {
             ..ro
         };
         assert!(slurm_mutation_allowed(admin));
+    }
+
+    #[test]
+    fn parses_hc_connections_list_and_synthetic_all_fallback() {
+        let payload = serde_json::json!({
+            "rv": 42,
+            "active_principal": "alice",
+            "connections": [
+                {
+                    "id": "all",
+                    "owner": "all",
+                    "label": "All Fleet Hosts",
+                    "scope": "all",
+                    "backend": "herdr",
+                    "active": true,
+                    "source": "builtin",
+                    "created_at_ms": 0
+                },
+                {
+                    "id": "alice-local",
+                    "owner": "alice",
+                    "label": "alice-local",
+                    "scope": "user",
+                    "backend": "herdr",
+                    "machine": "aspen3",
+                    "socket_path": "/run/user/1001/herdr-core/daemon.sock",
+                    "herdr_machine": "alice-box",
+                    "active": true,
+                    "source": "dynamic",
+                    "created_at_ms": 1_733_000_000_000u64
+                },
+                {
+                    "id": "alice-static",
+                    "owner": "alice",
+                    "label": "Alice Static",
+                    "scope": "user",
+                    "backend": "herdr",
+                    "active": true,
+                    "source": "static",
+                    "created_at_ms": 0
+                }
+            ]
+        });
+
+        let parsed = parse_hc_connections_json(&payload).unwrap_or_else(|| unreachable!());
+        assert_eq!(parsed.rv, 42);
+        assert_eq!(parsed.active_principal, "alice");
+        assert_eq!(parsed.connections.len(), 3);
+
+        let effective = effective_hc_connections(&parsed.connections);
+        assert_eq!(effective.len(), 3);
+        assert_eq!(effective.first().map(|c| c.id.as_str()), Some("all"));
+        assert_eq!(
+            effective.first().map(format_hc_connection_chip_label),
+            Some("ALL (FLEET)".to_owned())
+        );
+        assert_eq!(
+            effective.get(1).map(format_hc_connection_chip_label),
+            Some("alice-local · @alice".to_owned())
+        );
+        assert_eq!(
+            effective.first().map(is_removable_hc_connection),
+            Some(false)
+        );
+        assert_eq!(effective.get(1).map(is_removable_hc_connection), Some(true));
+        assert_eq!(
+            effective.get(2).map(is_removable_hc_connection),
+            Some(false)
+        );
+
+        // Synthetic 404 fallback contains only built-in "all".
+        let synth = synthetic_all_hc_connections_response();
+        assert_eq!(synth.connections.len(), 1);
+        assert_eq!(
+            synth.connections.first().map(|c| c.id.as_str()),
+            Some("all")
+        );
+        assert_eq!(
+            synth.connections.first().map(|c| c.scope),
+            Some(HcConnectionScope::All)
+        );
+
+        // Profile response parsing supports both bare DTO and wrapped {"connection": ...}.
+        let profile_dto = serde_json::json!({
+            "connection": {
+                "id": "bob-local",
+                "owner": "bob",
+                "label": "Bob Local",
+                "scope": "user",
+                "backend": "herdr",
+                "socket_path": "/run/user/1002/herdr-core/daemon.sock",
+                "active": true,
+                "source": "dynamic",
+                "created_at_ms": 1_733_000_000_123u64
+            }
+        });
+        let prof = parse_hc_connection_profile_json(&profile_dto).unwrap_or_else(|| unreachable!());
+        assert_eq!(prof.id, "bob-local");
+        assert_eq!(
+            prof.socket_path.as_deref(),
+            Some("/run/user/1002/herdr-core/daemon.sock")
+        );
+
+        // Negative cases: missing "connections" array or non-object returns None.
+        assert!(parse_hc_connections_json(&serde_json::json!({})).is_none());
+        assert!(parse_hc_connections_json(&serde_json::json!([])).is_none());
+        assert!(parse_hc_connections_json(&serde_json::json!({"connections": "bad"})).is_none());
+    }
+
+    #[test]
+    fn builds_connection_scoped_urls_for_all_and_user_profiles() {
+        // "all" omits ?connection= for 100% backward compatibility.
+        assert_eq!(
+            build_windows_list_subpath("all").ok(),
+            Some("/windows".to_owned())
+        );
+        assert_eq!(
+            build_machine_windows_subpath("aspen3", "all").ok(),
+            Some("/machines/aspen3/windows".to_owned())
+        );
+        assert_eq!(
+            build_pane_capture_subpath_for_connection("aspen3", "t2p", 80, "all").ok(),
+            Some("/machines/aspen3/windows/t2p/capture?lines=80".to_owned())
+        );
+        assert_eq!(
+            build_pane_capture_ansi_subpath_for_connection("aspen3", "t2p", 200, "all").ok(),
+            Some(
+                "/machines/aspen3/windows/t2p/capture?lines=200&format=ansi&source=visible"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            build_pane_stream_subpath_for_connection("aspen3", "t2p", 500, true, "all").ok(),
+            Some("/machines/aspen3/windows/t2p/stream?history=500&observe=true".to_owned())
+        );
+        assert_eq!(
+            build_window_send_typed_for_connection("aspen3", "t2p", "ls\n", "all")
+                .map(|(p, _)| p)
+                .ok(),
+            Some("/machines/aspen3/windows/t2p/send".to_owned())
+        );
+        assert_eq!(
+            build_window_keys_typed_for_connection("aspen3", "t2p", &["C-c".to_owned()], "all")
+                .map(|(p, _)| p)
+                .ok(),
+            Some("/machines/aspen3/windows/t2p/keys".to_owned())
+        );
+        assert_eq!(
+            build_window_interrupt_request_for_connection("aspen3", "t2p", "all")
+                .map(|(p, _)| p)
+                .ok(),
+            Some("/machines/aspen3/windows/t2p/interrupt".to_owned())
+        );
+
+        // User connection appends normalized lowercase connection=<id>.
+        assert_eq!(
+            build_windows_list_subpath("Alice-Local").ok(),
+            Some("/windows?connection=alice-local".to_owned())
+        );
+        assert_eq!(
+            build_machine_windows_subpath("aspen3", "alice-local").ok(),
+            Some("/machines/aspen3/windows?connection=alice-local".to_owned())
+        );
+        assert_eq!(
+            build_pane_capture_subpath_for_connection("aspen3", "t2p", 80, "alice-local").ok(),
+            Some("/machines/aspen3/windows/t2p/capture?lines=80&connection=alice-local".to_owned())
+        );
+        assert_eq!(
+            build_pane_capture_ansi_subpath_for_connection("aspen3", "t2p", 200, "alice-local")
+                .ok(),
+            Some(
+                "/machines/aspen3/windows/t2p/capture?lines=200&format=ansi&source=visible&connection=alice-local"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            build_pane_stream_subpath_for_connection("aspen3", "t2p", 500, false, "alice-local")
+                .ok(),
+            Some(
+                "/machines/aspen3/windows/t2p/stream?history=500&observe=false&connection=alice-local"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            build_window_send_typed_for_connection("aspen3", "t2p", "ls\n", "alice-local")
+                .map(|(p, _)| p)
+                .ok(),
+            Some("/machines/aspen3/windows/t2p/send?connection=alice-local".to_owned())
+        );
+        assert_eq!(
+            build_window_keys_typed_for_connection(
+                "aspen3",
+                "t2p",
+                &["Escape".to_owned()],
+                "alice-local"
+            )
+            .map(|(p, _)| p)
+            .ok(),
+            Some("/machines/aspen3/windows/t2p/keys?connection=alice-local".to_owned())
+        );
+        assert_eq!(
+            build_window_interrupt_request_for_connection("aspen3", "t2p", "alice-local")
+                .map(|(p, _)| p)
+                .ok(),
+            Some("/machines/aspen3/windows/t2p/interrupt?connection=alice-local".to_owned())
+        );
+
+        // Negative cases: traversal / invalid connection IDs rejected fail-closed.
+        for bad in [
+            "../escape",
+            "bad/id",
+            "bad\\id",
+            "bad id",
+            "-leading",
+            "a..b",
+        ] {
+            assert!(
+                build_windows_list_subpath(bad).is_err(),
+                "must reject invalid connection id {bad:?}"
+            );
+            assert!(
+                build_pane_capture_ansi_subpath_for_connection("aspen3", "t2p", 80, bad).is_err()
+            );
+            assert!(
+                build_pane_stream_subpath_for_connection("aspen3", "t2p", 500, true, bad).is_err()
+            );
+            assert!(build_window_send_typed_for_connection("aspen3", "t2p", "hi", bad).is_err());
+        }
+    }
+
+    #[test]
+    fn validates_hc_connection_register_and_remove_requests() {
+        let valid_form = HcConnectionRegisterForm {
+            label: "alice-local".to_owned(),
+            socket_path: "/run/user/1001/herdr-core/daemon.sock".to_owned(),
+            herdr_machine: "alice-dev".to_owned(),
+            machine: "aspen3".to_owned(),
+        };
+        let req = build_hc_connection_register_request(&valid_form, Some(77))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(req.label, "alice-local");
+        assert_eq!(
+            req.socket_path.as_deref(),
+            Some("/run/user/1001/herdr-core/daemon.sock")
+        );
+        assert_eq!(req.herdr_machine.as_deref(), Some("alice-dev"));
+        assert_eq!(
+            req.machine.as_ref().map(MachineLabel::as_str),
+            Some("aspen3")
+        );
+        assert_eq!(req.expected_rv, Some(77));
+
+        // Round-trips cleanly with kiln-fleet-core wire schema.
+        let encoded = serde_json::to_string(&req).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<HcConnectionRegisterRequest>(&encoded).ok(),
+            Some(req.clone())
+        );
+        assert!(
+            PendingMutation::RegisterHcConnection { request: req }
+                .summary()
+                .contains("alice-local")
+        );
+
+        // Minimal form (label only) is also valid.
+        let minimal = HcConnectionRegisterForm {
+            label: "My local hc".to_owned(),
+            ..HcConnectionRegisterForm::default()
+        };
+        let min_req =
+            build_hc_connection_register_request(&minimal, None).unwrap_or_else(|_| unreachable!());
+        assert_eq!(min_req.label, "My local hc");
+        assert!(min_req.socket_path.is_none());
+        assert!(min_req.herdr_machine.is_none());
+        assert!(min_req.machine.is_none());
+
+        // Negative register validations.
+        let empty_label = HcConnectionRegisterForm::default();
+        assert!(build_hc_connection_register_request(&empty_label, None).is_err());
+
+        let mut rel_sock = valid_form.clone();
+        rel_sock.socket_path = "run/user/1001/daemon.sock".to_owned();
+        assert!(build_hc_connection_register_request(&rel_sock, None).is_err());
+
+        let mut traversal_sock = valid_form.clone();
+        traversal_sock.socket_path = "/run/user/../etc/passwd".to_owned();
+        assert!(build_hc_connection_register_request(&traversal_sock, None).is_err());
+
+        let mut bad_hm = valid_form.clone();
+        bad_hm.herdr_machine = "bad/machine".to_owned();
+        assert!(build_hc_connection_register_request(&bad_hm, None).is_err());
+
+        let mut bad_machine = valid_form;
+        bad_machine.machine = "Bad_Host!".to_owned();
+        assert!(build_hc_connection_register_request(&bad_machine, None).is_err());
+
+        // Remove validation: dynamic ID accepted, "all" and traversal rejected.
+        let rem = build_hc_connection_remove_request("Alice-Local", Some(88))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(rem.id.as_str(), "alice-local");
+        assert_eq!(rem.expected_rv, Some(88));
+        assert!(
+            PendingMutation::RemoveHcConnection {
+                request: rem,
+                label: "alice-local".to_owned(),
+            }
+            .summary()
+            .contains("REMOVE")
+        );
+        assert!(build_hc_connection_remove_request("all", None).is_err());
+        assert!(build_hc_connection_remove_request("ALL", None).is_err());
+        assert!(build_hc_connection_remove_request("../bad", None).is_err());
+    }
+
+    #[test]
+    fn active_hc_connection_falls_back_to_all_when_removed() {
+        let all = synthetic_all_hc_connection_profile();
+        let alice = HcConnectionProfileDto {
+            id: "alice-local".to_owned(),
+            owner: "alice".to_owned(),
+            label: "Alice Local".to_owned(),
+            scope: HcConnectionScope::User,
+            backend: "herdr".to_owned(),
+            machine: Some("aspen3".to_owned()),
+            socket_path: Some("/run/user/1001/herdr-core/daemon.sock".to_owned()),
+            herdr_machine: None,
+            active: true,
+            source: "dynamic".to_owned(),
+            created_at_ms: 100,
+        };
+        let with_alice = vec![all.clone(), alice];
+        assert_eq!(
+            resolve_active_hc_connection("alice-local", &with_alice),
+            "alice-local"
+        );
+        assert_eq!(
+            format_hc_connection_header_badge("alice-local", &with_alice),
+            "HC: Alice Local"
+        );
+        assert_eq!(
+            format_hc_connection_header_badge("all", &with_alice),
+            "HC: ALL"
+        );
+
+        // Once alice-local is removed from the list, active selection falls back cleanly to "all".
+        let after_removal = vec![all];
+        assert_eq!(
+            resolve_active_hc_connection("alice-local", &after_removal),
+            "all"
+        );
+        assert_eq!(
+            format_hc_connection_header_badge("all", &after_removal),
+            "HC: ALL"
+        );
+    }
+
+    #[test]
+    fn default_module_config_omits_egglog_and_respects_specs() {
+        let cfg = CockpitModuleConfig::default();
+        assert_eq!(cfg.enabled_tabs().len(), 5);
+        assert_eq!(
+            cfg.enabled_tabs(),
+            &[
+                CockpitTab::Machines,
+                CockpitTab::Claims,
+                CockpitTab::Work,
+                CockpitTab::Panes,
+                CockpitTab::Cairn,
+            ]
+        );
+        assert!(!cfg.is_enabled(CockpitTab::Egglog));
+        assert!(cfg.is_enabled(CockpitTab::Machines));
+        assert!(cfg.is_enabled(CockpitTab::Panes));
+        assert!(cfg.is_enabled(CockpitTab::Work));
+        assert!(cfg.is_enabled(CockpitTab::Claims));
+        assert!(cfg.is_enabled(CockpitTab::Cairn));
+
+        // Static specs match default_enabled and tab_label.
+        assert_eq!(COCKPIT_MODULES.len(), 6);
+        assert!(!module_spec(CockpitTab::Egglog).default_enabled);
+        for spec in COCKPIT_MODULES {
+            assert_eq!(module_spec(spec.tab), &spec);
+            assert_eq!(tab_label(spec.tab), spec.label);
+            assert_eq!(spec.id, spec.tab.as_str());
+            assert_eq!(cfg.is_enabled(spec.tab), spec.default_enabled);
+        }
+    }
+
+    #[test]
+    fn module_config_from_csv_canonicalizes_deduplicates_and_rejects_invalid() {
+        let subset = CockpitModuleConfig::from_csv("cairn, machines, panes, machines, WORK")
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            subset.enabled_tabs(),
+            &[
+                CockpitTab::Machines,
+                CockpitTab::Work,
+                CockpitTab::Panes,
+                CockpitTab::Cairn,
+            ]
+        );
+        assert!(!subset.is_enabled(CockpitTab::Claims));
+        assert!(!subset.is_enabled(CockpitTab::Egglog));
+
+        // Explicit opt-in to egglog works via CSV.
+        let with_egglog =
+            CockpitModuleConfig::from_csv("egglog,machines").unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            with_egglog.enabled_tabs(),
+            &[CockpitTab::Machines, CockpitTab::Egglog]
+        );
+
+        // Negative cases: empty, whitespace-only, trailing comma, unknown IDs.
+        assert!(CockpitModuleConfig::from_csv("").is_err());
+        assert!(CockpitModuleConfig::from_csv("   ").is_err());
+        assert!(CockpitModuleConfig::from_csv("machines,").is_err());
+        assert!(CockpitModuleConfig::from_csv(",machines").is_err());
+        assert!(CockpitModuleConfig::from_csv("machines,bogus").is_err());
+    }
+
+    #[test]
+    fn module_config_disable_guard_ensure_active_next_and_hotkeys() {
+        let mut cfg = CockpitModuleConfig::default();
+
+        // Default next_enabled skips disabled Egglog: Cairn -> Machines!
+        assert_eq!(cfg.next_enabled(CockpitTab::Cairn), CockpitTab::Machines);
+        assert_eq!(cfg.next_enabled(CockpitTab::Machines), CockpitTab::Claims);
+        assert_eq!(cfg.next_enabled(CockpitTab::Egglog), CockpitTab::Machines);
+
+        // Default hotkeys map 1..=5 and return None for 0 and 6.
+        assert_eq!(cfg.tab_for_hotkey(0), None);
+        assert_eq!(cfg.tab_for_hotkey(1), Some(CockpitTab::Machines));
+        assert_eq!(cfg.tab_for_hotkey(2), Some(CockpitTab::Claims));
+        assert_eq!(cfg.tab_for_hotkey(3), Some(CockpitTab::Work));
+        assert_eq!(cfg.tab_for_hotkey(4), Some(CockpitTab::Panes));
+        assert_eq!(cfg.tab_for_hotkey(5), Some(CockpitTab::Cairn));
+        assert_eq!(cfg.tab_for_hotkey(6), None);
+
+        // Enabling Egglog makes hotkey 6 resolve to Egglog and Cairn -> Egglog -> Machines.
+        assert!(cfg.toggle(CockpitTab::Egglog));
+        assert!(cfg.is_enabled(CockpitTab::Egglog));
+        assert_eq!(cfg.tab_for_hotkey(6), Some(CockpitTab::Egglog));
+        assert_eq!(cfg.next_enabled(CockpitTab::Cairn), CockpitTab::Egglog);
+        assert_eq!(cfg.next_enabled(CockpitTab::Egglog), CockpitTab::Machines);
+
+        // Disabling active tab falls back cleanly via ensure_active_tab.
+        assert!(cfg.disable(CockpitTab::Egglog));
+        assert!(!cfg.disable(CockpitTab::Egglog)); // already disabled
+        assert_eq!(
+            cfg.ensure_active_tab(CockpitTab::Egglog),
+            CockpitTab::Machines
+        );
+
+        // Disable down to a single module and verify the last remaining module cannot be disabled.
+        let mut single =
+            CockpitModuleConfig::from_csv("panes,work").unwrap_or_else(|_| unreachable!());
+        assert_eq!(single.tab_for_hotkey(1), Some(CockpitTab::Work));
+        assert_eq!(single.tab_for_hotkey(2), Some(CockpitTab::Panes));
+        assert_eq!(single.tab_for_hotkey(3), None);
+        assert!(single.disable(CockpitTab::Work));
+        assert_eq!(single.enabled_tabs(), &[CockpitTab::Panes]);
+        assert_eq!(
+            single.ensure_active_tab(CockpitTab::Work),
+            CockpitTab::Panes
+        );
+        assert_eq!(single.next_enabled(CockpitTab::Panes), CockpitTab::Panes);
+        // Refuses to disable the last remaining module.
+        assert!(!single.disable(CockpitTab::Panes));
+        assert!(!single.toggle(CockpitTab::Panes));
+        assert_eq!(single.enabled_tabs(), &[CockpitTab::Panes]);
+    }
+
+    #[test]
+    fn cli_arg_parsing_and_launch_module_resolution() {
+        // Explicit --modules + --enable-module + --disable-module.
+        let args = parse_cli_args([
+            "--url",
+            "https://kiln.blr.dev/",
+            "--modules",
+            "machines,work,cairn",
+            "--enable-module",
+            "egglog",
+            "--disable-module=cairn",
+        ])
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(args.url_override.as_deref(), Some("https://kiln.blr.dev"));
+        let (mods, tab) =
+            resolve_launch_modules(None, None, &args).unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            mods.enabled_tabs(),
+            &[CockpitTab::Machines, CockpitTab::Work, CockpitTab::Egglog]
+        );
+        assert_eq!(tab, CockpitTab::Machines);
+
+        // Explicit --view egglog automatically enables Egglog even from defaults.
+        let egg_args = parse_cli_args(["--view", "egglog"]).unwrap_or_else(|_| unreachable!());
+        let (egg_mods, egg_tab) =
+            resolve_launch_modules(None, None, &egg_args).unwrap_or_else(|_| unreachable!());
+        assert!(egg_mods.is_enabled(CockpitTab::Egglog));
+        assert_eq!(egg_tab, CockpitTab::Egglog);
+
+        // Env KILN_COCKPIT_MODULES overrides persisted config, and CLI overrides env.
+        let persisted =
+            CockpitModuleConfig::from_csv("machines").unwrap_or_else(|_| unreachable!());
+        let empty_cli = LaunchArgs::default();
+        let (env_mods, env_tab) =
+            resolve_launch_modules(Some(persisted.clone()), Some("work,panes"), &empty_cli)
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            env_mods.enabled_tabs(),
+            &[CockpitTab::Work, CockpitTab::Panes]
+        );
+        assert_eq!(env_tab, CockpitTab::Work);
+
+        // Persisted config applies when env and CLI overrides are absent.
+        let (persisted_mods, persisted_tab) =
+            resolve_launch_modules(Some(persisted), None, &empty_cli)
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(persisted_mods.enabled_tabs(), &[CockpitTab::Machines]);
+        assert_eq!(persisted_tab, CockpitTab::Machines);
+
+        // Negative CLI parsing cases.
+        assert!(parse_cli_args(["--modules", ""]).is_err());
+        assert!(parse_cli_args(["--modules", "unknown"]).is_err());
+        assert!(parse_cli_args(["--enable-module"]).is_err());
+        assert!(parse_cli_args(["--disable-module", "nope"]).is_err());
+        assert!(parse_cli_args(["--view", "nope"]).is_err());
+        assert!(parse_cli_args(["--url", ""]).is_err());
+        assert!(parse_cli_args(["--unknown-flag"]).is_err());
+    }
+
+    #[test]
+    fn module_config_json_serde_round_trip_and_config_path() {
+        let mut cfg = CockpitModuleConfig::default();
+        cfg.enable(CockpitTab::Egglog);
+        assert!(cfg.disable(CockpitTab::Claims));
+
+        let json = cfg.to_json_pretty().unwrap_or_else(|_| unreachable!());
+        let decoded = CockpitModuleConfig::from_json(&json).unwrap_or_else(|_| unreachable!());
+        assert_eq!(decoded, cfg);
+
+        // Non-canonical / duplicate JSON input is normalized cleanly.
+        let messy = r#"{"enabled":["cairn","machines","cairn"]}"#;
+        let normalized = CockpitModuleConfig::from_json(messy).unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            normalized.enabled_tabs(),
+            &[CockpitTab::Machines, CockpitTab::Cairn]
+        );
+
+        // Empty or invalid JSON rejected cleanly.
+        assert!(CockpitModuleConfig::from_json(r#"{"enabled":[]}"#).is_err());
+        assert!(CockpitModuleConfig::from_json(r#"{"enabled":["bogus"]}"#).is_err());
+        assert!(CockpitModuleConfig::from_json("not json").is_err());
+
+        // Persistent config path resolution respects XDG_CONFIG_HOME over HOME.
+        assert_eq!(
+            resolve_module_config_path(Some("/tmp/xdg"), Some("/home/alice")),
+            Some(std::path::PathBuf::from(
+                "/tmp/xdg/kiln-cockpit/modules.json"
+            ))
+        );
+        assert_eq!(
+            resolve_module_config_path(Some("   "), Some("/home/alice")),
+            Some(std::path::PathBuf::from(
+                "/home/alice/.config/kiln-cockpit/modules.json"
+            ))
+        );
+        assert_eq!(resolve_module_config_path(None, None), None);
     }
 }

@@ -1,0 +1,793 @@
+//! Live Herdr Core (`hc`) panes, per-user connection selector/form, and Rio terminal view.
+
+use iced::widget::{
+    button, canvas, column, container, horizontal_rule, horizontal_space, row, text, text_input,
+};
+use iced::{Alignment, Element, Length};
+
+use crate::client;
+use crate::core::{
+    CallerPermissions, HC_ALL_CONNECTION_ID, PendingMutation, build_panes_view_model,
+    classify_attempt_phase_tone, classify_herdr_pane_badge, derive_pane_control_ui_at,
+    effective_hc_connections, find_hc_connection_profile, format_hc_connection_chip_label,
+    format_hc_connection_header_badge, format_herdr_pane_subtitle, format_viewing_indicator,
+    is_removable_hc_connection, viewers_for_pane,
+};
+use crate::rio_terminal::{HcTransportKind, RioTerminalCanvas};
+use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
+use crate::views::{
+    FONT_MONO, FONT_MONO_BOLD, FONT_MONO_BOLD_ITALIC, FONT_MONO_ITALIC, RIO_VIEWPORT_HEIGHT,
+    panel_header, signal_badge,
+};
+use crate::{CockpitApp, Message};
+
+impl CockpitApp {
+    fn view_hc_connection_bar(
+        &self,
+        p: KilnPalette,
+        perms: CallerPermissions,
+    ) -> Element<'_, Message> {
+        let connections = effective_hc_connections(&self.snapshot.hc_connections);
+        let mut chip_row = row![
+            text("HC CONNECTION")
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.muted_foreground),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        for conn in &connections {
+            let is_active = conn.id.eq_ignore_ascii_case(&self.active_hc_connection);
+            let chip_label = format_hc_connection_chip_label(conn);
+            let conn_id = conn.id.clone();
+            let chip_btn = button(text(chip_label).font(FONT_MONO_BOLD).size(11))
+                .style(theme::action_button_style(p, is_active))
+                .padding([5, 10])
+                .on_press(Message::SelectHcConnection(conn_id));
+
+            if is_removable_hc_connection(conn) {
+                let rem_id = conn.id.clone();
+                let rem_label = conn.label.clone();
+                chip_row =
+                    chip_row.push(
+                        row![
+                            chip_btn,
+                            button(text("REMOVE").font(FONT_MONO_BOLD).size(10))
+                                .style(theme::danger_button_style(p))
+                                .padding([5, 7])
+                                .on_press_maybe(perms.can_control_panes.then_some(
+                                    Message::RequestRemoveHcConnection(rem_id, rem_label),
+                                )),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    );
+            } else {
+                chip_row = chip_row.push(chip_btn);
+            }
+        }
+
+        chip_row = chip_row.push(horizontal_space()).push(
+            button(
+                text(if self.hc_show_register_form {
+                    "CLOSE FORM"
+                } else {
+                    "+ CONNECT HC"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(11),
+            )
+            .style(theme::action_button_style(p, self.hc_show_register_form))
+            .padding([5, 10])
+            .on_press_maybe(
+                perms
+                    .can_control_panes
+                    .then_some(Message::ToggleHcRegisterForm),
+            ),
+        );
+
+        let mut bar_col = column![chip_row].spacing(8);
+
+        if let Some(active_prof) =
+            find_hc_connection_profile(&self.active_hc_connection, &connections)
+            && !active_prof.id.eq_ignore_ascii_case(HC_ALL_CONNECTION_ID)
+        {
+            let mut details = vec![
+                format!("ID: {}", active_prof.id),
+                format!("OWNER: @{}", active_prof.owner),
+                format!("SOURCE: {}", active_prof.source.to_uppercase()),
+            ];
+            if let Some(sock) = active_prof.socket_path.as_deref() {
+                details.push(format!("HERDR_SOCKET={sock}"));
+            }
+            if let Some(hm) = active_prof.herdr_machine.as_deref() {
+                details.push(format!("HERDR={hm}"));
+            }
+            if let Some(m) = active_prof.machine.as_deref() {
+                details.push(format!("HOST={m}"));
+            }
+            bar_col = bar_col.push(
+                text(details.join("  ·  "))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+            );
+        }
+
+        if self.hc_show_register_form {
+            let form = &self.hc_register_form;
+            let form_panel = container(
+                column![
+                    row![
+                        text("CONNECT PER-USER HC")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        horizontal_space(),
+                        text("POST /v1/hc/connections/register")
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input("Label (required, e.g. alice-local)", &form.label)
+                            .style(theme::input_style(p))
+                            .on_input(Message::HcRegisterLabelChanged)
+                            .on_submit(Message::SubmitHcRegister)
+                            .width(Length::FillPortion(2))
+                            .padding([6, 10])
+                            .size(12),
+                        text_input(
+                            "Local socket_path (optional, e.g. /run/user/1001/herdr-core/daemon.sock)",
+                            &form.socket_path,
+                        )
+                        .style(theme::input_style(p))
+                        .on_input(Message::HcRegisterSocketChanged)
+                        .on_submit(Message::SubmitHcRegister)
+                        .width(Length::FillPortion(3))
+                        .padding([6, 10])
+                        .size(12),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input("herdr_machine alias (optional)", &form.herdr_machine)
+                            .style(theme::input_style(p))
+                            .on_input(Message::HcRegisterHerdrMachineChanged)
+                            .on_submit(Message::SubmitHcRegister)
+                            .width(Length::FillPortion(2))
+                            .padding([6, 10])
+                            .size(12),
+                        text_input("Fleet machine (optional, e.g. aspen3)", &form.machine)
+                            .style(theme::input_style(p))
+                            .on_input(Message::HcRegisterMachineChanged)
+                            .on_submit(Message::SubmitHcRegister)
+                            .width(Length::FillPortion(2))
+                            .padding([6, 10])
+                            .size(12),
+                        button(text("REGISTER").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::primary_button_style(p))
+                            .padding([6, 12])
+                            .on_press_maybe(
+                                perms.can_control_panes.then_some(Message::SubmitHcRegister)
+                            ),
+                        button(text("CANCEL").font(FONT_MONO_BOLD).size(11))
+                            .style(theme::secondary_button_style(p))
+                            .padding([6, 10])
+                            .on_press(Message::ToggleHcRegisterForm),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8),
+            )
+            .padding([10, 12])
+            .width(Length::Fill)
+            .style(theme::table_head_style(p));
+
+            bar_col = bar_col
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(form_panel);
+        }
+
+        container(bar_col)
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    pub(crate) fn view_panes(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
+        let hc_connection_bar = self.view_hc_connection_bar(p, perms);
+        let nudge_bar = container(
+            row![
+                text("NUDGE PROMPT")
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .color(p.muted_foreground),
+                text_input(
+                    "Operator message delivered to selected attempt…",
+                    &self.nudge_text
+                )
+                .style(theme::input_style(p))
+                .on_input(Message::NudgeChanged)
+                .width(Length::Fill)
+                .padding([7, 10])
+                .size(12),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::framed_panel_style(p));
+
+        let model = build_panes_view_model(
+            &self.snapshot.attempts,
+            &self.snapshot.panes,
+            &self.snapshot.pane_meta,
+            &self.filter,
+        );
+
+        let mut blocked_count = 0usize;
+        let mut working_count = 0usize;
+        let mut done_count = 0usize;
+        let mut visible_pane_count = 0usize;
+        for group in &model.groups {
+            for item in &group.items {
+                visible_pane_count += 1;
+                let (label, _) = classify_herdr_pane_badge(
+                    item.meta.and_then(|m| m.agent_status.as_deref()),
+                    item.meta.is_none_or(|m| m.seen),
+                );
+                match label {
+                    "● BLOCKED" => blocked_count += 1,
+                    "● WORKING" => working_count += 1,
+                    "● DONE" => done_count += 1,
+                    _ => {}
+                }
+            }
+        }
+        let header_right = if visible_pane_count == 0 && model.unlinked_attempts.is_empty() {
+            "STEERING & CAPTURE".to_owned()
+        } else {
+            format!(
+                "{blocked_count} BLK · {working_count} WRK · {done_count} DONE · {visible_pane_count} PANES"
+            )
+        };
+
+        let mut list_rows = column![
+            panel_header(p, "LIVE ATTEMPTS & HERDR PANES", header_right),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ];
+
+        let mut section_count = 0usize;
+
+        for group in &model.groups {
+            if section_count > 0 {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
+            section_count += 1;
+
+            let mut group_path_parts = vec![group.machine.clone()];
+            if !group.workspace_id.is_empty() {
+                group_path_parts.push(group.workspace_id.clone());
+            }
+            if !group.tab_id.is_empty() {
+                group_path_parts.push(group.tab_id.clone());
+            }
+            let group_heading = group_path_parts.join("  /  ");
+            let group_count_label = if group.items.len() == 1 {
+                "1 PANE".to_owned()
+            } else {
+                format!("{} PANES", group.items.len())
+            };
+
+            list_rows = list_rows.push(
+                container(
+                    row![
+                        text(group_heading)
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        horizontal_space(),
+                        text(group_count_label)
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 16])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
+            );
+
+            for item in &group.items {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+
+                let pane = item.pane;
+                let meta = item.meta;
+                let (badge_label, badge_tone) = classify_herdr_pane_badge(
+                    meta.and_then(|m| m.agent_status.as_deref()),
+                    meta.is_none_or(|m| m.seen),
+                );
+                let is_viewing = self
+                    .rio_session
+                    .as_ref()
+                    .is_some_and(|s| s.machine == pane.machine && s.pane_id == pane.pane_id);
+                let is_capturing = self
+                    .capture_in_flight
+                    .as_ref()
+                    .is_some_and(|(m, pid)| m == &pane.machine && pid == &pane.pane_id);
+
+                let primary_label = item
+                    .attempt
+                    .map(|a| a.agent_name.clone())
+                    .or_else(|| meta.and_then(|m| m.name.clone()))
+                    .or_else(|| meta.and_then(|m| m.pane_label.clone()))
+                    .unwrap_or_else(|| pane.pane_id.clone());
+
+                let mut title_row = row![
+                    signal_badge(p, badge_tone, badge_label.to_owned()),
+                    text(primary_label.clone())
+                        .font(FONT_MONO_BOLD)
+                        .size(13)
+                        .color(p.foreground),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if primary_label != pane.pane_id {
+                    title_row = title_row.push(
+                        text(&pane.pane_id)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    );
+                }
+
+                if let Some(a) = item.attempt {
+                    title_row = title_row
+                        .push(signal_badge(
+                            p,
+                            classify_attempt_phase_tone(&a.phase),
+                            a.phase.to_uppercase(),
+                        ))
+                        .push(
+                            text(format!("{}  #{}", a.kind, a.fence))
+                                .font(FONT_MONO)
+                                .size(11)
+                                .color(p.muted_foreground),
+                        );
+                }
+
+                if let Some(m) = meta {
+                    if m.focused {
+                        title_row =
+                            title_row.push(signal_badge(p, SignalTone::Info, "FOCUSED".to_owned()));
+                    }
+                    if let Some(scroll) = &m.scroll
+                        && scroll.offset_from_bottom > 0
+                    {
+                        title_row = title_row.push(signal_badge(
+                            p,
+                            SignalTone::Queued,
+                            format!("↑{}", scroll.offset_from_bottom),
+                        ));
+                    }
+                }
+
+                let other_viewers = viewers_for_pane(
+                    &self.snapshot.presence,
+                    &pane.machine,
+                    &pane.pane_id,
+                    self.snapshot.whoami.as_ref(),
+                );
+                if let Some(viewing_label) = format_viewing_indicator(&other_viewers) {
+                    title_row =
+                        title_row.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
+                }
+
+                let subtitle = format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
+                let mut left_col = column![title_row].spacing(4).width(Length::Fill);
+                if let Some(a) = item.attempt {
+                    left_col = left_col.push(
+                        text(format!("{}  ·  {subtitle}", a.repository))
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    );
+                } else {
+                    left_col = left_col.push(
+                        text(subtitle)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    );
+                }
+
+                let mut action_row = row![left_col].spacing(8).align_y(Alignment::Center);
+
+                if let Some(a) = item.attempt {
+                    let nudge = self.nudge_text.clone();
+                    action_row = action_row
+                        .push(
+                            button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
+                                .style(theme::primary_button_style(p))
+                                .padding([5, 10])
+                                .on_press_maybe(perms.can_control_panes.then(|| {
+                                    Message::RequestMutation(PendingMutation::PromptAttempt {
+                                        attempt_id: a.attempt_id.clone(),
+                                        agent_name: a.agent_name.clone(),
+                                        message: nudge,
+                                    })
+                                })),
+                        )
+                        .push(
+                            button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
+                                .style(theme::danger_button_style(p))
+                                .padding([5, 10])
+                                .on_press_maybe(perms.can_control_panes.then(|| {
+                                    Message::RequestMutation(PendingMutation::InterruptAttempt {
+                                        attempt_id: a.attempt_id.clone(),
+                                        agent_name: a.agent_name.clone(),
+                                    })
+                                })),
+                        );
+                }
+
+                let capture_label = if is_capturing {
+                    "OPENING…"
+                } else if is_viewing {
+                    "VIEWING"
+                } else {
+                    "OPEN RIO"
+                };
+                let capture_highlighted = is_viewing || is_capturing;
+
+                action_row = action_row.push(
+                    button(text(capture_label).font(FONT_MONO_BOLD).size(11))
+                        .style(theme::action_button_style(p, capture_highlighted))
+                        .padding([5, 10])
+                        .on_press(Message::OpenRioPane(
+                            pane.machine.clone(),
+                            pane.pane_id.clone(),
+                        )),
+                );
+
+                list_rows =
+                    list_rows.push(container(action_row).padding([10, 16]).width(Length::Fill));
+            }
+        }
+
+        if !model.unlinked_attempts.is_empty() {
+            if section_count > 0 {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+            }
+            section_count += 1;
+
+            list_rows = list_rows.push(
+                container(
+                    row![
+                        text("UNLINKED ACTIVE ATTEMPTS")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        horizontal_space(),
+                        text(format!("{} ATTEMPTS", model.unlinked_attempts.len()))
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 16])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
+            );
+
+            for a in &model.unlinked_attempts {
+                list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+                let nudge = self.nudge_text.clone();
+                let attempt_row = row![
+                    column![
+                        row![
+                            text(&a.agent_name)
+                                .font(FONT_MONO_BOLD)
+                                .size(13)
+                                .color(p.foreground),
+                            signal_badge(
+                                p,
+                                classify_attempt_phase_tone(&a.phase),
+                                a.phase.to_uppercase(),
+                            ),
+                            text(format!("{}@{}  #{}", a.kind, a.machine, a.fence))
+                                .font(FONT_MONO)
+                                .size(11)
+                                .color(p.muted_foreground),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(&a.repository)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
+                        .style(theme::primary_button_style(p))
+                        .padding([5, 10])
+                        .on_press_maybe(perms.can_control_panes.then(|| {
+                            Message::RequestMutation(PendingMutation::PromptAttempt {
+                                attempt_id: a.attempt_id.clone(),
+                                agent_name: a.agent_name.clone(),
+                                message: nudge,
+                            })
+                        })),
+                    button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
+                        .style(theme::danger_button_style(p))
+                        .padding([5, 10])
+                        .on_press_maybe(perms.can_control_panes.then(|| {
+                            Message::RequestMutation(PendingMutation::InterruptAttempt {
+                                attempt_id: a.attempt_id.clone(),
+                                agent_name: a.agent_name.clone(),
+                            })
+                        })),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                list_rows =
+                    list_rows.push(container(attempt_row).padding([10, 16]).width(Length::Fill));
+            }
+        }
+
+        if section_count == 0 {
+            list_rows = list_rows.push(
+                container(
+                    text("No active attempts or matching Herdr panes.")
+                        .font(FONT_MONO)
+                        .size(12)
+                        .color(p.muted_foreground),
+                )
+                .padding(16),
+            );
+        }
+
+        let mut col = column![
+            hc_connection_bar,
+            nudge_bar,
+            container(list_rows)
+                .width(Length::Fill)
+                .style(theme::framed_panel_style(p)),
+        ]
+        .spacing(12);
+
+        if let Some(session) = &self.rio_session {
+            let transport_tone = match session.transport {
+                HcTransportKind::LivePty => SignalTone::Success,
+                HcTransportKind::CoordinatorStream => SignalTone::Info,
+                HcTransportKind::HttpSnapshot => SignalTone::Queued,
+            };
+            let hc_badge = format_hc_connection_header_badge(
+                &session.connection_id,
+                &self.snapshot.hc_connections,
+            );
+            let hc_tone = if session
+                .connection_id
+                .eq_ignore_ascii_case(HC_ALL_CONNECTION_ID)
+            {
+                SignalTone::Queued
+            } else {
+                SignalTone::Info
+            };
+            let ctrl_ui = derive_pane_control_ui_at(
+                self.pane_control.as_ref(),
+                self.snapshot.whoami.as_ref(),
+                Some(client::unix_now_ms()),
+            );
+            let mut header_row = row![
+                text(format!(
+                    "RIO · {}:{}  {}×{}",
+                    session.machine, session.pane_id, session.grid.columns, session.grid.rows
+                ))
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(EDITOR_FG),
+                signal_badge(p, hc_tone, hc_badge),
+                signal_badge(
+                    p,
+                    transport_tone,
+                    session.transport.badge_label().to_owned(),
+                ),
+                signal_badge(p, ctrl_ui.tone, ctrl_ui.pill_label),
+                button(
+                    text(if self.rio_interactive {
+                        "INTERACTIVE"
+                    } else {
+                        "OBSERVE"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+                )
+                .style(theme::action_button_style(p, self.rio_interactive))
+                .padding([3, 8])
+                .on_press_maybe(perms.can_control_panes.then_some(Message::ToggleRioMode)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if ctrl_ui.show_acquire {
+                header_row = header_row.push(
+                    button(text("ACQUIRE CTRL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::primary_button_style(p))
+                        .padding([3, 8])
+                        .on_press(Message::AcquirePaneControl(false)),
+                );
+            }
+            if ctrl_ui.show_release {
+                header_row = header_row.push(
+                    button(text("RELEASE CTRL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press(Message::ReleasePaneControl(false)),
+                );
+            }
+            if ctrl_ui.show_takeover {
+                header_row = header_row.push(
+                    button(text("TAKE CTRL").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::danger_button_style(p))
+                        .padding([3, 8])
+                        .on_press(Message::AcquirePaneControl(true)),
+                );
+            }
+
+            if session.osc_summary.is_some() {
+                header_row =
+                    header_row.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
+            }
+            if session.http_truncated {
+                header_row =
+                    header_row.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+            }
+            if let Some(fmt) = &session.http_format
+                && session.transport == HcTransportKind::HttpSnapshot
+            {
+                header_row = header_row.push(
+                    text(fmt.to_uppercase())
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(EDITOR_MUTED),
+                );
+            }
+
+            if self.rio_interactive && self.rio_focused {
+                header_row =
+                    header_row.push(signal_badge(p, SignalTone::Success, "FOCUSED".to_owned()));
+            }
+
+            header_row = header_row.push(horizontal_space());
+
+            if session.transport == HcTransportKind::HttpSnapshot {
+                header_row = header_row
+                    .push(signal_badge(
+                        p,
+                        if self.pane_capture_live {
+                            SignalTone::Success
+                        } else {
+                            SignalTone::Queued
+                        },
+                        if self.pane_capture_live {
+                            "POLL 3S".to_owned()
+                        } else {
+                            "PAUSED".to_owned()
+                        },
+                    ))
+                    .push(
+                        button(
+                            text(if self.pane_capture_live {
+                                "PAUSE"
+                            } else {
+                                "RESUME"
+                            })
+                            .font(FONT_MONO_BOLD)
+                            .size(10),
+                        )
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press(Message::TogglePaneCaptureLive),
+                    );
+            }
+
+            header_row = header_row
+                .push(
+                    button(text("CTRL+C").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendCtrlC)),
+                )
+                .push(
+                    button(text("ESC").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendEsc)),
+                )
+                .push(
+                    button(text("INTERRUPT").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::danger_button_style(p))
+                        .padding([3, 8])
+                        .on_press_maybe(
+                            perms.can_control_panes.then_some(Message::RioInterruptPane),
+                        ),
+                )
+                .push(
+                    button(text("DETACH").font(FONT_MONO_BOLD).size(10))
+                        .style(theme::sidebar_control_button_style())
+                        .padding([3, 8])
+                        .on_press(Message::DetachRio),
+                );
+
+            let mut preview = column![
+                header_row,
+                horizontal_rule(1).style(theme::sidebar_rule_style()),
+            ]
+            .spacing(8);
+
+            if let Some(osc) = &session.osc_summary {
+                preview = preview.push(text(osc).font(FONT_MONO_BOLD).size(11).color(BRAND_RED));
+            }
+            if let Some(err) = &session.last_error {
+                preview = preview.push(text(err).font(FONT_MONO).size(10).color(EDITOR_MUTED));
+            }
+
+            let rio_canvas = canvas(RioTerminalCanvas {
+                grid: &session.grid,
+                interactive: self.rio_interactive,
+                focused: self.rio_focused,
+                font_normal: FONT_MONO,
+                font_bold: FONT_MONO_BOLD,
+                font_italic: FONT_MONO_ITALIC,
+                font_bold_italic: FONT_MONO_BOLD_ITALIC,
+                on_action: Message::RioAction,
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(RIO_VIEWPORT_HEIGHT));
+
+            let quick_send_bar = row![
+                text_input("Send text to terminal…", &self.rio_quick_send)
+                    .style(theme::input_style(p))
+                    .on_input(Message::RioQuickSendChanged)
+                    .on_submit(Message::RioQuickSendSubmit)
+                    .padding([6, 10])
+                    .size(12)
+                    .width(Length::Fill),
+                button(text("SEND").font(FONT_MONO_BOLD).size(11))
+                    .style(theme::primary_button_style(p))
+                    .padding([6, 12])
+                    .on_press_maybe(
+                        perms
+                            .can_control_panes
+                            .then_some(Message::RioQuickSendSubmit),
+                    ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            preview = preview.push(rio_canvas).push(quick_send_bar);
+
+            col = col.push(
+                container(preview)
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(theme::terminal_panel_style()),
+            );
+        }
+
+        col.into()
+    }
+}
