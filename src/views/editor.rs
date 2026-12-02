@@ -136,7 +136,18 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                 (canvas::event::Status::Ignored, None)
             }
             CanvasEvent::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let Some(pos) = cursor.position_in(bounds) else {
+                // Keep active node drags and canvas pans responsive even if the pointer moves
+                // past the canvas edge; otherwise clear hover state once outside bounds.
+                let pos_opt = cursor.position_in(bounds).or_else(|| {
+                    if state.dragging_node.is_some() || state.panning_from.is_some() {
+                        cursor
+                            .position()
+                            .map(|global| Point::new(global.x - bounds.x, global.y - bounds.y))
+                    } else {
+                        None
+                    }
+                });
+                let Some(pos) = pos_opt else {
                     state.cursor_world = None;
                     state.hovered_port = None;
                     state.hovered_node = None;
@@ -158,7 +169,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                         let target = *nid;
                         return (
                             canvas::event::Status::Captured,
-                            Some(Message::EditorBeginDragNode(target)),
+                            Some(Message::EditorBeginDragNode(target, nx, ny)),
                         );
                     }
                     let target = *nid;
@@ -1328,7 +1339,7 @@ impl CockpitApp {
                         )
                         .style(theme::ghost_button_style(p))
                         .padding([2, 6])
-                        .on_press(Message::EditorSelectNode(nid)),
+                        .on_press(Message::EditorFocusDiagnosticNode(nid)),
                     );
                 }
                 diag_body = diag_body.push(drow);

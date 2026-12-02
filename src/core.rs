@@ -56,14 +56,19 @@ pub const CLAIM_RENEW_MINUTES: u64 = 60;
 pub const CLAIM_WHOLE_MACHINE_RENEW_MINUTES: u64 = 30;
 
 /// Compute the valid per-scope renewal duration in minutes: whole-machine `<host> system`
-/// claims are capped at 30m (`CLAIM_WHOLE_MACHINE_RENEW_MINUTES`), whereas repository and
-/// narrow machine-path claims use the 60m default (`CLAIM_RENEW_MINUTES`).
+/// (as well as `<host> .`, `<host> whole`, or bare `<host>`) claims are capped at 30m
+/// (`CLAIM_WHOLE_MACHINE_RENEW_MINUTES`), whereas repository and narrow machine-path claims
+/// use the 60m default (`CLAIM_RENEW_MINUTES`).
 #[must_use]
 pub fn claim_renew_minutes_for_scope(scope: &str) -> u64 {
     let mut parts = scope.split_whitespace();
     let is_whole_machine = match (parts.next(), parts.next(), parts.next()) {
+        (Some(target), None, None) => !target.contains('/'),
         (Some(target), Some(sub), None) => {
-            !target.contains('/') && sub.eq_ignore_ascii_case("system")
+            !target.contains('/')
+                && (sub.eq_ignore_ascii_case("system")
+                    || sub == "."
+                    || sub.eq_ignore_ascii_case("whole"))
         }
         _ => false,
     };
@@ -105,6 +110,20 @@ pub const MAX_SLURM_PARTITION_BYTES: usize = 64;
 pub const MAX_SLURM_JOB_ID_BYTES: usize = 128;
 /// Maximum UTF-8 byte length for a Slurm job cancellation reason.
 pub const MAX_SLURM_CANCEL_REASON_BYTES: usize = 256;
+/// Maximum number of command arguments in one `SlurmSubmitRequest`.
+pub const MAX_SLURM_COMMAND_ARGS: usize = 64;
+/// Maximum UTF-8 byte length of a single command argument in `SlurmSubmitRequest`.
+pub const MAX_SLURM_ARG_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length for a machine pause/drain reason.
+pub const MAX_MACHINE_REASON_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for merge-train identifiers (`author`, `target_branch`, `actor`, `change_id`).
+pub const MAX_MERGE_TRAIN_IDENT_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for a finalizer/token/approval path identifier.
+pub const MAX_FINALIZER_OR_TOKEN_ID_BYTES: usize = 128;
+/// Maximum workers permitted in any autoscaled compute pool.
+pub const MAX_AUTOSCALE_POOL_WORKERS: u32 = 256;
+/// Maximum ASCII byte length for a compute pool identifier.
+pub const MAX_AUTOSCALE_POOL_ID_BYTES: usize = 128;
 /// Default cancellation reason sent on `POST /v1/slurm/jobs/{id}/cancel`.
 pub const DEFAULT_SLURM_CANCEL_REASON: &str = "cancelled via kiln-cockpit-gui";
 /// Maximum UTF-8 byte length for a per-user `hc` connection display label.
@@ -1341,6 +1360,30 @@ pub struct ComputeScaleInput<'a> {
     pub pressure_permille: u16,
 }
 
+/// Validate a compute autoscaling input against `kiln-fleet-core` bounds before
+/// submitting `POST /v1/compute/scale/{plan,apply}`.
+pub fn validate_compute_scale_input(input: &ComputeScaleInput<'_>) -> Result<(), String> {
+    let pool = input.pool_id.trim();
+    if pool.is_empty()
+        || pool.len() > MAX_AUTOSCALE_POOL_ID_BYTES
+        || pool.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!(
+            "Compute pool ID must be 1..={MAX_AUTOSCALE_POOL_ID_BYTES} non-whitespace ASCII characters."
+        ));
+    }
+    let _ = parse_compute_provider_kind(input.provider)?;
+    if input.max_workers == 0 || input.max_workers > MAX_AUTOSCALE_POOL_WORKERS {
+        return Err(format!(
+            "Compute pool max_workers must be within 1..={MAX_AUTOSCALE_POOL_WORKERS}."
+        ));
+    }
+    if input.min_workers > input.max_workers {
+        return Err("Compute pool min_workers cannot exceed max_workers.".to_owned());
+    }
+    Ok(())
+}
+
 /// Build a validated JSON request body for `POST /v1/compute/scale/{plan,apply}`.
 #[must_use]
 pub fn build_compute_scale_payload(input: &ComputeScaleInput<'_>) -> Value {
@@ -2467,23 +2510,37 @@ pub struct GaugeAnimator {
 }
 
 impl GaugeAnimator {
-    /// Update target percentages from the latest observed machine rows.
+    /// Update target percentages from the latest observed machine rows, pruning
+    /// metrics for removed hosts or hosts whose telemetry became unavailable (`None`).
     pub fn set_targets(&mut self, machines: &[MachineRow]) {
+        let mut live_keys = std::collections::BTreeSet::new();
         for m in machines {
             if let Some(cpu) = m.cpu_pct {
-                self.set_metric(&format!("{}:cpu", m.name), cpu as f32);
+                let key = format!("{}:cpu", m.name);
+                self.set_metric(&key, cpu as f32);
+                live_keys.insert(key);
             }
             if let Some(mem) = m.mem_pct {
-                self.set_metric(&format!("{}:mem", m.name), mem as f32);
+                let key = format!("{}:mem", m.name);
+                self.set_metric(&key, mem as f32);
+                live_keys.insert(key);
             }
             if let Some(gpu) = m.gpu_pct {
-                self.set_metric(&format!("{}:gpu", m.name), gpu as f32);
+                let key = format!("{}:gpu", m.name);
+                self.set_metric(&key, gpu as f32);
+                live_keys.insert(key);
             }
         }
+        self.target.retain(|k, _| live_keys.contains(k));
+        self.current.retain(|k, _| live_keys.contains(k));
     }
 
     fn set_metric(&mut self, key: &str, value: f32) {
-        let clamped = value.clamp(0.0, 100.0);
+        let clamped = if value.is_finite() {
+            value.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         self.target.insert(key.to_owned(), clamped);
         self.current.entry(key.to_owned()).or_insert(clamped);
     }
@@ -2494,7 +2551,8 @@ impl GaugeAnimator {
         self.current
             .get(&format!("{machine}:{metric}"))
             .copied()
-            .unwrap_or(fallback as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or((fallback as f32).clamp(0.0, 100.0))
     }
 
     /// Returns `true` only while at least one gauge is actively easing toward
@@ -2507,18 +2565,28 @@ impl GaugeAnimator {
         })
     }
 
-    /// Advance all active gauges by `dt_secs` (clamped to `[1ms, 50ms]`).
+    /// Advance all active gauges by `dt_secs` (clamped to `[1ms, 50ms]`; non-finite
+    /// deltas fall back safely to [`TARGET_FRAME_SECS`] without poisoning state).
     pub fn step(&mut self, dt_secs: f32) {
-        let dt = dt_secs.clamp(0.001, 0.05);
+        let dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.001, 0.05)
+        } else {
+            TARGET_FRAME_SECS
+        };
         // Smooth critically damped-feel exponential ease (~180ms settle at 60fps).
         let alpha = 1.0 - (-14.0 * dt).exp();
         for (k, tgt) in &self.target {
-            let cur = self.current.get(k).copied().unwrap_or(*tgt);
+            let cur = self
+                .current
+                .get(k)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(*tgt);
             let diff = tgt - cur;
             let next = if diff.abs() <= GAUGE_SETTLE_EPSILON {
                 *tgt
             } else {
-                cur + diff * alpha
+                (cur + diff * alpha).clamp(0.0, 100.0)
             };
             self.current.insert(k.clone(), next);
         }
@@ -2568,10 +2636,60 @@ pub const DEFAULT_ANSI_CAPTURE_LINES: u16 = 500;
 /// Maximum number of terminal lines requested when capturing a Herdr pane.
 pub const MAX_PANE_CAPTURE_LINES: u16 = 500;
 
+/// Trim surrounding whitespace and trailing slashes from a coordinator base URL
+/// so path joining never emits double slashes (`//v1/...` or `//api/fleet/...`).
+#[must_use]
+pub fn normalize_base_url(base_url: &str) -> &str {
+    base_url.trim().trim_end_matches('/')
+}
+
+/// Extract the RFC 6454 `scheme://authority` origin from `base_url` (stripping
+/// any path, query, fragment, or trailing slash) for strict `Origin` header checks.
+#[must_use]
+pub fn extract_origin(base_url: &str) -> String {
+    let normalized = normalize_base_url(base_url);
+    if let Some((scheme, rest)) = normalized.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        format!("{scheme}://{authority}")
+    } else {
+        normalized.to_owned()
+    }
+}
+
+fn url_host_authority(base_url: &str) -> &str {
+    let trimmed = normalize_base_url(base_url);
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let without_userinfo = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if without_userinfo.starts_with('[') {
+        without_userinfo
+            .split_once(']')
+            .and_then(|(inner, _)| without_userinfo.get(..inner.len().saturating_add(1)))
+            .unwrap_or(without_userinfo)
+    } else {
+        without_userinfo
+            .split_once(':')
+            .map_or(without_userinfo, |(host, _)| host)
+    }
+}
+
 /// Determine whether a base URL speaks direct `kiln-fleet` `/v1` or `kiln-web-service` `/api/fleet`.
+///
+/// Inspects only the URL host authority so loopback addresses (`127.0.0.1`, `localhost`, `[::1]`)
+/// select `/v1` while remote hosts (including subdomains like `localhost.example.com` or query
+/// strings mentioning `127.0.0.1`) select `/api/fleet`.
 #[must_use]
 pub fn api_prefix(base_url: &str) -> &'static str {
-    if base_url.contains("127.0.0.1") || base_url.contains("localhost") {
+    let host = url_host_authority(base_url);
+    if host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("[::1]")
+    {
         "/v1"
     } else {
         "/api/fleet"
@@ -2583,11 +2701,76 @@ pub fn api_prefix(base_url: &str) -> &'static str {
 /// routes to [`DEFAULT_REMOTE_URL`]; any web-service URL uses its own host.
 #[must_use]
 pub fn resolve_egglog_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
+    let trimmed = normalize_base_url(base_url);
     if api_prefix(trimmed) == "/api/fleet" && !trimmed.is_empty() {
         format!("{trimmed}/api/verify/egglog")
     } else {
         format!("{DEFAULT_REMOTE_URL}/api/verify/egglog")
+    }
+}
+
+/// Extract a concise, control-char-sanitized operator error detail from a `kiln-fleet`
+/// or `kiln-web-service` JSON error body (`{"error": "...", "code": "..."}` or
+/// `{"message": "...", "code": "..."}`), falling back to bounded plain text.
+#[must_use]
+pub fn extract_server_error_detail(body: &str) -> Option<String> {
+    const MAX_PLAIN_ERROR_CHARS: usize = 240;
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let msg = val
+            .get("error")
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .filter(|s| !s.is_empty());
+        let code = val
+            .get("code")
+            .or_else(|| val.get("error_code"))
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .filter(|s| !s.is_empty());
+        match (msg, code) {
+            (Some(m), Some(c)) if !m.eq_ignore_ascii_case(&c) => {
+                return Some(format!("{m} [{c}]"));
+            }
+            (Some(m), _) => return Some(m),
+            (None, Some(c)) => return Some(c),
+            (None, None) => {}
+        }
+    }
+    let cleaned = clean_inline_text(body);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(abbreviate_id(&cleaned, MAX_PLAIN_ERROR_CHARS))
+    }
+}
+
+/// Format an HTTP non-2xx status error with server JSON diagnostic extraction and
+/// actionable `401`/`403` authentication guidance.
+#[must_use]
+pub fn format_http_status_error(method: &str, url: &str, code: u16, body: &str) -> String {
+    let detail = extract_server_error_detail(body);
+    match code {
+        401 => match detail {
+            Some(d) => format!(
+                "{method} {url} (HTTP 401): {d} — set KILN_FLEET_TOKEN for authenticated endpoints"
+            ),
+            None => format!(
+                "{method} {url}: HTTP 401 Unauthorized — set KILN_FLEET_TOKEN for authenticated endpoints"
+            ),
+        },
+        403 => match detail {
+            Some(d) => format!(
+                "{method} {url} (HTTP 403): {d} — caller role or KILN_FLEET_TOKEN lacks permission"
+            ),
+            None => format!(
+                "{method} {url}: HTTP 403 Forbidden — caller role or KILN_FLEET_TOKEN lacks permission"
+            ),
+        },
+        _ => match detail {
+            Some(d) => format!("{method} {url} (HTTP {code}): {d}"),
+            None => format!("{method} {url}: HTTP {code}"),
+        },
     }
 }
 
@@ -4298,6 +4481,44 @@ pub fn build_merge_train_flush_request(actor: Option<&str>) -> MergeTrainFlushRe
     }
 }
 
+fn validate_merge_train_ident(field: &str, raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters."));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MERGE_TRAIN_IDENT_BYTES {
+        return Err(format!(
+            "{field} must be 1..={MAX_MERGE_TRAIN_IDENT_BYTES} bytes."
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("{field} must not contain whitespace."));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_optional_merge_train_actor(actor: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = actor else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) || trimmed.len() > MAX_MERGE_TRAIN_IDENT_BYTES {
+        return Err(format!(
+            "Merge train actor must be <= {MAX_MERGE_TRAIN_IDENT_BYTES} bytes without control characters."
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("anonymous")
+        || trimmed.eq_ignore_ascii_case("anon")
+        || trimmed.eq_ignore_ascii_case("unknown")
+    {
+        return Err("Merge train actor cannot be anonymous/unknown.".to_owned());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Build validated JSON payload for `POST /v1/merge-train/reorder`.
 pub fn build_merge_train_reorder_payload(
     pr_number: u64,
@@ -4310,10 +4531,11 @@ pub fn build_merge_train_reorder_payload(
     if new_position == 0 {
         return Err("Queue position must be 1 or greater.".to_owned());
     }
+    let validated_actor = validate_optional_merge_train_actor(actor)?;
     let mut obj = serde_json::Map::new();
     obj.insert("pr_number".to_owned(), serde_json::json!(pr_number));
     obj.insert("new_position".to_owned(), serde_json::json!(new_position));
-    if let Some(a) = actor.map(clean_inline_text).filter(|s| !s.is_empty()) {
+    if let Some(a) = validated_actor {
         obj.insert("actor".to_owned(), Value::String(a));
     }
     Ok(Value::Object(obj))
@@ -4337,34 +4559,33 @@ pub fn build_merge_train_enqueue_payload(
         return Err("PR number must be greater than zero.".to_owned());
     }
     let repo = validate_repo_slug(repository)?.into_inner();
-    let branch = clean_inline_text(target_branch);
-    if branch.is_empty() {
-        return Err("Target branch is required.".to_owned());
-    }
+    let branch = validate_merge_train_ident("Target branch", target_branch)?;
     if branch.eq_ignore_ascii_case("main") || branch.eq_ignore_ascii_case("master") {
         return Err(
             "Merge train is dev-only: enqueuing against 'main' or 'master' is forbidden."
                 .to_owned(),
         );
     }
-    let sha = clean_inline_text(head_sha);
-    if sha.len() < 7 {
-        return Err("Head SHA must be at least 7 hex characters.".to_owned());
+    let sha = validate_merge_train_ident("Head SHA", head_sha)?;
+    if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Head SHA must be 7..=64 hexadecimal characters.".to_owned());
     }
-    let clean_author = clean_inline_text(author);
-    if clean_author.is_empty() {
-        return Err("PR author is required.".to_owned());
-    }
+    let clean_author = validate_merge_train_ident("PR author", author)?;
+    let clean_change_id = match change_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_merge_train_ident("Change ID", raw)?),
+        None => None,
+    };
+    let validated_actor = validate_optional_merge_train_actor(actor)?;
     let mut obj = serde_json::Map::new();
     obj.insert("pr_number".to_owned(), serde_json::json!(pr_number));
     obj.insert("repository".to_owned(), Value::String(repo));
     obj.insert("target_branch".to_owned(), Value::String(branch));
     obj.insert("head_sha".to_owned(), Value::String(sha));
-    if let Some(cid) = change_id.map(clean_inline_text).filter(|s| !s.is_empty()) {
+    if let Some(cid) = clean_change_id {
         obj.insert("change_id".to_owned(), Value::String(cid));
     }
     obj.insert("author".to_owned(), Value::String(clean_author));
-    if let Some(a) = actor.map(clean_inline_text).filter(|s| !s.is_empty()) {
+    if let Some(a) = validated_actor {
         obj.insert("actor".to_owned(), Value::String(a));
     }
     obj.insert("reviewed".to_owned(), Value::Bool(reviewed));
@@ -4587,6 +4808,260 @@ pub fn normalize_force_clear_reason(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// Validate a finalizer, API token, or PR approval path identifier against
+/// `kiln-fleet-core`'s exact grammar (`[A-Za-z0-9_-]{1,128}`).
+#[must_use]
+pub fn is_valid_finalizer_or_token_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_FINALIZER_OR_TOKEN_ID_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/machines/{name}/drain`.
+pub fn build_drain_machine_request(
+    machine: &str,
+    draining: bool,
+) -> Result<(String, Value), String> {
+    let label = MachineLabel::parse(machine.trim())?;
+    Ok((
+        format!("/machines/{label}/drain"),
+        serde_json::json!({
+            "draining": draining,
+            "reason": "kiln-cockpit-gui operator action",
+        }),
+    ))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/machines/{name}/pause`.
+pub fn build_pause_machine_request(machine: &str, reason: &str) -> Result<(String, Value), String> {
+    let label = MachineLabel::parse(machine.trim())?;
+    if reason.chars().any(char::is_control) {
+        return Err("Pause reason must be single-line with no control characters.".to_owned());
+    }
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err("Pause reason is required.".to_owned());
+    }
+    if trimmed.len() > MAX_MACHINE_REASON_BYTES {
+        return Err(format!(
+            "Pause reason exceeds {MAX_MACHINE_REASON_BYTES} bytes."
+        ));
+    }
+    Ok((
+        format!("/machines/{label}/pause"),
+        serde_json::json!({ "reason": trimmed }),
+    ))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/machines/{name}/resume`.
+pub fn build_resume_machine_request(machine: &str) -> Result<(String, Value), String> {
+    let label = MachineLabel::parse(machine.trim())?;
+    Ok((format!("/machines/{label}/resume"), serde_json::json!({})))
+}
+
+/// Build validated `(subpath, payload, renew_minutes)` for `POST {prefix}/claims/{id}/renew`.
+pub fn build_renew_claim_request(
+    identity: &str,
+    fence: u64,
+    scope: &str,
+) -> Result<(String, Value, u64), String> {
+    let id = HexIdentity::parse(identity.trim())?;
+    let renew_minutes = claim_renew_minutes_for_scope(scope);
+    Ok((
+        format!("/claims/{id}/renew"),
+        serde_json::json!({
+            "fence": fence,
+            "lease_minutes": renew_minutes,
+        }),
+        renew_minutes,
+    ))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/claims/{id}/release`.
+pub fn build_release_claim_request(identity: &str, fence: u64) -> Result<(String, Value), String> {
+    let id = HexIdentity::parse(identity.trim())?;
+    Ok((
+        format!("/claims/{id}/release"),
+        serde_json::json!({
+            "fence": fence,
+            "note": "released from kiln-cockpit-gui",
+        }),
+    ))
+}
+
+/// Verify the `outcome` field returned by `POST /v1/claims/{id}/{renew,release}` on HTTP 200.
+///
+/// `kiln-fleet` may return HTTP `200 OK` with non-success `ClaimOutcome` variants (such as
+/// `stale_fence`, `expired`, `not_found`, or `already_released`). Returns `Ok(())` only when
+/// `outcome` matches `expected` (or when an older/minimal endpoint omits `outcome`).
+pub fn check_claim_mutation_outcome(expected: &str, response: &Value) -> Result<(), String> {
+    let Some(outcome) = response.get("outcome") else {
+        return Ok(());
+    };
+    if outcome.as_str() == Some(expected) {
+        return Ok(());
+    }
+    if let Some(tag) = outcome.as_str() {
+        return Err(format!(
+            "Claim mutation did not succeed (server outcome: {tag}). Reload latest claims and retry."
+        ));
+    }
+    if let Some(obj) = outcome.as_object()
+        && let Some((variant, detail)) = obj.iter().next()
+    {
+        return Err(format!(
+            "Claim mutation rejected by coordinator ({variant}: {}). Reload latest claims and retry.",
+            clean_inline_text(&detail.to_string())
+        ));
+    }
+    Err(format!(
+        "Claim mutation returned unexpected outcome: {}",
+        clean_inline_text(&outcome.to_string())
+    ))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/attempts/{id}/prompt`.
+pub fn build_attempt_prompt_request(
+    attempt_id: &str,
+    raw: &str,
+) -> Result<(String, Value), String> {
+    let id = HexIdentity::parse(attempt_id.trim())?;
+    let payload = build_attempt_prompt_payload(raw)?;
+    Ok((format!("/attempts/{id}/prompt"), payload))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/attempts/{id}/interrupt`.
+pub fn build_attempt_interrupt_request(attempt_id: &str) -> Result<(String, Value), String> {
+    let id = HexIdentity::parse(attempt_id.trim())?;
+    Ok((
+        format!("/attempts/{id}/interrupt"),
+        serde_json::json!({ "reason": "kiln-cockpit-gui operator interrupt" }),
+    ))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/tokens/{id}/revoke`.
+pub fn build_revoke_token_request(token_id: &str) -> Result<(String, Value), String> {
+    let id = token_id.trim();
+    if !is_valid_finalizer_or_token_id(id) {
+        return Err("Invalid token ID for revocation (expected [A-Za-z0-9_-]{1,128}).".to_owned());
+    }
+    Ok((format!("/tokens/{id}/revoke"), serde_json::json!({})))
+}
+
+/// Build validated `(subpath, payload)` for `POST {prefix}/approvals/{id}/approve`.
+pub fn build_decide_pr_approval_request(
+    approval_id: &str,
+    expected_candidate_id: &str,
+    approve: bool,
+    reason: Option<&str>,
+) -> Result<(String, Value), String> {
+    let id = approval_id.trim();
+    if !is_valid_finalizer_or_token_id(id) {
+        return Err("Invalid PR approval ID (expected [A-Za-z0-9_-]{1,128}).".to_owned());
+    }
+    if expected_candidate_id.chars().any(char::is_control) {
+        return Err("Expected candidate ID must not contain control characters.".to_owned());
+    }
+    let cand = expected_candidate_id.trim();
+    if cand.is_empty() || cand.len() > MAX_FINALIZER_OR_TOKEN_ID_BYTES {
+        return Err("Expected candidate ID is required.".to_owned());
+    }
+    let mut body = serde_json::json!({
+        "expected_candidate_id": cand,
+        "approve": approve,
+    });
+    if let Some(raw_reason) = reason {
+        if raw_reason.chars().any(char::is_control) {
+            return Err("Approval reason must not contain control characters.".to_owned());
+        }
+        let trimmed = raw_reason.trim();
+        if !trimmed.is_empty()
+            && let Some(map) = body.as_object_mut()
+        {
+            map.insert("reason".to_owned(), Value::String(trimmed.to_owned()));
+        }
+    }
+    Ok((format!("/approvals/{id}/approve"), body))
+}
+
+/// Build validated JSON body for `POST {prefix}/config/reload`.
+pub fn build_reload_config_payload(
+    machine_slot: Option<&(String, u32)>,
+    autonomous_reconcile: Option<bool>,
+    auto_remediate: Option<bool>,
+    reload_from_disk: bool,
+) -> Result<Value, String> {
+    let mut body = serde_json::Map::new();
+    if reload_from_disk {
+        body.insert("reload_from_disk".to_owned(), Value::Bool(true));
+    }
+    if let Some((machine, max_slots)) = machine_slot {
+        let label = MachineLabel::parse(machine.trim())?;
+        if *max_slots > MAX_MACHINE_SLOT_CAP {
+            return Err(format!(
+                "Machine slot cap {max_slots} exceeds MAX_MACHINE_SLOT_CAP ({MAX_MACHINE_SLOT_CAP})."
+            ));
+        }
+        body.insert(
+            "machine_slots".to_owned(),
+            serde_json::json!([{ "machine": label.as_str(), "max_slots": max_slots }]),
+        );
+    }
+    if let Some(enabled) = autonomous_reconcile {
+        body.insert("autonomous_reconcile".to_owned(), Value::Bool(enabled));
+    }
+    if let Some(enabled) = auto_remediate {
+        body.insert("auto_remediate".to_owned(), Value::Bool(enabled));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Build validated JSON body for `POST {prefix}/remediate/apply`.
+pub fn build_remediate_apply_payload(
+    repository: &str,
+    branch: &str,
+    revision: &str,
+    candidate_id: &str,
+    gate_name: &str,
+    error_summary: &str,
+) -> Result<Value, String> {
+    let repo = validate_repo_slug(repository)?.into_inner();
+    let branch_clean = clean_inline_text(branch);
+    if branch_clean.is_empty() {
+        return Err("Remediation branch must not be empty.".to_owned());
+    }
+    let rev_clean = clean_inline_text(revision);
+    if rev_clean.is_empty() {
+        return Err("Remediation revision must not be empty.".to_owned());
+    }
+    let cand_clean = clean_inline_text(candidate_id);
+    if cand_clean.is_empty() {
+        return Err("Remediation candidate_id must not be empty.".to_owned());
+    }
+    let summary_clean = clean_inline_text(error_summary);
+    if summary_clean.is_empty() {
+        return Err("Remediation error_summary must not be empty.".to_owned());
+    }
+    let gate_clean = clean_inline_text(gate_name);
+    let source = if gate_clean.is_empty() {
+        serde_json::json!({ "kind": "nix_eval" })
+    } else {
+        serde_json::json!({ "kind": "check_gate", "gate_name": gate_clean })
+    };
+    Ok(serde_json::json!({
+        "report": {
+            "repository": repo,
+            "branch": branch_clean,
+            "revision": rev_clean,
+            "candidate_id": cand_clean,
+            "source": source,
+            "error_summary": summary_clean,
+        }
+    }))
+}
+
 /// Build the validated subpath and JSON payload for `POST {prefix}/finalizers/{id}/force-clear`.
 pub fn build_force_clear_request(
     attempt_id: &str,
@@ -4594,11 +5069,7 @@ pub fn build_force_clear_request(
     reason: &str,
 ) -> Result<(String, Value), String> {
     let attempt = attempt_id.trim();
-    if attempt.is_empty()
-        || attempt.chars().any(char::is_control)
-        || attempt.contains('/')
-        || attempt.chars().any(char::is_whitespace)
-    {
+    if !is_valid_finalizer_or_token_id(attempt) {
         return Err("invalid attempt id for finalizer force-clear".to_owned());
     }
     let normalized_key = key.trim();
@@ -5060,7 +5531,10 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
 #[must_use]
 pub fn parse_watch_poll_batch(raw: &str) -> Option<WatchPollBatch> {
     let value: Value = serde_json::from_str(raw).ok()?;
-    if value.get("code").and_then(Value::as_str) == Some("resync_required") {
+    if matches!(
+        value.get("code").and_then(Value::as_str),
+        Some("resync_required" | "fleet_watch_cursor_ahead")
+    ) {
         let head_rv = value
             .get("current_head_rv")
             .and_then(Value::as_u64)
@@ -5223,6 +5697,20 @@ fn apply_claim_delta(snapshot: &mut CockpitSnapshot, ev: &WatchEventFrame) -> Re
                 .ok_or_else(|| "claim delta missing payload_json".to_owned())?;
             let val: Value = serde_json::from_str(raw)
                 .map_err(|_| "claim delta invalid payload_json".to_owned())?;
+            // If a modified claim event carries a non-open state (released/expired),
+            // remove it from live claims rather than keeping a dead claim active.
+            if let Some(state_val) = val.get("state")
+                && state_val.as_str() != Some("open")
+            {
+                let id = val
+                    .get("identity")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ev.key);
+                snapshot.claims.retain(|c| c.identity != id);
+                snapshot.claim_meta.remove(id);
+                return Ok(());
+            }
             let row = parse_claim_row_from_value(&val, &ev.key)
                 .ok_or_else(|| "claim delta malformed".to_owned())?;
             if let Some(meta) = parse_claim_item_meta_from_value(&val) {
@@ -5386,17 +5874,26 @@ pub fn apply_watch_batch(
     let mut bookmark_updated = false;
 
     for ev in &batch.events {
+        let is_bookmark = ev.kind == "bookmark" || ev.resource == "bookmark";
         if ev.rv < cursor_rv {
             return DeltaApplyOutcome::FullResyncRequired {
                 reason: format!("non-monotonic watch event rv {} < {}", ev.rv, cursor_rv),
             };
         }
-        if ev.kind == "bookmark" || ev.resource == "bookmark" {
+        if is_bookmark {
             if ev.rv > cursor_rv {
                 cursor_rv = ev.rv;
                 bookmark_updated = true;
             }
             continue;
+        }
+        if ev.rv <= cursor_rv {
+            return DeltaApplyOutcome::FullResyncRequired {
+                reason: format!(
+                    "replayed or duplicate watch event rv {} <= {}",
+                    ev.rv, cursor_rv
+                ),
+            };
         }
         let step = match ev.resource.as_str() {
             "claim" => apply_claim_delta(&mut next_snapshot, ev),
@@ -10336,6 +10833,16 @@ pub fn build_slurm_submit_request(
         .collect();
     if command.is_empty() {
         return Err("Batch job command is required.".to_owned());
+    }
+    if command.len() > MAX_SLURM_COMMAND_ARGS {
+        return Err(format!(
+            "Batch job command exceeds {MAX_SLURM_COMMAND_ARGS} arguments."
+        ));
+    }
+    if command.iter().any(|arg| arg.len() > MAX_SLURM_ARG_BYTES) {
+        return Err(format!(
+            "Batch job command argument exceeds {MAX_SLURM_ARG_BYTES} bytes."
+        ));
     }
     Ok(SlurmSubmitRequest {
         partition: partition.to_owned(),
@@ -17025,5 +17532,471 @@ mod tests {
         }
         .summary();
         assert!(summary.contains("+30m"), "got {summary}");
+        // Parsed live whole-machine scopes (`aspen3 .`, `aspen3 whole`, bare `aspen3`) also enforce 30m cap.
+        assert_eq!(
+            claim_renew_minutes_for_scope("aspen3 ."),
+            CLAIM_WHOLE_MACHINE_RENEW_MINUTES
+        );
+        assert_eq!(
+            claim_renew_minutes_for_scope("aspen3 whole"),
+            CLAIM_WHOLE_MACHINE_RENEW_MINUTES
+        );
+        assert_eq!(
+            claim_renew_minutes_for_scope("aspen3"),
+            CLAIM_WHOLE_MACHINE_RENEW_MINUTES
+        );
+    }
+
+    #[test]
+    fn pass2_url_normalization_origin_api_prefix_and_server_error_extraction() {
+        assert_eq!(
+            normalize_base_url(" https://kiln.blr.dev/// "),
+            "https://kiln.blr.dev"
+        );
+        assert_eq!(
+            extract_origin("https://kiln.blr.dev/api/fleet/"),
+            "https://kiln.blr.dev"
+        );
+        assert_eq!(
+            extract_origin("http://127.0.0.1:8095/"),
+            "http://127.0.0.1:8095"
+        );
+        assert_eq!(extract_origin("http://[::1]:8095/v1"), "http://[::1]:8095");
+
+        // Loopback host authorities select /v1; subdomains/queries containing loopback tokens stay /api/fleet.
+        assert_eq!(api_prefix("http://127.0.0.1:8095"), "/v1");
+        assert_eq!(api_prefix("http://127.0.0.1:8095/"), "/v1");
+        assert_eq!(api_prefix("http://localhost:8095"), "/v1");
+        assert_eq!(api_prefix("http://[::1]:8095"), "/v1");
+        assert_eq!(api_prefix("https://kiln.blr.dev"), "/api/fleet");
+        assert_eq!(api_prefix("https://localhost.example.com"), "/api/fleet");
+        assert_eq!(
+            api_prefix("https://kiln.blr.dev/?next=127.0.0.1"),
+            "/api/fleet"
+        );
+
+        // Server JSON error extraction (`{"error": "...", "code": "..."}`) + 401/403 guidance + sanitization.
+        assert_eq!(
+            extract_server_error_detail(
+                r#"{"error":"pause reason is required","code":"fleet_body"}"#
+            ),
+            Some("pause reason is required [fleet_body]".to_owned())
+        );
+        assert_eq!(
+            extract_server_error_detail(r#"{"error":"unauthorized"}"#),
+            Some("unauthorized".to_owned())
+        );
+        assert_eq!(
+            extract_server_error_detail("bad\x1b[31m\nplain"),
+            Some("bad[31mplain".to_owned())
+        );
+        assert_eq!(extract_server_error_detail("   "), None);
+
+        let err_400 = format_http_status_error(
+            "POST",
+            "http://127.0.0.1:8095/v1/machines/aspen3/pause",
+            400,
+            r#"{"error":"pause reason is required","code":"fleet_body"}"#,
+        );
+        assert!(err_400.contains("HTTP 400"));
+        assert!(err_400.contains("pause reason is required [fleet_body]"));
+
+        let err_401 = format_http_status_error(
+            "GET",
+            "https://kiln.blr.dev/api/fleet/snapshot",
+            401,
+            r#"{"error":"unauthorized"}"#,
+        );
+        assert!(err_401.contains("HTTP 401"));
+        assert!(err_401.contains("KILN_FLEET_TOKEN"));
+
+        let err_403 = format_http_status_error(
+            "POST",
+            "https://kiln.blr.dev/api/fleet/dispatch/pause",
+            403,
+            r#"{"error":"operator role required","code":"fleet_operator"}"#,
+        );
+        assert!(err_403.contains("HTTP 403"));
+        assert!(err_403.contains("operator role required [fleet_operator]"));
+    }
+
+    #[test]
+    fn pass2_typed_mutation_validators_positive_and_negative() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // Drain / Pause / Resume machine
+        assert!(build_drain_machine_request("aspen3", true).is_ok());
+        assert!(build_drain_machine_request("../etc/passwd", true).is_err());
+        assert!(build_pause_machine_request("aspen3", "kernel update").is_ok());
+        assert!(build_pause_machine_request("aspen3", "   ").is_err());
+        assert!(build_pause_machine_request("aspen3", "bad\nreason").is_err());
+        assert!(build_pause_machine_request("BAD/HOST", "ok").is_err());
+        assert!(build_resume_machine_request("aspen3").is_ok());
+        assert!(build_resume_machine_request("aspen3?x=1").is_err());
+
+        // Claims renew / release + outcome verification
+        let (path, body, mins) =
+            build_renew_claim_request(hex, 42, "aspen3 .").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(path, format!("/claims/{hex}/renew"));
+        assert_eq!(mins, 30);
+        assert_eq!(body.get("lease_minutes").and_then(Value::as_u64), Some(30));
+        assert!(build_renew_claim_request("not-hex", 1, "aspen3 .").is_err());
+        assert!(build_release_claim_request(hex, 42).is_ok());
+        assert!(build_release_claim_request("bad/id", 42).is_err());
+
+        assert!(
+            check_claim_mutation_outcome("renewed", &serde_json::json!({"outcome": "renewed"}))
+                .is_ok()
+        );
+        assert!(check_claim_mutation_outcome("renewed", &serde_json::json!({"fence": 43})).is_ok());
+        assert!(
+            check_claim_mutation_outcome(
+                "renewed",
+                &serde_json::json!({"outcome": {"stale_fence": {"expected": 42, "current": 43}}})
+            )
+            .is_err()
+        );
+        assert!(
+            check_claim_mutation_outcome("released", &serde_json::json!({"outcome": "not_found"}))
+                .is_err()
+        );
+
+        // Finalizer / Attempt / Token / PR Approval / ReloadConfig / Remediation / ComputeScale
+        assert!(build_force_clear_request("att_01", "worktree_pruned", "verified").is_ok());
+        assert!(build_force_clear_request("att?bad=1", "worktree_pruned", "verified").is_err());
+        assert!(build_attempt_prompt_request(hex, "check logs").is_ok());
+        assert!(build_attempt_prompt_request("bad", "check logs").is_err());
+        assert!(build_attempt_interrupt_request(hex).is_ok());
+        assert!(build_attempt_interrupt_request("../x").is_err());
+        assert!(build_revoke_token_request("tok_abc-123").is_ok());
+        assert!(build_revoke_token_request("tok/bad").is_err());
+        assert!(build_decide_pr_approval_request("appr_1", "cand-1", true, Some("lgtm")).is_ok());
+        assert!(build_decide_pr_approval_request("appr?1", "cand-1", true, None).is_err());
+        assert!(build_decide_pr_approval_request("appr_1", "   ", true, None).is_err());
+        assert!(
+            build_reload_config_payload(Some(&("aspen3".to_owned(), 4)), Some(true), None, false)
+                .is_ok()
+        );
+        assert!(
+            build_reload_config_payload(
+                Some(&("aspen3".to_owned(), MAX_MACHINE_SLOT_CAP + 1)),
+                None,
+                None,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            build_remediate_apply_payload(
+                "onixresearch/kiln",
+                "main",
+                "abcdef1234",
+                "cand-1",
+                "clippy",
+                "lint failed"
+            )
+            .is_ok()
+        );
+        assert!(
+            build_remediate_apply_payload("bad-repo", "main", "abcdef1", "c", "", "err").is_err()
+        );
+        assert!(
+            build_remediate_apply_payload("onixresearch/kiln", "main", "abcdef1", "c", "", "   ")
+                .is_err()
+        );
+
+        // Merge train enqueue/reorder tightened hex SHA, ident whitespace & anonymous actor checks
+        assert!(
+            build_merge_train_enqueue_payload(
+                410,
+                "onixresearch/kiln",
+                "dev",
+                "abcdef1234",
+                Some("change-1"),
+                "britton",
+                true,
+                Some(1_000),
+                &["crates/kiln-fleet".to_owned()],
+                Some("britton"),
+            )
+            .is_ok()
+        );
+        // Non-hex SHA rejected
+        assert!(
+            build_merge_train_enqueue_payload(
+                410,
+                "onixresearch/kiln",
+                "dev",
+                "zzzzzzz",
+                None,
+                "britton",
+                true,
+                Some(1_000),
+                &[],
+                Some("britton"),
+            )
+            .is_err()
+        );
+        // Whitespace in author/branch or anonymous actor rejected
+        assert!(
+            build_merge_train_enqueue_payload(
+                410,
+                "onixresearch/kiln",
+                "dev branch",
+                "abcdef1",
+                None,
+                "britton",
+                true,
+                Some(1_000),
+                &[],
+                Some("britton"),
+            )
+            .is_err()
+        );
+        assert!(build_merge_train_reorder_payload(410, 1, Some("anonymous")).is_err());
+
+        // Slurm command arg count & byte limits
+        let mut slurm_form = SlurmSubmitForm {
+            partition: "batch".to_owned(),
+            cpus: "4".to_owned(),
+            mem_mb: "8192".to_owned(),
+            gpus: "0".to_owned(),
+            time_min: "30".to_owned(),
+            command: "echo ok".to_owned(),
+        };
+        assert!(build_slurm_submit_request(&slurm_form, None).is_ok());
+        slurm_form.command = vec!["arg"; MAX_SLURM_COMMAND_ARGS + 1].join(" ");
+        assert!(build_slurm_submit_request(&slurm_form, None).is_err());
+
+        // Compute scale input validation
+        let good_scale = ComputeScaleInput {
+            pool_id: "nix-builders",
+            provider: "slurm",
+            min_workers: 1,
+            max_workers: 8,
+            queue_depth: 4,
+            active_workers: 2,
+            idle_workers: 0,
+            pressure_permille: 500,
+        };
+        assert!(validate_compute_scale_input(&good_scale).is_ok());
+        let bad_scale = ComputeScaleInput {
+            pool_id: "bad pool",
+            ..good_scale
+        };
+        assert!(validate_compute_scale_input(&bad_scale).is_err());
+    }
+
+    #[test]
+    fn pass5_watch_delta_all_variants_replay_cursor_ahead_malformed_and_gauge_nan_pruning() {
+        // 1. Live /v1/watch?since=0 real JSON shapes: claim added/modified/deleted, machine_drift,
+        //    machine_scheduling, finalizer, bookmark, 410 resync_required, 400 fleet_watch_cursor_ahead.
+        let cursor_ahead_raw = r#"{"error":"cursor rv 999999 exceeds current head rv 1183","code":"fleet_watch_cursor_ahead"}"#;
+        let parsed_ahead = parse_watch_poll_batch(cursor_ahead_raw);
+        assert!(parsed_ahead.as_ref().is_some_and(|b| b.resync_required));
+
+        let mut snap = CockpitSnapshot {
+            machines: vec![MachineRow {
+                name: "aspen3".to_owned(),
+                health: "available".to_owned(),
+                cpu_pct: Some(40),
+                mem_pct: Some(50),
+                gpu_pct: Some(10),
+                ..MachineRow::default()
+            }],
+            head_rv: 100,
+            observed_at_ms: 10_000,
+            ..CockpitSnapshot::default()
+        };
+
+        // Real live claim added -> modified (released state!) -> removes live claim cleanly.
+        let live_claim_add = WatchPollBatch {
+            head_rv: 101,
+            bookmark_rv: 101,
+            events: vec![WatchEventFrame {
+                rv: 101,
+                kind: "added".to_owned(),
+                resource: "claim".to_owned(),
+                key: "a86aaa7cbd1a61b0da492469470b0642bdb5498fb2aa2adbb608c1775490a415".to_owned(),
+                payload_json: Some(
+                    r#"{"identity":"a86aaa7cbd1a61b0da492469470b0642bdb5498fb2aa2adbb608c1775490a415","scope":{"target":{"machine":"aspen3"},"path":"whole"},"holder":{"tool":"onix-deploy","host":"britton-desktop","session":"s1"},"purpose":"deploy","fence":1542,"granted_ms":1000,"expires_ms":9000,"state":"open"}"#
+                        .to_owned(),
+                ),
+            }],
+            resync_required: false,
+        };
+        assert_eq!(
+            apply_watch_batch(&mut snap, 100, &live_claim_add, 11_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 101,
+                deltas_applied: 1,
+                bookmark_updated: true,
+            }
+        );
+        assert_eq!(snap.claims.len(), 1);
+        assert_eq!(
+            snap.claims
+                .first()
+                .map(|c| claim_renew_minutes_for_scope(&c.scope)),
+            Some(CLAIM_WHOLE_MACHINE_RENEW_MINUTES)
+        );
+
+        // Modified claim transitioning to non-open state (`released`) removes it from live claims.
+        let claim_released_mod = WatchPollBatch {
+            head_rv: 102,
+            bookmark_rv: 102,
+            events: vec![WatchEventFrame {
+                rv: 102,
+                kind: "modified".to_owned(),
+                resource: "claim".to_owned(),
+                key: "a86aaa7cbd1a61b0da492469470b0642bdb5498fb2aa2adbb608c1775490a415".to_owned(),
+                payload_json: Some(
+                    r#"{"identity":"a86aaa7cbd1a61b0da492469470b0642bdb5498fb2aa2adbb608c1775490a415","state":{"released":{"at_ms":11500,"note":"done"}}}"#
+                        .to_owned(),
+                ),
+            }],
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, 101, &claim_released_mod, 12_000),
+            DeltaApplyOutcome::Applied { cursor_rv: 102, .. }
+        ));
+        assert!(snap.claims.is_empty());
+
+        // Real live machine_drift payload updates drift_state & conditions in-place.
+        let live_drift = WatchPollBatch {
+            head_rv: 103,
+            bookmark_rv: 103,
+            events: vec![WatchEventFrame {
+                rv: 103,
+                kind: "modified".to_owned(),
+                resource: "machine_drift".to_owned(),
+                key: "aspen3".to_owned(),
+                payload_json: Some(
+                    r#"{"machine":"aspen3","spec":null,"status":{"machine":"aspen3","observed_rev":"e5b5ed336c3fd91d","observed_generation":0,"conditions":[{"kind":"ready","status":"true","observed_generation":0,"reason":"onix-deploy ready"}]},"drift":{"state":"unknown","reason":"missing machine spec"}}"#
+                        .to_owned(),
+                ),
+            }],
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, 102, &live_drift, 13_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 103,
+                deltas_applied: 1,
+                ..
+            }
+        ));
+        assert_eq!(snap.machines.first().map(|m| m.conditions.len()), Some(1));
+
+        // Replayed / duplicate non-bookmark RV (rv == last_rv) triggers FullResyncRequired atomically.
+        let replayed = WatchPollBatch {
+            head_rv: 103,
+            bookmark_rv: 103,
+            events: vec![WatchEventFrame {
+                rv: 103,
+                kind: "deleted".to_owned(),
+                resource: "claim".to_owned(),
+                key: "abc".to_owned(),
+                payload_json: None,
+            }],
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, 103, &replayed, 14_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+
+        // Same-RV keepalive bookmark succeeds with 0 deltas.
+        let keepalive = WatchPollBatch {
+            head_rv: 103,
+            bookmark_rv: 103,
+            events: vec![WatchEventFrame {
+                rv: 103,
+                kind: "bookmark".to_owned(),
+                resource: "bookmark".to_owned(),
+                key: "bookmark".to_owned(),
+                payload_json: None,
+            }],
+            resync_required: false,
+        };
+        assert_eq!(
+            apply_watch_batch(&mut snap, 103, &keepalive, 14_500),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 103,
+                deltas_applied: 0,
+                bookmark_updated: false,
+            }
+        );
+
+        // Out-of-order RV, malformed payload_json, and resources requiring resync (work/attempt/approval/merge_train)
+        // all fail closed atomically without mutating snapshot.
+        for resource in ["work", "attempt", "approval", "merge_train"] {
+            let batch = WatchPollBatch {
+                head_rv: 104,
+                bookmark_rv: 104,
+                events: vec![WatchEventFrame {
+                    rv: 104,
+                    kind: "modified".to_owned(),
+                    resource: resource.to_owned(),
+                    key: "k1".to_owned(),
+                    payload_json: Some("{}".to_owned()),
+                }],
+                resync_required: false,
+            };
+            assert!(matches!(
+                apply_watch_batch(&mut snap, 103, &batch, 15_000),
+                DeltaApplyOutcome::FullResyncRequired { .. }
+            ));
+        }
+        let malformed = WatchPollBatch {
+            head_rv: 104,
+            bookmark_rv: 104,
+            events: vec![WatchEventFrame {
+                rv: 104,
+                kind: "added".to_owned(),
+                resource: "claim".to_owned(),
+                key: "bad".to_owned(),
+                payload_json: Some("{not-json".to_owned()),
+            }],
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, 103, &malformed, 15_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+        assert_eq!(snap.head_rv, 103);
+
+        // 2. GaugeAnimator: NaN dt guard + stale metric/host pruning when host goes unavailable.
+        let mut anim = GaugeAnimator::default();
+        anim.set_targets(&snap.machines);
+        assert!(!anim.is_animating());
+        if let Some(m) = snap.machines.first_mut() {
+            m.cpu_pct = Some(90);
+        }
+        anim.set_targets(&snap.machines);
+        assert!(anim.is_animating());
+        anim.step(f32::NAN);
+        assert!(anim.display("aspen3", "cpu", 0).is_finite());
+        for _ in 0..60 {
+            anim.step(TARGET_FRAME_SECS);
+        }
+        assert!(!anim.is_animating());
+        // Host goes unavailable (telemetry becomes None) -> stale keys are pruned.
+        if let Some(m) = snap.machines.first_mut() {
+            m.cpu_pct = None;
+            m.gpu_pct = None;
+        }
+        anim.set_targets(&snap.machines);
+        assert!(!anim.is_animating());
+        assert!((anim.display("aspen3", "cpu", 0) - 0.0).abs() < f32::EPSILON);
+
+        // 3. Freshness exact boundary & clock-skew checks.
+        assert_eq!(
+            check_freshness(1_000, 1_000 + CONTROL_FRESHNESS_MS),
+            Ok(CONTROL_FRESHNESS_MS)
+        );
+        assert!(check_freshness(1_000, 1_000 + CONTROL_FRESHNESS_MS + 1).is_err());
+        assert_eq!(check_freshness(5_000, 4_000), Ok(0));
     }
 }

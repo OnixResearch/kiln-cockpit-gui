@@ -2227,10 +2227,16 @@ fn exhaustive_sweep_all_views_and_viewports_passes_invariants() -> Result<(), St
 }
 
 #[test]
-fn bombadil_randomized_explorer_multi_seed_600_steps() -> Result<(), String> {
+fn bombadil_randomized_explorer_multi_seed_1100_steps() -> Result<(), String> {
     let tags = WidgetTags::probe();
-    let seeds: [u64; 3] = [0xCAFE_BABE_0001, 0xD1CE_F00D_0002, 0xB0BB_AD11_0003];
-    let steps_per_seed: usize = 200;
+    let seeds: [u64; 5] = [
+        0xCAFE_BABE_0001,
+        0xD1CE_F00D_0002,
+        0xB0BB_AD11_0003,
+        0x5EED_F00D_0004,
+        0xFACE_B00C_0005,
+    ];
+    let steps_per_seed: usize = 220;
     let mut violations = Vec::new();
     let mut total_steps = 0usize;
 
@@ -2496,25 +2502,81 @@ fn bombadil_randomized_explorer_multi_seed_600_steps() -> Result<(), String> {
                     let _ = app.update(Message::RunEgglogOffline);
                 }
                 23 => {
-                    // Apply incremental watch delta batch
+                    // Apply real incremental watch delta batches (claim, machine_scheduling,
+                    // machine_drift, bookmark, 410 resync, out-of-order RV) + gauge tick!
                     let next_rv = app.last_watch_rv.saturating_add(1);
-                    let batch = WatchPollBatch {
-                        head_rv: next_rv,
-                        bookmark_rv: next_rv,
-                        events: vec![WatchEventFrame {
-                            rv: next_rv,
-                            kind: "bookmark".to_owned(),
-                            resource: "system".to_owned(),
-                            key: "head".to_owned(),
-                            payload_json: None,
-                        }],
-                        resync_required: false,
-                    };
                     let ep_gen = app.endpoint_gen;
+                    let batch = match rng.pick(5) {
+                        0 => WatchPollBatch {
+                            head_rv: next_rv,
+                            bookmark_rv: next_rv,
+                            events: vec![WatchEventFrame {
+                                rv: next_rv,
+                                kind: "bookmark".to_owned(),
+                                resource: "bookmark".to_owned(),
+                                key: "bookmark".to_owned(),
+                                payload_json: None,
+                            }],
+                            resync_required: false,
+                        },
+                        1 => WatchPollBatch {
+                            head_rv: next_rv,
+                            bookmark_rv: next_rv,
+                            events: vec![WatchEventFrame {
+                                rv: next_rv,
+                                kind: "added".to_owned(),
+                                resource: "claim".to_owned(),
+                                key: format!("fuzz_claim_{next_rv:054x}"),
+                                payload_json: Some(format!(
+                                    r#"{{"identity":"fuzz_claim_{next_rv:054x}","scope":{{"target":{{"repository":"onixresearch/kiln"}},"path":{{"path":"crates/kiln-fleet"}}}},"holder":{{"tool":"omp","host":"aspen3","session":"fuzz-sess"}},"purpose":"fuzz delta {next_rv}","fence":{next_rv},"expires_ms":1900000000000,"state":"open"}}"#
+                                )),
+                            }],
+                            resync_required: false,
+                        },
+                        2 => WatchPollBatch {
+                            head_rv: next_rv,
+                            bookmark_rv: next_rv,
+                            events: vec![WatchEventFrame {
+                                rv: next_rv,
+                                kind: "modified".to_owned(),
+                                resource: "machine_scheduling".to_owned(),
+                                key: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+                                payload_json: Some(if step.is_multiple_of(2) {
+                                    r#"{"Paused":{"reason":"fuzz maintenance","since_ms":1,"drain_deadline_ms":2}}"#.to_owned()
+                                } else {
+                                    "\"Active\"".to_owned()
+                                }),
+                            }],
+                            resync_required: false,
+                        },
+                        3 => WatchPollBatch {
+                            head_rv: next_rv,
+                            bookmark_rv: next_rv,
+                            events: vec![WatchEventFrame {
+                                rv: next_rv,
+                                kind: "modified".to_owned(),
+                                resource: "machine_drift".to_owned(),
+                                key: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+                                payload_json: Some(
+                                    r#"{"machine":"aspen3-gpu-cluster-node-us-east-01","status":{"conditions":[{"kind":"ready","status":"true","observed_generation":1,"reason":"ok"}]},"drift":{"state":"in_sync"}}"#
+                                        .to_owned(),
+                                ),
+                            }],
+                            resync_required: false,
+                        },
+                        _ => WatchPollBatch {
+                            head_rv: 0,
+                            bookmark_rv: 0,
+                            events: Vec::new(),
+                            resync_required: true,
+                        },
+                    };
                     let _ = app.update(Message::WatchChecked(
                         ep_gen,
                         WatchStepOutcome::Batch(batch),
                     ));
+                    app.loading = false;
+                    app.gauges.step(crate::core::TARGET_FRAME_SECS);
                 }
                 24 => {
                     // Simulate 409 conflict & dismissal
@@ -2591,7 +2653,7 @@ fn bombadil_randomized_explorer_multi_seed_600_steps() -> Result<(), String> {
         }
     }
 
-    assert!(total_steps >= 600);
+    assert!(total_steps >= 1_000);
     if !violations.is_empty() {
         return Err(format_violations_report(&violations));
     }
@@ -4271,6 +4333,149 @@ fn pass1_narrow_800x600_and_lower_half_forms_drawers_pass_invariants() -> Result
             Size::new(800.0, 1400.0),
             &tags,
             &format!("p1-offline editor_cairn_json 800x1400 dark={dark}"),
+        ));
+    }
+
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
+    Ok(())
+}
+
+#[test]
+fn pass5_adversarial_strings_unicode_ansi_offline_and_simultaneous_banners() -> Result<(), String> {
+    let tags = WidgetTags::probe();
+    let mut violations = Vec::new();
+    let all_tabs = [
+        CockpitTab::Machines,
+        CockpitTab::Claims,
+        CockpitTab::Work,
+        CockpitTab::MergeQueue,
+        CockpitTab::Panes,
+        CockpitTab::Cairn,
+        CockpitTab::Editor,
+        CockpitTab::Egglog,
+    ];
+    let check_viewports = [
+        Size::new(800.0, 600.0),
+        Size::new(1100.0, 750.0),
+        Size::new(1440.0, 900.0),
+        Size::new(1920.0, 1080.0),
+    ];
+
+    // 1. Adversarial snapshot: 200-char unbroken repo/change/title/scope strings,
+    //    multi-byte Unicode/CJK/accented text, raw ANSI escapes, plus simultaneous
+    //    error + conflict + confirm + notice banners!
+    let long_repo = format!("onixresearch/{}", "ultra-long-repo-segment-".repeat(8));
+    let long_change = format!("add-{}", "unbroken-cairn-change-identifier-".repeat(6));
+    let long_title = format!(
+        "Übersicht café résumé 日本語テスト \x1b[31mANSI-RED\x1b[0m {}",
+        "W".repeat(180)
+    );
+    let long_reason = format!(
+        "Schlüsselprüfung 制御テスト \x1b[1;33mWARN\x1b[0m {}",
+        "reason_token_".repeat(16)
+    );
+
+    let mut snap = dense_cockpit_snapshot()?;
+    snap.error = Some(format!(
+        "Coordinator degraded: \x1b[31mHTTP 503\x1b[0m upstream timeout on {}",
+        "node-".repeat(30)
+    ));
+    if let Some(m) = snap.machines.first_mut() {
+        m.pause_reason = Some(long_reason.clone());
+        m.drift_detail = Some(format!("rev café/日本語 {}", "a".repeat(120)));
+    }
+    if let Some(c) = snap.claims.first_mut() {
+        c.scope = format!("{long_repo} crates/{}", "path_".repeat(25));
+        c.purpose = long_title.clone();
+    }
+    if let Some(w) = snap.work.first_mut() {
+        w.repository = long_repo.clone();
+        w.title = long_title.clone();
+    }
+    if let Some(chg) = snap.cairn_changes.first_mut() {
+        chg.repository = long_repo.clone();
+        chg.change_id = long_change.clone();
+        chg.summary = long_title.clone();
+    }
+
+    for &tab in &all_tabs {
+        let mut modules = CockpitModuleConfig::default();
+        modules.enable(CockpitTab::Egglog);
+        let (mut app, _) = CockpitApp::new("http://127.0.0.1:8095".to_owned(), modules, tab);
+        let ep_gen = app.endpoint_gen;
+        let _ = app.update(Message::SnapshotLoaded(ep_gen, Box::new(snap.clone())));
+        app.loading = false;
+        app.conflict_banner = Some(ConflictBanner {
+            kind: ConflictKind::CairnCas,
+            title: "CAIRN CAS CONFLICT (409)".to_owned(),
+            detail: long_reason.clone(),
+            current_rv: Some(99_999),
+            current_blake3: Some("a".repeat(64)),
+            holder: Some("alice@onix.dev".to_owned()),
+        });
+        app.pending = Some(PendingMutation::PauseMachine {
+            machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+            pause: true,
+            reason: long_reason.clone(),
+        });
+        app.notice = Some(format!("Notice café 日本語: {}", "x".repeat(160)));
+
+        for &vp in &check_viewports {
+            let ctx = format!(
+                "p5-adversarial tab={} {}x{}",
+                tab.as_str(),
+                vp.width as u32,
+                vp.height as u32
+            );
+            violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+        }
+    }
+
+    // 2. Offline / disconnected -> live recovery transition across all 8 tabs.
+    let mut modules = CockpitModuleConfig::default();
+    modules.enable(CockpitTab::Egglog);
+    let (mut app, _) = CockpitApp::new(
+        "http://127.0.0.1:8095".to_owned(),
+        modules,
+        CockpitTab::Machines,
+    );
+    let ep_gen = app.endpoint_gen;
+    let offline_snap = CockpitSnapshot {
+        dispatch_state: "unreachable".to_owned(),
+        error: Some("GET http://127.0.0.1:8095/v1/snapshot: connection refused".to_owned()),
+        observed_at_ms: 0,
+        head_rv: 0,
+        ..CockpitSnapshot::default()
+    };
+    let _ = app.update(Message::SnapshotLoaded(ep_gen, Box::new(offline_snap)));
+    if app.snapshot.dispatch_state != "unreachable" || app.snapshot.error.is_none() {
+        return Err("offline snapshot did not transition into unreachable error state".to_owned());
+    }
+    for &tab in &all_tabs {
+        let _ = app.update(Message::SelectTab(tab));
+        violations.extend(inspect_app_view(
+            &app,
+            Size::new(900.0, 700.0),
+            &tags,
+            &format!("p5-offline tab={}", tab.as_str()),
+        ));
+    }
+
+    // Recover with live dense snapshot and confirm error clears & gauges animate smoothly.
+    let recovered = dense_cockpit_snapshot()?;
+    let _ = app.update(Message::SnapshotLoaded(ep_gen, Box::new(recovered)));
+    if app.snapshot.error.is_some() || app.snapshot.observed_at_ms == 0 {
+        return Err("recovery snapshot failed to clear offline error state".to_owned());
+    }
+    for &tab in &all_tabs {
+        let _ = app.update(Message::SelectTab(tab));
+        violations.extend(inspect_app_view(
+            &app,
+            Size::new(1100.0, 750.0),
+            &tags,
+            &format!("p5-recovered tab={}", tab.as_str()),
         ));
     }
 

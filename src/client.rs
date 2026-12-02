@@ -24,36 +24,41 @@ use crate::core::{
     LivePolicyView, MergeTrainStatusView, PaneRow, PendingMutation, PrApprovalView,
     ProjectRecordView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch, WorkItemMeta,
     WorkQueueSummary, WorkRow, WorkloadIdentityView, abbreviate_id, api_prefix,
-    build_admit_work_request, build_attempt_prompt_payload, build_cairn_archive_request,
-    build_cairn_artifact_request_cas, build_cairn_create_request, build_cairn_depend_request,
-    build_cairn_detail_subpath, build_cairn_promote_request, build_cairn_validate_request,
-    build_cancel_work_typed, build_compute_scale_payload, build_enroll_project_request_cas,
-    build_force_clear_request, build_machine_windows_subpath, build_merge_train_dequeue_request,
-    build_merge_train_enqueue_payload, build_merge_train_flush_request,
-    build_merge_train_pause_request, build_merge_train_reorder_payload,
-    build_merge_train_resume_request, build_pane_capture_ansi_subpath_for_connection,
-    build_pane_capture_subpath_for_connection, build_pane_control_acquire_request,
-    build_pane_control_release_request, build_pane_control_subpath,
-    build_pane_stream_subpath_for_connection, build_promote_work_fleet_typed,
-    build_remove_project_request_cas, build_renew_session_request,
-    build_reprioritize_work_typed_cas, build_reset_work_budget_typed, build_slurm_cancel_request,
-    build_window_interrupt_request_for_connection, build_window_keys_typed_for_connection,
-    build_window_send_typed_for_connection, build_windows_list_subpath,
-    claim_renew_minutes_for_scope, classify_conflict_response, enrich_work_meta_with_fallbacks,
+    build_admit_work_request, build_attempt_interrupt_request, build_attempt_prompt_request,
+    build_cairn_archive_request, build_cairn_artifact_request_cas, build_cairn_create_request,
+    build_cairn_depend_request, build_cairn_detail_subpath, build_cairn_promote_request,
+    build_cairn_validate_request, build_cancel_work_typed, build_compute_scale_payload,
+    build_decide_pr_approval_request, build_drain_machine_request,
+    build_enroll_project_request_cas, build_force_clear_request, build_machine_windows_subpath,
+    build_merge_train_dequeue_request, build_merge_train_enqueue_payload,
+    build_merge_train_flush_request, build_merge_train_pause_request,
+    build_merge_train_reorder_payload, build_merge_train_resume_request,
+    build_pane_capture_ansi_subpath_for_connection, build_pane_capture_subpath_for_connection,
+    build_pane_control_acquire_request, build_pane_control_release_request,
+    build_pane_control_subpath, build_pane_stream_subpath_for_connection,
+    build_pause_machine_request, build_promote_work_fleet_typed, build_release_claim_request,
+    build_reload_config_payload, build_remediate_apply_payload, build_remove_project_request_cas,
+    build_renew_claim_request, build_renew_session_request, build_reprioritize_work_typed_cas,
+    build_reset_work_budget_typed, build_resume_machine_request, build_revoke_token_request,
+    build_slurm_cancel_request, build_window_interrupt_request_for_connection,
+    build_window_keys_typed_for_connection, build_window_send_typed_for_connection,
+    build_windows_list_subpath, check_claim_mutation_outcome, classify_conflict_response,
+    enrich_work_meta_with_fallbacks, extract_origin, format_http_status_error,
     format_renew_claim_notice, format_renew_session_notice, format_slurm_cairn_dag_launch_notice,
-    format_transport_error_message, pane_meta_key, parse_approvals_json, parse_attempts_json,
-    parse_autoscale_decision_json, parse_bulk_windows_json, parse_cairn_changes_json,
-    parse_cairn_detail_json, parse_cairn_validation_json, parse_claim_meta_json, parse_claims_json,
-    parse_fairness_status_json, parse_hc_connection_profile_json, parse_hc_connections_json,
-    parse_live_policy_json, parse_machines_json, parse_merge_train_status_json,
-    parse_pane_control_state_json, parse_presence_list_json, parse_projects_json,
-    parse_projects_sync_cairns_response_json, parse_reconcile_plan_json,
-    parse_remediation_plan_json, parse_renew_claim_bumped_fence, parse_renew_session_response_json,
-    parse_slurm_cairn_dag_launch_response_json, parse_slurm_job_summary_json,
-    parse_slurm_status_json, parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch,
-    parse_whoami_json, parse_windows_json, parse_windows_meta_json, parse_work_json,
-    parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
+    format_transport_error_message, normalize_base_url, pane_meta_key, parse_approvals_json,
+    parse_attempts_json, parse_autoscale_decision_json, parse_bulk_windows_json,
+    parse_cairn_changes_json, parse_cairn_detail_json, parse_cairn_validation_json,
+    parse_claim_meta_json, parse_claims_json, parse_fairness_status_json,
+    parse_hc_connection_profile_json, parse_hc_connections_json, parse_live_policy_json,
+    parse_machines_json, parse_merge_train_status_json, parse_pane_control_state_json,
+    parse_presence_list_json, parse_projects_json, parse_projects_sync_cairns_response_json,
+    parse_reconcile_plan_json, parse_remediation_plan_json, parse_renew_claim_bumped_fence,
+    parse_renew_session_response_json, parse_slurm_cairn_dag_launch_response_json,
+    parse_slurm_job_summary_json, parse_slurm_status_json, parse_snapshot_json, parse_tokens_json,
+    parse_watch_poll_batch, parse_whoami_json, parse_windows_json, parse_windows_meta_json,
+    parse_work_json, parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
     sanitize_bearer_token, summarize_pane_osc7501, synthetic_all_hc_connections_response,
+    validate_compute_scale_input,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -109,6 +114,12 @@ fn store_etag_for(url: &str, etag: &str) {
     }
 }
 
+fn endpoint_url(base_url: &str, subpath: &str) -> String {
+    let base = normalize_base_url(base_url);
+    let prefix = api_prefix(base);
+    format!("{base}{prefix}{subpath}")
+}
+
 /// Build the full coordinator SSE terminal stream URL for `(machine, pane_id)`,
 /// appending `&connection=<id>` when `connection != "all"`.
 #[must_use]
@@ -127,8 +138,7 @@ pub fn build_pane_stream_url(
         connection,
     )
     .ok()?;
-    let prefix = api_prefix(base_url);
-    Some(format!("{base_url}{prefix}{subpath}"))
+    Some(endpoint_url(base_url, &subpath))
 }
 
 /// Typed mutation error distinguishing HTTP `409 Conflict` from general failures.
@@ -198,10 +208,22 @@ pub fn resolve_default_url() -> String {
     }
 }
 
+fn format_ureq_error(method: &str, url: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            format_http_status_error(method, url, code, &body)
+        }
+        ureq::Error::Transport(transport) => {
+            format_transport_error_message(method, url, &transport.to_string())
+        }
+    }
+}
+
 fn fetch_json(client: &ureq::Agent, url: &str) -> Result<Value, String> {
     let resp = apply_auth(client.get(url))
         .call()
-        .map_err(|err| format_transport_error_message("GET", url, &err.to_string()))?;
+        .map_err(|err| format_ureq_error("GET", url, err))?;
     resp.into_json::<Value>()
         .map_err(|err| format!("decode {url}: {err}"))
 }
@@ -238,10 +260,8 @@ fn fetch_text_conditional(
             Ok(FetchOutcome::NotModified)
         }
         Err(ureq::Error::Status(404, _)) => Err(ConditionalGetError::NotFound),
-        Err(err) => Err(ConditionalGetError::Other(format_transport_error_message(
-            "GET",
-            url,
-            &err.to_string(),
+        Err(err) => Err(ConditionalGetError::Other(format_ureq_error(
+            "GET", url, err,
         ))),
     }
 }
@@ -273,10 +293,8 @@ fn fetch_json_conditional(
             Ok(FetchOutcome::NotModified)
         }
         Err(ureq::Error::Status(404, _)) => Err(ConditionalGetError::NotFound),
-        Err(err) => Err(ConditionalGetError::Other(format_transport_error_message(
-            "GET",
-            url,
-            &err.to_string(),
+        Err(err) => Err(ConditionalGetError::Other(format_ureq_error(
+            "GET", url, err,
         ))),
     }
 }
@@ -286,11 +304,7 @@ fn map_post_status_error(url: &str, code: u16, resp: ureq::Response) -> Mutation
     if let Some(banner) = classify_conflict_response(code, &detail) {
         return MutationError::Conflict(banner);
     }
-    if detail.is_empty() {
-        MutationError::Message(format!("POST {url}: HTTP {code}"))
-    } else {
-        MutationError::Message(format!("POST {url} (HTTP {code}): {detail}"))
-    }
+    MutationError::Message(format_http_status_error("POST", url, code, &detail))
 }
 
 fn post_json_value<T: Serialize>(
@@ -299,11 +313,12 @@ fn post_json_value<T: Serialize>(
     url: &str,
     payload: &T,
 ) -> Result<Value, MutationError> {
+    let origin = extract_origin(base_url);
     match apply_auth(
         client
             .post(url)
             .set("Content-Type", "application/json")
-            .set("Origin", base_url),
+            .set("Origin", &origin),
     )
     .send_json(payload)
     {
@@ -311,11 +326,7 @@ fn post_json_value<T: Serialize>(
             .into_json::<Value>()
             .map_err(|err| MutationError::Message(format!("decode {url}: {err}"))),
         Err(ureq::Error::Status(code, resp)) => Err(map_post_status_error(url, code, resp)),
-        Err(err) => Err(MutationError::Message(format_transport_error_message(
-            "POST",
-            url,
-            &err.to_string(),
-        ))),
+        Err(err) => Err(MutationError::Message(format_ureq_error("POST", url, err))),
     }
 }
 
@@ -325,21 +336,18 @@ fn post_json<T: Serialize>(
     url: &str,
     payload: &T,
 ) -> Result<(), MutationError> {
+    let origin = extract_origin(base_url);
     match apply_auth(
         client
             .post(url)
             .set("Content-Type", "application/json")
-            .set("Origin", base_url),
+            .set("Origin", &origin),
     )
     .send_json(payload)
     {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(code, resp)) => Err(map_post_status_error(url, code, resp)),
-        Err(err) => Err(MutationError::Message(format_transport_error_message(
-            "POST",
-            url,
-            &err.to_string(),
-        ))),
+        Err(err) => Err(MutationError::Message(format_ureq_error("POST", url, err))),
     }
 }
 
@@ -372,8 +380,7 @@ pub fn fetch_hc_connections(
     base_url: &str,
     cache: &mut EtagCache,
 ) -> Result<FetchOutcome<HcConnectionsListResponse>, String> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/hc/connections");
+    let url = endpoint_url(base_url, "/hc/connections");
     let mut req = apply_auth(agent().get(&url));
     if let Some(etag) = cache.get(&url) {
         req = req.set("If-None-Match", etag);
@@ -402,11 +409,7 @@ pub fn fetch_hc_connections(
         Err(ureq::Error::Status(404, _)) => Ok(FetchOutcome::Modified(
             synthetic_all_hc_connections_response(),
         )),
-        Err(err) => Err(format_transport_error_message(
-            "GET",
-            &url,
-            &err.to_string(),
-        )),
+        Err(err) => Err(format_ureq_error("GET", &url, err)),
     }
 }
 
@@ -421,8 +424,7 @@ pub fn register_hc_connection(
     base_url: &str,
     request: &HcConnectionRegisterRequest,
 ) -> Result<HcConnectionProfileDto, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/hc/connections/register");
+    let url = endpoint_url(base_url, "/hc/connections/register");
     let val = post_json_value(agent(), base_url, &url, request)?;
     parse_hc_connection_profile_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected hc connection profile"))
@@ -435,8 +437,7 @@ pub fn remove_hc_connection(
     base_url: &str,
     request: &HcConnectionRemoveRequest,
 ) -> Result<String, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/hc/connections/remove");
+    let url = endpoint_url(base_url, "/hc/connections/remove");
     post_json(agent(), base_url, &url, request)?;
     Ok(format!("Removed hc connection '{}'.", request.id))
 }
@@ -451,9 +452,8 @@ pub fn fetch_windows_for_connection(
     connection: &str,
     cache: &mut EtagCache,
 ) -> Result<FetchOutcome<WindowsBatch>, String> {
-    let prefix = api_prefix(base_url);
     let subpath = build_windows_list_subpath(connection)?;
-    let url = format!("{base_url}{prefix}{subpath}");
+    let url = endpoint_url(base_url, &subpath);
     let mut req = apply_auth(agent().get(&url));
     if let Some(etag) = cache.get(&url) {
         req = req.set("If-None-Match", etag);
@@ -479,11 +479,7 @@ pub fn fetch_windows_for_connection(
             }
             Ok(FetchOutcome::NotModified)
         }
-        Err(err) => Err(format_transport_error_message(
-            "GET",
-            &url,
-            &err.to_string(),
-        )),
+        Err(err) => Err(format_ureq_error("GET", &url, err)),
     }
 }
 
@@ -494,12 +490,12 @@ pub fn fetch_panes_for_connection_fresh(
     connection: &str,
     machines: &[crate::core::MachineRow],
 ) -> Result<(Vec<PaneRow>, BTreeMap<String, HerdrPaneMeta>), String> {
+    let base = normalize_base_url(base_url);
     let mut fresh_cache = EtagCache::new();
-    match fetch_windows_for_connection(base_url, connection, &mut fresh_cache) {
+    match fetch_windows_for_connection(base, connection, &mut fresh_cache) {
         Ok(FetchOutcome::Modified(pair)) => {
             if let Ok(subpath) = build_windows_list_subpath(connection) {
-                let prefix = api_prefix(base_url);
-                let url = format!("{base_url}{prefix}{subpath}");
+                let url = endpoint_url(base, &subpath);
                 if let Some(etag) = fresh_cache.get(&url) {
                     store_etag_for(&url, etag);
                 }
@@ -508,10 +504,10 @@ pub fn fetch_panes_for_connection_fresh(
         }
         Ok(FetchOutcome::NotModified) => Ok((Vec::new(), BTreeMap::new())),
         Err(_) => {
-            let prefix = api_prefix(base_url);
+            let prefix = api_prefix(base);
             Ok(fetch_panes_for_machines(
                 agent(),
-                base_url,
+                base,
                 prefix,
                 machines,
                 connection,
@@ -574,8 +570,7 @@ pub fn send_presence_heartbeat(
     base_url: &str,
     request: &PresenceHeartbeatRequest,
 ) -> Result<PresenceEntryDto, String> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/presence");
+    let url = endpoint_url(base_url, "/presence");
     let val =
         post_json_value(agent(), base_url, &url, request).map_err(MutationError::into_message)?;
     serde_json::from_value::<PresenceEntryDto>(val).map_err(|err| format!("decode {url}: {err}"))
@@ -589,8 +584,7 @@ pub fn fetch_pane_control(
     pane_id: &str,
 ) -> Result<PaneControlStateDto, String> {
     let subpath = build_pane_control_subpath(machine, pane_id)?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}{subpath}");
+    let url = endpoint_url(base_url, &subpath);
     let val = fetch_json(agent(), &url)?;
     parse_pane_control_state_json(&val)
         .ok_or_else(|| format!("decode {url}: unexpected pane control payload"))
@@ -605,8 +599,7 @@ pub fn acquire_pane_control(
     force: bool,
 ) -> Result<PaneControlStateDto, MutationError> {
     let (subpath, req) = build_pane_control_acquire_request(machine, pane_id, ttl_ms, force)?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}{subpath}");
+    let url = endpoint_url(base_url, &subpath);
     let val = post_json_value(agent(), base_url, &url, &req)?;
     parse_pane_control_state_json(&val)
         .ok_or_else(|| MutationError::Message(format!("decode {url}: unexpected pane control")))
@@ -620,8 +613,7 @@ pub fn release_pane_control(
     force: bool,
 ) -> Result<PaneControlStateDto, MutationError> {
     let (subpath, req) = build_pane_control_release_request(machine, pane_id, force)?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}{subpath}");
+    let url = endpoint_url(base_url, &subpath);
     let val = post_json_value(agent(), base_url, &url, &req)?;
     parse_pane_control_state_json(&val)
         .ok_or_else(|| MutationError::Message(format!("decode {url}: unexpected pane control")))
@@ -632,8 +624,7 @@ pub fn renew_session_claims(
     base_url: &str,
     request: &RenewSessionRequest,
 ) -> Result<RenewSessionResponse, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/claims/renew-session");
+    let url = endpoint_url(base_url, "/claims/renew-session");
     let val = post_json_value(agent(), base_url, &url, request)?;
     parse_renew_session_response_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected renew-session payload"))
@@ -647,8 +638,7 @@ pub fn fetch_slurm_status(
     base_url: &str,
     cache: &mut EtagCache,
 ) -> Result<FetchOutcome<Option<SlurmClusterStatusDto>>, String> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/slurm/status");
+    let url = endpoint_url(base_url, "/slurm/status");
     let mut req = apply_auth(agent().get(&url));
     if let Some(etag) = cache.get(&url) {
         req = req.set("If-None-Match", etag);
@@ -673,11 +663,7 @@ pub fn fetch_slurm_status(
             Ok(FetchOutcome::NotModified)
         }
         Err(ureq::Error::Status(404, _)) => Ok(FetchOutcome::Modified(None)),
-        Err(err) => Err(format_transport_error_message(
-            "GET",
-            &url,
-            &err.to_string(),
-        )),
+        Err(err) => Err(format_ureq_error("GET", &url, err)),
     }
 }
 
@@ -694,8 +680,7 @@ pub fn submit_slurm_job(
     base_url: &str,
     request: &SlurmSubmitRequest,
 ) -> Result<SlurmJobSummaryDto, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/slurm/submit");
+    let url = endpoint_url(base_url, "/slurm/submit");
     let val = post_json_value(agent(), base_url, &url, request)?;
     parse_slurm_job_summary_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected slurm job payload"))
@@ -709,8 +694,7 @@ pub fn cancel_slurm_job(
     request: &SlurmCancelRequest,
 ) -> Result<String, MutationError> {
     let (subpath, validated_req) = build_slurm_cancel_request(id, request.reason.as_deref())?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}{subpath}");
+    let url = endpoint_url(base_url, &subpath);
     post_json(agent(), base_url, &url, &validated_req)?;
     Ok(format!("Cancelled Slurm job {}.", abbreviate_id(id, 12)))
 }
@@ -720,8 +704,7 @@ pub fn sync_project_cairns(
     base_url: &str,
     request: &ProjectsSyncCairnsRequest,
 ) -> Result<ProjectsSyncCairnsResponse, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/projects/sync-cairns");
+    let url = endpoint_url(base_url, "/projects/sync-cairns");
     let val = post_json_value(agent(), base_url, &url, request)?;
     parse_projects_sync_cairns_response_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected sync-cairns payload"))
@@ -734,8 +717,7 @@ pub fn launch_slurm_cairn_dag(
     base_url: &str,
     request: &SlurmCairnDagLaunchRequest,
 ) -> Result<SlurmCairnDagLaunchResponse, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/slurm/cairn-dag/launch");
+    let url = endpoint_url(base_url, "/slurm/cairn-dag/launch");
     let val = post_json_value(agent(), base_url, &url, request)?;
     parse_slurm_cairn_dag_launch_response_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected slurm cairn-dag payload"))
@@ -759,11 +741,10 @@ pub fn fetch_work_scoped(
     mine_only: bool,
 ) -> Result<FetchOutcome<WorkScopeBatch>, String> {
     let client = agent();
-    let prefix = api_prefix(base_url);
     let url = if mine_only {
-        format!("{base_url}{prefix}/work?mine=true")
+        endpoint_url(base_url, "/work?mine=true")
     } else {
-        format!("{base_url}{prefix}/work")
+        endpoint_url(base_url, "/work")
     };
     let val = fetch_json(client, &url)?;
     let work = parse_work_json(&val);
@@ -787,8 +768,7 @@ fn dispatch_state_from_value(val: Option<&Value>) -> Option<String> {
 
 /// Fetch read-only `GET /v1/reconcile/plan` (or `/api/fleet/reconcile/plan`).
 pub fn fetch_reconcile_plan(base_url: &str) -> Result<ReconcilePlanSummary, String> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/reconcile/plan");
+    let url = endpoint_url(base_url, "/reconcile/plan");
     let val = fetch_json(agent(), &url)?;
     parse_reconcile_plan_json(&val)
         .ok_or_else(|| format!("decode {url}: unexpected reconcile plan payload"))
@@ -799,8 +779,7 @@ pub fn fetch_remediation_plan(
     base_url: &str,
     payload: Value,
 ) -> Result<RemediationPreview, String> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/remediate/plan");
+    let url = endpoint_url(base_url, "/remediate/plan");
     let val =
         post_json_value(agent(), base_url, &url, &payload).map_err(MutationError::into_message)?;
     parse_remediation_plan_json(&val)
@@ -812,8 +791,7 @@ pub fn fetch_compute_scale_plan(
     base_url: &str,
     payload: Value,
 ) -> Result<AutoscaleDecisionView, String> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/compute/scale/plan");
+    let url = endpoint_url(base_url, "/compute/scale/plan");
     let val =
         post_json_value(agent(), base_url, &url, &payload).map_err(MutationError::into_message)?;
     parse_autoscale_decision_json(&val)
@@ -887,8 +865,7 @@ fn fetch_cairn_changes_conditional(
 /// Kept off the periodic poll loop because archived payloads can exceed 1 MB / 1s
 /// whereas active-only `/cairn/changes` stays ~87 KB / ~25ms.
 pub fn fetch_archived_cairn_changes(base_url: &str) -> Result<Vec<CairnChangeSummaryView>, String> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/cairn/changes?include_archived=true");
+    let url = endpoint_url(base_url, "/cairn/changes?include_archived=true");
     let val = fetch_json(agent(), &url)?;
     let all = parse_cairn_changes_json(&val);
     Ok(all
@@ -905,8 +882,7 @@ pub fn fetch_cairn_detail(
     archived: bool,
 ) -> Result<CairnChangeDetailView, String> {
     let subpath = build_cairn_detail_subpath(repository, change_id, archived)?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}{subpath}");
+    let url = endpoint_url(base_url, &subpath);
     let val = fetch_json(agent(), &url)?;
     parse_cairn_detail_json(&val)
         .ok_or_else(|| format!("decode {url}: unexpected Cairn detail payload"))
@@ -916,8 +892,7 @@ pub fn fetch_cairn_detail(
 /// surfacing `410 Gone` (and `400` stale/ahead cursor) as `WatchPollBatch { resync_required: true, .. }`.
 pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchPollBatch, String> {
     let client = agent();
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/watch?since={since_rv}");
+    let url = endpoint_url(base_url, &format!("/watch?since={since_rv}"));
     match apply_auth(client.get(&url)).call() {
         Ok(resp) => {
             let body = resp
@@ -935,11 +910,7 @@ pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchPollBatch, Strin
                 resync_required: true,
             }))
         }
-        Err(err) => Err(format_transport_error_message(
-            "GET",
-            &url,
-            &err.to_string(),
-        )),
+        Err(err) => Err(format_ureq_error("GET", &url, err)),
     }
 }
 
@@ -1127,17 +1098,18 @@ pub fn fetch_snapshot_cached_for_connection(
     prev: Option<&CockpitSnapshot>,
     connection: &str,
 ) -> FetchOutcome<CockpitSnapshot> {
+    let base = normalize_base_url(base_url);
     let client = agent();
-    let prefix = api_prefix(base_url);
+    let prefix = api_prefix(base);
     let now_ms = unix_now_ms();
-    let snap_url = format!("{base_url}{prefix}/snapshot");
+    let snap_url = format!("{base}{prefix}/snapshot");
 
     match fetch_text_conditional(client, &snap_url) {
         Ok(FetchOutcome::NotModified) => {
             let Some(prev_snap) = prev else {
                 // No previous snapshot in memory; clear cache and force a fresh read.
                 clear_etag_cache();
-                return FetchOutcome::Modified(fetch_snapshot_for_connection(base_url, connection));
+                return FetchOutcome::Modified(fetch_snapshot_for_connection(base, connection));
             };
             let mut next = prev_snap.clone();
             next.observed_at_ms = now_ms;
@@ -1145,14 +1117,14 @@ pub fn fetch_snapshot_cached_for_connection(
             let mut changed = false;
 
             if let FetchOutcome::Modified((panes, pane_meta)) =
-                fetch_windows(client, base_url, prefix, &next.machines, connection)
+                fetch_windows(client, base, prefix, &next.machines, connection)
                 && (next.panes != panes || next.pane_meta != pane_meta)
             {
                 next.panes = panes;
                 next.pane_meta = pane_meta;
                 changed = true;
             }
-            if let Some(FetchOutcome::Modified(hc_list)) = fetch_hc_connections_global(base_url)
+            if let Some(FetchOutcome::Modified(hc_list)) = fetch_hc_connections_global(base)
                 && (next.hc_connections != hc_list.connections
                     || next.hc_connections_rv != hc_list.rv)
             {
@@ -1161,45 +1133,45 @@ pub fn fetch_snapshot_cached_for_connection(
                 changed = true;
             }
             if let Some(FetchOutcome::Modified(projects)) =
-                fetch_projects_conditional(client, base_url, prefix)
+                fetch_projects_conditional(client, base, prefix)
                 && next.projects != projects
             {
                 next.projects = projects;
                 changed = true;
             }
             if let Some(FetchOutcome::Modified(cairn_changes)) =
-                fetch_cairn_changes_conditional(client, base_url, prefix)
+                fetch_cairn_changes_conditional(client, base, prefix)
                 && next.cairn_changes != cairn_changes
             {
                 next.cairn_changes = cairn_changes;
                 changed = true;
             }
-            if let Some(whoami) = fetch_whoami_with_client(client, base_url, prefix)
+            if let Some(whoami) = fetch_whoami_with_client(client, base, prefix)
                 && next.whoami.as_ref() != Some(&whoami)
             {
                 next.whoami = Some(whoami);
                 changed = true;
             }
-            if let Some(fairness) = fetch_fairness(client, base_url, prefix)
+            if let Some(fairness) = fetch_fairness(client, base, prefix)
                 && next.fairness.as_ref() != Some(&fairness)
             {
                 next.fairness = Some(fairness);
                 changed = true;
             }
-            if let Some(presence) = fetch_presence(client, base_url, prefix)
+            if let Some(presence) = fetch_presence(client, base, prefix)
                 && next.presence != presence
             {
                 next.presence = presence;
                 changed = true;
             }
-            if let Some(FetchOutcome::Modified(slurm_status)) = fetch_slurm_status_global(base_url)
+            if let Some(FetchOutcome::Modified(slurm_status)) = fetch_slurm_status_global(base)
                 && next.slurm_status != slurm_status
             {
                 next.slurm_status = slurm_status;
                 changed = true;
             }
             if let Some(FetchOutcome::Modified(merge_train)) =
-                fetch_merge_train_status_conditional(client, base_url, prefix)
+                fetch_merge_train_status_conditional(client, base, prefix)
                 && next.merge_train.as_ref() != Some(&merge_train)
             {
                 next.merge_train = Some(merge_train);
@@ -1214,7 +1186,7 @@ pub fn fetch_snapshot_cached_for_connection(
         }
         Ok(FetchOutcome::Modified(raw)) => {
             if let Some(mut snap) = parse_snapshot_json(&raw, now_ms) {
-                let dispatch_val = fetch_dispatch_status(client, base_url, prefix);
+                let dispatch_val = fetch_dispatch_status(client, base, prefix);
                 if let Some(dispatch) = dispatch_state_from_value(dispatch_val.as_ref()) {
                     snap.dispatch_state = dispatch;
                 }
@@ -1224,7 +1196,7 @@ pub fn fetch_snapshot_cached_for_connection(
                     None,
                     dispatch_val.as_ref(),
                 );
-                match fetch_windows(client, base_url, prefix, &snap.machines, connection) {
+                match fetch_windows(client, base, prefix, &snap.machines, connection) {
                     FetchOutcome::Modified((panes, pane_meta)) => {
                         snap.panes = panes;
                         snap.pane_meta = pane_meta;
@@ -1236,7 +1208,7 @@ pub fn fetch_snapshot_cached_for_connection(
                         }
                     }
                 }
-                match fetch_hc_connections_global(base_url) {
+                match fetch_hc_connections_global(base) {
                     Some(FetchOutcome::Modified(hc_list)) => {
                         snap.hc_connections = hc_list.connections;
                         snap.hc_connections_rv = hc_list.rv;
@@ -1257,24 +1229,24 @@ pub fn fetch_snapshot_cached_for_connection(
                         }
                     }
                 }
-                snap.reconcile_plan = fetch_reconcile_plan(base_url)
+                snap.reconcile_plan = fetch_reconcile_plan(base)
                     .ok()
                     .or_else(|| prev.and_then(|s| s.reconcile_plan.clone()));
-                if let Some(tokens) = fetch_tokens(client, base_url, prefix) {
+                if let Some(tokens) = fetch_tokens(client, base, prefix) {
                     snap.tokens = tokens;
                 } else if snap.tokens.is_empty()
                     && let Some(prev_snap) = prev
                 {
                     snap.tokens = prev_snap.tokens.clone();
                 }
-                if let Some(approvals) = fetch_approvals(client, base_url, prefix) {
+                if let Some(approvals) = fetch_approvals(client, base, prefix) {
                     snap.approvals = approvals;
                 } else if snap.approvals.is_empty()
                     && let Some(prev_snap) = prev
                 {
                     snap.approvals = prev_snap.approvals.clone();
                 }
-                match fetch_merge_train_status_conditional(client, base_url, prefix) {
+                match fetch_merge_train_status_conditional(client, base, prefix) {
                     Some(FetchOutcome::Modified(merge_train)) => {
                         snap.merge_train = Some(merge_train);
                     }
@@ -1283,9 +1255,9 @@ pub fn fetch_snapshot_cached_for_connection(
                     }
                     Some(FetchOutcome::NotModified) | None => {}
                 }
-                snap.workload_identity = fetch_workload_identity(client, base_url)
+                snap.workload_identity = fetch_workload_identity(client, base)
                     .or_else(|| prev.and_then(|s| s.workload_identity.clone()));
-                match fetch_projects_conditional(client, base_url, prefix) {
+                match fetch_projects_conditional(client, base, prefix) {
                     Some(FetchOutcome::Modified(projects)) => snap.projects = projects,
                     Some(FetchOutcome::NotModified) | None => {
                         if snap.projects.is_empty()
@@ -1295,7 +1267,7 @@ pub fn fetch_snapshot_cached_for_connection(
                         }
                     }
                 }
-                match fetch_cairn_changes_conditional(client, base_url, prefix) {
+                match fetch_cairn_changes_conditional(client, base, prefix) {
                     Some(FetchOutcome::Modified(cairn_changes)) => {
                         snap.cairn_changes = cairn_changes;
                     }
@@ -1307,13 +1279,13 @@ pub fn fetch_snapshot_cached_for_connection(
                         }
                     }
                 }
-                snap.whoami = fetch_whoami_with_client(client, base_url, prefix)
+                snap.whoami = fetch_whoami_with_client(client, base, prefix)
                     .or_else(|| prev.and_then(|s| s.whoami.clone()));
-                snap.fairness = fetch_fairness(client, base_url, prefix)
+                snap.fairness = fetch_fairness(client, base, prefix)
                     .or_else(|| prev.and_then(|s| s.fairness.clone()));
-                snap.presence = fetch_presence(client, base_url, prefix)
+                snap.presence = fetch_presence(client, base, prefix)
                     .unwrap_or_else(|| prev.map(|s| s.presence.clone()).unwrap_or_default());
-                match fetch_slurm_status_global(base_url) {
+                match fetch_slurm_status_global(base) {
                     Some(FetchOutcome::Modified(slurm_status)) => snap.slurm_status = slurm_status,
                     Some(FetchOutcome::NotModified) => {
                         if let Some(prev_snap) = prev {
@@ -1329,12 +1301,12 @@ pub fn fetch_snapshot_cached_for_connection(
                 FetchOutcome::Modified(snap)
             } else {
                 FetchOutcome::Modified(fetch_legacy_snapshot(
-                    client, base_url, prefix, now_ms, prev, connection,
+                    client, base, prefix, now_ms, prev, connection,
                 ))
             }
         }
         Err(ConditionalGetError::NotFound) => FetchOutcome::Modified(fetch_legacy_snapshot(
-            client, base_url, prefix, now_ms, prev, connection,
+            client, base, prefix, now_ms, prev, connection,
         )),
         Err(ConditionalGetError::Other(err)) => FetchOutcome::Modified(CockpitSnapshot {
             dispatch_state: "unreachable".to_owned(),
@@ -1359,13 +1331,14 @@ pub fn fetch_snapshot(base_url: &str) -> CockpitSnapshot {
     fetch_snapshot_for_connection(base_url, HC_ALL_CONNECTION_ID)
 }
 
-/// Probe the live `/api/events` SSE stream on `base_url` and return `Ok(true)`
+/// Probe the live `/api/events` SSE stream on `base_url` and return `Ok(event_name)`
 /// once one live SSE event frame arrives (used by the SSE push listener).
 pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
-    let url = format!("{base_url}/api/events");
+    let base = normalize_base_url(base_url);
+    let url = format!("{base}/api/events");
     let resp = apply_auth(sse_agent().get(&url).set("Accept", "text/event-stream"))
         .call()
-        .map_err(|err| format_transport_error_message("SSE", &url, &err.to_string()))?;
+        .map_err(|err| format_ureq_error("SSE", &url, err))?;
     let mut reader = BufReader::new(resp.into_reader());
     let mut line = String::new();
     let mut event_name = "message".to_owned();
@@ -1388,22 +1361,17 @@ pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
 }
 
 pub fn pause_machine(base_url: &str, machine: &str, reason: &str) -> Result<String, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/machines/{machine}/pause");
-    post_json(
-        agent(),
-        base_url,
-        &url,
-        &serde_json::json!({ "reason": reason }),
-    )?;
-    Ok(format!("Paused host {machine}."))
+    let (subpath, payload) = build_pause_machine_request(machine, reason)?;
+    let url = endpoint_url(base_url, &subpath);
+    post_json(agent(), base_url, &url, &payload)?;
+    Ok(format!("Paused host {}.", machine.trim()))
 }
 
 pub fn resume_machine(base_url: &str, machine: &str) -> Result<String, MutationError> {
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/machines/{machine}/resume");
-    post_json(agent(), base_url, &url, &serde_json::json!({}))?;
-    Ok(format!("Resumed host {machine}."))
+    let (subpath, payload) = build_resume_machine_request(machine)?;
+    let url = endpoint_url(base_url, &subpath);
+    post_json(agent(), base_url, &url, &payload)?;
+    Ok(format!("Resumed host {}.", machine.trim()))
 }
 
 pub fn force_clear_finalizer(
@@ -1413,8 +1381,7 @@ pub fn force_clear_finalizer(
     reason: &str,
 ) -> Result<String, MutationError> {
     let (subpath, payload) = build_force_clear_request(attempt_id, key, reason)?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}{subpath}");
+    let url = endpoint_url(base_url, &subpath);
     post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
         "Force-cleared finalizer '{key}' on attempt {attempt_id}."
@@ -1424,8 +1391,7 @@ pub fn force_clear_finalizer(
 /// Trigger `POST /v1/merge-train/flush` to force-plan the next speculative batch.
 pub fn flush_merge_train(base_url: &str, actor: Option<&str>) -> Result<String, MutationError> {
     let req = build_merge_train_flush_request(actor);
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/merge-train/flush");
+    let url = endpoint_url(base_url, "/merge-train/flush");
     post_json(agent(), base_url, &url, &req)?;
     Ok("Flushed merge train batch.".to_owned())
 }
@@ -1438,8 +1404,7 @@ pub fn reorder_merge_train(
     actor: Option<&str>,
 ) -> Result<String, MutationError> {
     let payload = build_merge_train_reorder_payload(pr_number, new_position, actor)?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/merge-train/reorder");
+    let url = endpoint_url(base_url, "/merge-train/reorder");
     post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
         "Moved PR #{pr_number} to merge queue position #{new_position}."
@@ -1473,8 +1438,7 @@ pub fn enqueue_merge_train(
         touched_paths,
         actor,
     )?;
-    let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/merge-train/enqueue");
+    let url = endpoint_url(base_url, "/merge-train/enqueue");
     post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
         "Enqueued PR #{pr_number} ({repository} -> {target_branch}) onto merge train."
@@ -1511,30 +1475,31 @@ pub fn execute_mutation_for_connection(
     mutation: &PendingMutation,
     connection: &str,
 ) -> Result<MutationOutcome, MutationError> {
+    let base = normalize_base_url(base_url);
     let client = agent();
-    let prefix = api_prefix(base_url);
+    let prefix = api_prefix(base);
     let (subpath, payload, label) = match mutation {
-        PendingMutation::DrainMachine { machine, draining } => (
-            format!("/machines/{machine}/drain"),
-            serde_json::json!({
-                "draining": draining,
-                "reason": "kiln-cockpit-gui operator action"
-            }),
-            if *draining {
-                format!("Drained host {machine}.")
-            } else {
-                format!("Undrained host {machine}.")
-            },
-        ),
+        PendingMutation::DrainMachine { machine, draining } => {
+            let (path, body) = build_drain_machine_request(machine, *draining)?;
+            (
+                path,
+                body,
+                if *draining {
+                    format!("Drained host {}.", machine.trim())
+                } else {
+                    format!("Undrained host {}.", machine.trim())
+                },
+            )
+        }
         PendingMutation::PauseMachine {
             machine,
             pause,
             reason,
         } => {
             let msg = if *pause {
-                pause_machine(base_url, machine, reason)?
+                pause_machine(base, machine, reason)?
             } else {
-                resume_machine(base_url, machine)?
+                resume_machine(base, machine)?
             };
             return Ok(MutationOutcome::text(msg));
         }
@@ -1556,17 +1521,10 @@ pub fn execute_mutation_for_connection(
             fence,
             scope,
         } => {
-            let renew_minutes = claim_renew_minutes_for_scope(scope);
-            let url = format!("{base_url}{prefix}/claims/{identity}/renew");
-            let val = post_json_value(
-                client,
-                base_url,
-                &url,
-                &serde_json::json!({
-                    "fence": fence,
-                    "lease_minutes": renew_minutes
-                }),
-            )?;
+            let (path, body, renew_minutes) = build_renew_claim_request(identity, *fence, scope)?;
+            let url = format!("{base}{prefix}{path}");
+            let val = post_json_value(client, base, &url, &body)?;
+            check_claim_mutation_outcome("renewed", &val)?;
             let bumped = parse_renew_claim_bumped_fence(&val);
             return Ok(MutationOutcome::text(format_renew_claim_notice(
                 scope,
@@ -1579,20 +1537,19 @@ pub fn execute_mutation_for_connection(
             identity,
             fence,
             scope,
-        } => (
-            format!("/claims/{identity}/release"),
-            serde_json::json!({
-                "fence": fence,
-                "note": "released from kiln-cockpit-gui"
-            }),
-            format!("Released claim {scope}."),
-        ),
+        } => {
+            let (path, body) = build_release_claim_request(identity, *fence)?;
+            let url = format!("{base}{prefix}{path}");
+            let val = post_json_value(client, base, &url, &body)?;
+            check_claim_mutation_outcome("released", &val)?;
+            return Ok(MutationOutcome::text(format!("Released claim {scope}.")));
+        }
         PendingMutation::ForceClearFinalizer {
             attempt_id,
             key,
             reason,
         } => {
-            let msg = force_clear_finalizer(base_url, attempt_id, key, reason)?;
+            let msg = force_clear_finalizer(base, attempt_id, key, reason)?;
             return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::PromptAttempt {
@@ -1600,49 +1557,42 @@ pub fn execute_mutation_for_connection(
             agent_name,
             message,
         } => {
-            let prompt_body = build_attempt_prompt_payload(message)?;
-            (
-                format!("/attempts/{attempt_id}/prompt"),
-                prompt_body,
-                format!("Sent prompt to {agent_name}."),
-            )
+            let (path, prompt_body) = build_attempt_prompt_request(attempt_id, message)?;
+            (path, prompt_body, format!("Sent prompt to {agent_name}."))
         }
         PendingMutation::InterruptAttempt {
             attempt_id,
             agent_name,
-        } => (
-            format!("/attempts/{attempt_id}/interrupt"),
-            serde_json::json!({
-                "reason": "kiln-cockpit-gui operator interrupt"
-            }),
-            format!("Interrupted agent {agent_name}."),
-        ),
-        PendingMutation::RevokeToken { token_id } => (
-            format!("/tokens/{token_id}/revoke"),
-            serde_json::json!({}),
-            format!("Revoked API token {token_id}."),
-        ),
+        } => {
+            let (path, body) = build_attempt_interrupt_request(attempt_id)?;
+            (path, body, format!("Interrupted agent {agent_name}."))
+        }
+        PendingMutation::RevokeToken { token_id } => {
+            let (path, body) = build_revoke_token_request(token_id)?;
+            (
+                path,
+                body,
+                format!("Revoked API token {}.", token_id.trim()),
+            )
+        }
         PendingMutation::DecidePrApproval {
             approval_id,
             expected_candidate_id,
             approve,
             reason,
         } => {
-            let mut body = serde_json::json!({
-                "expected_candidate_id": expected_candidate_id,
-                "approve": approve,
-            });
-            if let Some(trimmed) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                && let Some(map) = body.as_object_mut()
-            {
-                map.insert("reason".to_owned(), Value::String(trimmed.to_owned()));
-            }
+            let (path, body) = build_decide_pr_approval_request(
+                approval_id,
+                expected_candidate_id,
+                *approve,
+                reason.as_deref(),
+            )?;
             let label = if *approve {
-                format!("Approved PR gate {approval_id}.")
+                format!("Approved PR gate {}.", approval_id.trim())
             } else {
-                format!("Rejected PR gate {approval_id}.")
+                format!("Rejected PR gate {}.", approval_id.trim())
             };
-            (format!("/approvals/{approval_id}/approve"), body, label)
+            (path, body, label)
         }
         PendingMutation::ReloadConfig {
             machine_slot,
@@ -1650,24 +1600,14 @@ pub fn execute_mutation_for_connection(
             auto_remediate,
             reload_from_disk,
         } => {
-            let mut body = serde_json::Map::new();
-            if *reload_from_disk {
-                body.insert("reload_from_disk".to_owned(), Value::Bool(true));
-            }
-            if let Some((machine, max_slots)) = machine_slot {
-                body.insert(
-                    "machine_slots".to_owned(),
-                    serde_json::json!([{ "machine": machine, "max_slots": max_slots }]),
-                );
-            }
-            if let Some(enabled) = autonomous_reconcile {
-                body.insert("autonomous_reconcile".to_owned(), Value::Bool(*enabled));
-            }
-            if let Some(enabled) = auto_remediate {
-                body.insert("auto_remediate".to_owned(), Value::Bool(*enabled));
-            }
-            let url = format!("{base_url}{prefix}/config/reload");
-            let val = post_json_value(client, base_url, &url, &Value::Object(body))?;
+            let body = build_reload_config_payload(
+                machine_slot.as_ref(),
+                *autonomous_reconcile,
+                *auto_remediate,
+                *reload_from_disk,
+            )?;
+            let url = format!("{base}{prefix}/config/reload");
+            let val = post_json_value(client, base, &url, &body)?;
             let live_policy = parse_live_policy_json(&val);
             let message = match &live_policy {
                 Some(policy) => format!(
@@ -1692,23 +1632,16 @@ pub fn execute_mutation_for_connection(
             gate_name,
             error_summary,
         } => {
-            let source = if gate_name.trim().is_empty() {
-                serde_json::json!({ "kind": "nix_eval" })
-            } else {
-                serde_json::json!({ "kind": "check_gate", "gate_name": gate_name.trim() })
-            };
-            let payload = serde_json::json!({
-                "report": {
-                    "repository": repository,
-                    "branch": branch,
-                    "revision": revision,
-                    "candidate_id": candidate_id,
-                    "source": source,
-                    "error_summary": error_summary,
-                }
-            });
-            let url = format!("{base_url}{prefix}/remediate/apply");
-            let val = post_json_value(client, base_url, &url, &payload)?;
+            let payload = build_remediate_apply_payload(
+                repository,
+                branch,
+                revision,
+                candidate_id,
+                gate_name,
+                error_summary,
+            )?;
+            let url = format!("{base}{prefix}/remediate/apply");
+            let val = post_json_value(client, base, &url, &payload)?;
             let enqueued = val
                 .get("enqueued")
                 .and_then(Value::as_bool)
@@ -1739,7 +1672,7 @@ pub fn execute_mutation_for_connection(
             idle_workers,
             pressure_permille,
         } => {
-            let payload = build_compute_scale_payload(&ComputeScaleInput {
+            let input = ComputeScaleInput {
                 pool_id,
                 provider,
                 min_workers: *min_workers,
@@ -1748,9 +1681,11 @@ pub fn execute_mutation_for_connection(
                 active_workers: *active_workers,
                 idle_workers: *idle_workers,
                 pressure_permille: *pressure_permille,
-            });
-            let url = format!("{base_url}{prefix}/compute/scale/apply");
-            let val = post_json_value(client, base_url, &url, &payload)?;
+            };
+            validate_compute_scale_input(&input)?;
+            let payload = build_compute_scale_payload(&input);
+            let url = format!("{base}{prefix}/compute/scale/apply");
+            let val = post_json_value(client, base, &url, &payload)?;
             let autoscale_decision = parse_autoscale_decision_json(&val);
             let applied = val
                 .pointer("/report/applied")
@@ -1799,13 +1734,13 @@ pub fn execute_mutation_for_connection(
                     .filter(|s| !s.is_empty())
                     .or(Some("paused from kiln-cockpit-gui"));
                 let req = build_merge_train_pause_request(actor.as_deref(), effective_reason);
-                let url = format!("{base_url}{prefix}/merge-train/pause");
-                post_json(client, base_url, &url, &req)?;
+                let url = format!("{base}{prefix}/merge-train/pause");
+                post_json(client, base, &url, &req)?;
                 return Ok(MutationOutcome::text("Merge train paused.".to_owned()));
             }
             let req = build_merge_train_resume_request(actor.as_deref());
-            let url = format!("{base_url}{prefix}/merge-train/resume");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/merge-train/resume");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text("Merge train resumed.".to_owned()));
         }
         PendingMutation::MergeTrainDequeue {
@@ -1819,14 +1754,14 @@ pub fn execute_mutation_for_connection(
                 actor.as_deref(),
                 Some(reason.as_str()),
             );
-            let url = format!("{base_url}{prefix}/merge-train/dequeue");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/merge-train/dequeue");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Dequeued PR #{pr_number} from merge train."
             )));
         }
         PendingMutation::MergeTrainFlush { actor } => {
-            let msg = flush_merge_train(base_url, actor.as_deref())?;
+            let msg = flush_merge_train(base, actor.as_deref())?;
             return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::MergeTrainReorder {
@@ -1834,7 +1769,7 @@ pub fn execute_mutation_for_connection(
             new_position,
             actor,
         } => {
-            let msg = reorder_merge_train(base_url, *pr_number, *new_position, actor.as_deref())?;
+            let msg = reorder_merge_train(base, *pr_number, *new_position, actor.as_deref())?;
             return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::MergeTrainEnqueue {
@@ -1850,7 +1785,7 @@ pub fn execute_mutation_for_connection(
             actor,
         } => {
             let msg = enqueue_merge_train(
-                base_url,
+                base,
                 *pr_number,
                 repository,
                 target_branch,
@@ -1882,8 +1817,8 @@ pub fn execute_mutation_for_connection(
                 *interactive,
                 *budget_attempts,
             )?;
-            let url = format!("{base_url}{prefix}/work/admit");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/work/admit");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Admitted work '{title}' on {repository} (P{priority})."
             )));
@@ -1895,8 +1830,8 @@ pub fn execute_mutation_for_connection(
             expected_rv,
         } => {
             let (path, req) = build_reprioritize_work_typed_cas(work_id, *priority, *expected_rv)?;
-            let url = format!("{base_url}{prefix}{path}");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}{path}");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Reprioritized '{title}' to P{priority}."
             )));
@@ -1907,8 +1842,8 @@ pub fn execute_mutation_for_connection(
             add_attempts,
         } => {
             let (path, req) = build_reset_work_budget_typed(work_id, *add_attempts)?;
-            let url = format!("{base_url}{prefix}{path}");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}{path}");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Added +{add_attempts} attempts to '{title}' budget."
             )));
@@ -1919,8 +1854,8 @@ pub fn execute_mutation_for_connection(
             interactive,
         } => {
             let (path, req) = build_promote_work_fleet_typed(work_id, *interactive)?;
-            let url = format!("{base_url}{prefix}{path}");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}{path}");
+            post_json(client, base, &url, &req)?;
             let label = if *interactive {
                 format!("Promoted '{title}' to Fleet interactive dispatch.")
             } else {
@@ -1934,8 +1869,8 @@ pub fn execute_mutation_for_connection(
             reason,
         } => {
             let (path, req) = build_cancel_work_typed(work_id, reason)?;
-            let url = format!("{base_url}{prefix}{path}");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}{path}");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!("Cancelled work '{title}'.")));
         }
         PendingMutation::SendWindowText {
@@ -1945,8 +1880,8 @@ pub fn execute_mutation_for_connection(
         } => {
             let (path, req) =
                 build_window_send_typed_for_connection(machine, pane_id, text, connection)?;
-            let url = format!("{base_url}{prefix}{path}");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}{path}");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Sent text to {machine}:{pane_id}."
             )));
@@ -1958,8 +1893,8 @@ pub fn execute_mutation_for_connection(
         } => {
             let (path, req) =
                 build_window_keys_typed_for_connection(machine, pane_id, keys, connection)?;
-            let url = format!("{base_url}{prefix}{path}");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}{path}");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Sent keys [{}] to {machine}:{pane_id}.",
                 keys.join(" ")
@@ -1984,8 +1919,8 @@ pub fn execute_mutation_for_connection(
                 mode,
                 *expected_rv,
             )?;
-            let url = format!("{base_url}{prefix}/projects/enroll");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/projects/enroll");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Enrolled project '{project}' ({repository}, {mode})."
             )));
@@ -1997,8 +1932,8 @@ pub fn execute_mutation_for_connection(
         } => {
             let req =
                 build_remove_project_request_cas(repository, *cancel_queued_work, *expected_rv)?;
-            let url = format!("{base_url}{prefix}/projects/remove");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/projects/remove");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Removed dynamic project '{repository}'."
             )));
@@ -2011,8 +1946,8 @@ pub fn execute_mutation_for_connection(
         } => {
             let req =
                 build_cairn_create_request(repository, change_id, request, domain.as_deref())?;
-            let url = format!("{base_url}{prefix}/cairn/create");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/cairn/create");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Scaffolded Cairn change '{change_id}' on {repository}."
             )));
@@ -2031,8 +1966,8 @@ pub fn execute_mutation_for_connection(
                 content,
                 expected_blake3.clone(),
             )?;
-            let url = format!("{base_url}{prefix}/cairn/artifact");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/cairn/artifact");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Saved Cairn '{artifact}.md' on {repository} ({change_id})."
             )));
@@ -2042,8 +1977,8 @@ pub fn execute_mutation_for_connection(
             change_id,
         } => {
             let req = build_cairn_validate_request(repository, change_id)?;
-            let url = format!("{base_url}{prefix}/cairn/validate");
-            let val = post_json_value(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/cairn/validate");
+            let val = post_json_value(client, base, &url, &req)?;
             let validation = parse_cairn_validation_json(&val);
             let message = match &validation {
                 Some(res) if res.passed => format!(
@@ -2070,8 +2005,8 @@ pub fn execute_mutation_for_connection(
             action,
         } => {
             let req = build_cairn_depend_request(repository, change_id, dependency, action)?;
-            let url = format!("{base_url}{prefix}/cairn/depend");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/cairn/depend");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "{} dependency '{dependency}' on {repository} ({change_id}).",
                 if action == "add" { "Added" } else { "Removed" }
@@ -2093,8 +2028,8 @@ pub fn execute_mutation_for_connection(
                 permitted_paths,
                 *budget_attempts,
             )?;
-            let url = format!("{base_url}{prefix}/cairn/promote");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/cairn/promote");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Promoted Cairn change '{change_id}' on {repository} to work queue (P{priority})."
             )));
@@ -2105,8 +2040,8 @@ pub fn execute_mutation_for_connection(
             reason,
         } => {
             let req = build_cairn_archive_request(repository, change_id, reason.as_deref())?;
-            let url = format!("{base_url}{prefix}/cairn/archive");
-            post_json(client, base_url, &url, &req)?;
+            let url = format!("{base}{prefix}/cairn/archive");
+            post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Archived Cairn change '{change_id}' on {repository}."
             )));
@@ -2117,11 +2052,11 @@ pub fn execute_mutation_for_connection(
             lease_minutes,
         } => {
             let req = build_renew_session_request(session, tool.as_deref(), *lease_minutes)?;
-            let resp = renew_session_claims(base_url, &req)?;
+            let resp = renew_session_claims(base, &req)?;
             return Ok(MutationOutcome::text(format_renew_session_notice(&resp)));
         }
         PendingMutation::SubmitSlurmJob { request } => {
-            let job = submit_slurm_job(base_url, request)?;
+            let job = submit_slurm_job(base, request)?;
             return Ok(MutationOutcome::text(format!(
                 "Submitted Slurm job {} ({}) on {}.",
                 abbreviate_id(&job.correlation_id, 12),
@@ -2130,7 +2065,7 @@ pub fn execute_mutation_for_connection(
             )));
         }
         PendingMutation::LaunchSlurmCairnDag { request } => {
-            let wave = launch_slurm_cairn_dag(base_url, request)?;
+            let wave = launch_slurm_cairn_dag(base, request)?;
             let message = format_slurm_cairn_dag_launch_notice(&wave);
             return Ok(MutationOutcome {
                 slurm_cairn_dag_wave: Some(wave),
@@ -2145,14 +2080,14 @@ pub fn execute_mutation_for_connection(
             let req = SlurmCancelRequest {
                 reason: Some(reason.clone()),
             };
-            let _ = cancel_slurm_job(base_url, job_id, &req)?;
+            let _ = cancel_slurm_job(base, job_id, &req)?;
             return Ok(MutationOutcome::text(format!(
                 "Cancelled Slurm job {} ({external_ref}).",
                 abbreviate_id(job_id, 12),
             )));
         }
         PendingMutation::RegisterHcConnection { request } => {
-            let profile = register_hc_connection(base_url, request)?;
+            let profile = register_hc_connection(base, request)?;
             let msg = format!(
                 "Registered hc connection '{}' (@{}).",
                 profile.label, profile.owner
@@ -2163,7 +2098,7 @@ pub fn execute_mutation_for_connection(
             });
         }
         PendingMutation::RemoveHcConnection { request, label } => {
-            let _ = remove_hc_connection(base_url, request)?;
+            let _ = remove_hc_connection(base, request)?;
             let msg = format!("Removed hc connection '{label}' ({}).", request.id);
             return Ok(MutationOutcome {
                 removed_hc_connection_id: Some(request.id.as_str().to_owned()),
@@ -2171,8 +2106,8 @@ pub fn execute_mutation_for_connection(
             });
         }
     };
-    let url = format!("{base_url}{prefix}{subpath}");
-    post_json(client, base_url, &url, &payload)?;
+    let url = format!("{base}{prefix}{subpath}");
+    post_json(client, base, &url, &payload)?;
     Ok(MutationOutcome::text(label))
 }
 
@@ -2188,11 +2123,12 @@ fn post_json_value_allow_400_404(
     url: &str,
     payload: Value,
 ) -> PostJsonFallbackOutcome {
+    let origin = extract_origin(base_url);
     match apply_auth(
         client
             .post(url)
             .set("Content-Type", "application/json")
-            .set("Origin", base_url),
+            .set("Origin", &origin),
     )
     .send_json(payload)
     {
@@ -2201,15 +2137,7 @@ fn post_json_value_allow_400_404(
             Err(err) => PostJsonFallbackOutcome::Err(format!("decode {url}: {err}")),
         },
         Err(ureq::Error::Status(400 | 404, _)) => PostJsonFallbackOutcome::Unsupported,
-        Err(ureq::Error::Status(code, resp)) => {
-            let detail = resp.into_string().unwrap_or_default();
-            if detail.is_empty() {
-                PostJsonFallbackOutcome::Err(format!("POST {url}: HTTP {code}"))
-            } else {
-                PostJsonFallbackOutcome::Err(format!("POST {url} (HTTP {code}): {detail}"))
-            }
-        }
-        Err(err) => PostJsonFallbackOutcome::Err(format!("POST {url}: {err}")),
+        Err(err) => PostJsonFallbackOutcome::Err(format_ureq_error("POST", url, err)),
     }
 }
 
@@ -2232,18 +2160,18 @@ pub fn capture_pane(
     pane_id: &str,
     connection: &str,
 ) -> Result<PaneCaptureResult, String> {
+    let base = normalize_base_url(base_url);
     let client = agent();
-    let prefix = api_prefix(base_url);
     let ansi_subpath = build_pane_capture_ansi_subpath_for_connection(
         machine,
         pane_id,
         DEFAULT_ANSI_CAPTURE_LINES,
         connection,
     )?;
-    let ansi_url = format!("{base_url}{prefix}{ansi_subpath}");
+    let ansi_url = endpoint_url(base, &ansi_subpath);
 
     let (val, used_ansi_request) =
-        match post_json_value_allow_400_404(client, base_url, &ansi_url, serde_json::json!({})) {
+        match post_json_value_allow_400_404(client, base, &ansi_url, serde_json::json!({})) {
             PostJsonFallbackOutcome::Ok(val) => (val, true),
             PostJsonFallbackOutcome::Unsupported => {
                 let legacy_subpath = build_pane_capture_subpath_for_connection(
@@ -2252,8 +2180,8 @@ pub fn capture_pane(
                     DEFAULT_PANE_CAPTURE_LINES,
                     connection,
                 )?;
-                let legacy_url = format!("{base_url}{prefix}{legacy_subpath}");
-                let val = post_json_value(client, base_url, &legacy_url, &serde_json::json!({}))
+                let legacy_url = endpoint_url(base, &legacy_subpath);
+                let val = post_json_value(client, base, &legacy_url, &serde_json::json!({}))
                     .map_err(MutationError::into_message)?;
                 (val, false)
             }
@@ -2311,10 +2239,226 @@ pub fn verify_egglog(base_url: &str, payload_json: &str) -> Result<String, Strin
         serde_json::from_str(payload_json).map_err(|err| format!("Invalid JSON: {err}"))?;
     let client = agent();
     let url = resolve_egglog_url(base_url);
-    let origin = url
-        .strip_suffix("/api/verify/egglog")
-        .unwrap_or(DEFAULT_REMOTE_URL);
+    let origin = extract_origin(&url);
     let out =
-        post_json_value(client, origin, &url, &parsed).map_err(MutationError::into_message)?;
+        post_json_value(client, &origin, &url, &parsed).map_err(MutationError::into_message)?;
     serde_json::to_string_pretty(&out).map_err(|err| format!("format receipt: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn spawn_one_shot_http(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: &'static str,
+    ) -> Result<(String, std::thread::JoinHandle<String>), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return String::new();
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut expected_total: Option<usize> = None;
+            while raw.len() < 16_384 {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some(slice) = chunk.get(..n) {
+                            raw.extend_from_slice(slice);
+                        }
+                        if expected_total.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let header_end = pos.saturating_add(4);
+                            let headers = raw
+                                .get(..header_end)
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_default();
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(header_end.saturating_add(content_len));
+                        }
+                        if let Some(total) = expected_total
+                            && raw.len() >= total
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).into_owned();
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            req
+        });
+        Ok((format!("http://{addr}"), handle))
+    }
+
+    #[test]
+    fn pass2_trailing_slash_normalization_origin_header_and_error_extraction() -> Result<(), String>
+    {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. Trailing slash in base_url must NOT emit `//v1/...` or trailing-slash `Origin`.
+        let (base, handle) = spawn_one_shot_http(
+            "200 OK",
+            "",
+            r#"{"outcome":"renewed","claim":{"fence":43}}"#,
+        )?;
+        let trailing_base = format!("{base}/");
+        let outcome = execute_mutation_for_connection(
+            &trailing_base,
+            &PendingMutation::RenewClaim {
+                identity: hex.to_owned(),
+                fence: 42,
+                scope: "aspen3 .".to_owned(),
+            },
+            HC_ALL_CONNECTION_ID,
+        );
+        let req_raw = handle.join().unwrap_or_default();
+        assert!(
+            req_raw.starts_with(&format!("POST /v1/claims/{hex}/renew HTTP/1.1")),
+            "unexpected request line: {req_raw}"
+        );
+        assert!(
+            req_raw
+                .to_ascii_lowercase()
+                .contains(&format!("origin: {}", base.to_ascii_lowercase())),
+            "missing normalized Origin header: {req_raw}"
+        );
+        assert!(
+            req_raw.contains(r#""lease_minutes":30"#),
+            "whole-machine scope must send 30m cap: {req_raw}"
+        );
+        assert!(outcome.is_ok(), "expected ok renewal, got {outcome:?}");
+        if let Ok(ok) = outcome {
+            assert!(ok.message.contains("42 -> 43"), "got {}", ok.message);
+        }
+
+        // 2. HTTP 200 non-renewed ClaimOutcome (`stale_fence`) is rejected instead of silent success.
+        let (base2, handle2) = spawn_one_shot_http(
+            "200 OK",
+            "",
+            r#"{"outcome":{"stale_fence":{"expected":42,"current":44}}}"#,
+        )?;
+        let err = execute_mutation_for_connection(
+            &base2,
+            &PendingMutation::RenewClaim {
+                identity: hex.to_owned(),
+                fence: 42,
+                scope: "onixresearch/kiln .".to_owned(),
+            },
+            HC_ALL_CONNECTION_ID,
+        );
+        let _ = handle2.join();
+        assert!(err.is_err());
+        if let Err(e) = err {
+            assert!(e.into_message().contains("stale_fence"));
+        }
+
+        // 3. HTTP 400 extracts clean `{"error":"...","code":"..."}` instead of raw JSON dump.
+        let (base3, handle3) = spawn_one_shot_http(
+            "400 Bad Request",
+            "",
+            r#"{"error":"pause reason is required","code":"fleet_body"}"#,
+        )?;
+        let err_400 = pause_machine(&base3, "aspen3", "maintenance");
+        let _ = handle3.join();
+        assert!(err_400.is_err());
+        if let Err(e) = err_400 {
+            let msg = e.into_message();
+            assert!(
+                msg.contains("pause reason is required [fleet_body]"),
+                "got {msg}"
+            );
+            assert!(!msg.contains(r#"{"error":"#), "raw JSON leaked: {msg}");
+        }
+
+        // 4. HTTP 409 Conflict classifies into typed MutationError::Conflict(FleetCas).
+        let (base4, handle4) = spawn_one_shot_http(
+            "409 Conflict",
+            "",
+            r#"{"code":"fleet_cas_conflict","error":"stale resource version","current_rv":99}"#,
+        )?;
+        let err_409 = execute_mutation_for_connection(
+            &base4,
+            &PendingMutation::ReprioritizeWork {
+                work_id: hex.to_owned(),
+                title: "fix".to_owned(),
+                priority: 80,
+                expected_rv: Some(90),
+            },
+            HC_ALL_CONNECTION_ID,
+        );
+        let _ = handle4.join();
+        assert!(matches!(err_409, Err(MutationError::Conflict(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn pass5_watch_410_400_304_etag_and_offline_recovery() -> Result<(), String> {
+        // 1. 410 Gone -> WatchPollBatch { resync_required: true, head_rv: 500 }
+        let (base1, h1) = spawn_one_shot_http(
+            "410 Gone",
+            "",
+            r#"{"code":"resync_required","current_head_rv":500}"#,
+        )?;
+        let batch_410 = poll_watch(&base1, 10)?;
+        let _ = h1.join();
+        assert!(batch_410.resync_required);
+        assert_eq!(batch_410.head_rv, 500);
+
+        // 2. 400 fleet_watch_cursor_ahead -> WatchPollBatch { resync_required: true }
+        let (base2, h2) = spawn_one_shot_http(
+            "400 Bad Request",
+            "",
+            r#"{"error":"cursor rv 9999 exceeds current head rv 12","code":"fleet_watch_cursor_ahead"}"#,
+        )?;
+        let batch_400 = poll_watch(&base2, 9999)?;
+        let _ = h2.join();
+        assert!(batch_400.resync_required);
+
+        // 3. Conditional GET with ETag -> 304 Not Modified preserves cache cleanly.
+        let (base3, h3) = spawn_one_shot_http("304 Not Modified", "ETag: \"hc-rv-1\"\r\n", "")?;
+        let mut cache = EtagCache::new();
+        cache.record(format!("{base3}/v1/hc/connections"), "\"hc-rv-1\"");
+        let res_304 = fetch_hc_connections(&base3, &mut cache)?;
+        let req3 = h3.join().unwrap_or_default();
+        assert!(
+            req3.to_ascii_lowercase()
+                .contains("if-none-match: \"hc-rv-1\"")
+        );
+        assert!(res_304.is_not_modified());
+
+        // 4. Offline connection-refused returns clean `dispatch_state = "unreachable"` + error,
+        //    and does not panic.
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let closed_addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        drop(listener);
+        let offline = fetch_snapshot(&format!("http://{closed_addr}"));
+        assert_eq!(offline.dispatch_state, "unreachable");
+        assert!(offline.error.is_some());
+        assert_eq!(offline.observed_at_ms, 0);
+        Ok(())
+    }
 }

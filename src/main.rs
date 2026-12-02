@@ -49,7 +49,7 @@ use crate::core::{
     MergeQueueFilter, MergeTrainEnqueueForm, PaneRow, PendingMutation, ProjectEnrollForm,
     RemediationPreview, SAMPLE_EGGLOG_WORKFLOW, SlurmCairnDagForm, SlurmSubmitForm,
     TARGET_FRAME_SECS, WindowKeyOrText, WorkAdmitForm, WorkSortMode, WorkStatusFilter,
-    abbreviate_id, active_attempt_count, active_claim_sessions, apply_watch_batch,
+    abbreviate_id, active_attempt_count, active_claim_sessions, api_prefix, apply_watch_batch,
     build_compute_scale_payload, build_hc_connection_register_request,
     build_hc_connection_remove_request, build_presence_heartbeat_request,
     build_projects_sync_cairns_request, build_renew_session_request,
@@ -230,6 +230,8 @@ pub(crate) struct CockpitApp {
     pub(crate) pane_control_renew_inflight: bool,
     pub(crate) rio_focused: bool,
     pub(crate) rio_interactive: bool,
+    pub(crate) rio_selection_text: Option<String>,
+    pub(crate) rio_cursor_blink_ticks: u8,
     pub(crate) rio_quick_send: String,
     pub(crate) rio_cols: u16,
     pub(crate) rio_rows: u16,
@@ -287,6 +289,7 @@ pub(crate) struct CockpitApp {
     pub(crate) editor_import_draft: String,
     pub(crate) egglog_editor: Option<text_editor::Content>,
     pub(crate) egglog_output: Option<String>,
+    pub(crate) egglog_inflight: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -348,10 +351,16 @@ pub(crate) enum Message {
     AcquirePaneControl(bool),
     ReleasePaneControl(bool),
     PaneControlMutated(u64, Result<PaneControlStateDto, MutationError>),
-    PaneControlAutoRenewed(u64, Result<PaneControlStateDto, MutationError>),
+    PaneControlAutoRenewed(
+        u64,
+        String,
+        String,
+        Result<PaneControlStateDto, MutationError>,
+    ),
     PresenceHeartbeatSent(u64, Result<PresenceEntryDto, String>),
     RioPtyTick,
     RioAction(RioTerminalAction),
+    RioCopy,
     ToggleRioMode,
     RioQuickSendChanged(String),
     RioQuickSendSubmit,
@@ -457,8 +466,9 @@ pub(crate) enum Message {
     EditorSwitchDomain(EditorDomain),
     EditorAddNode(EditorNodeKind),
     EditorSelectNode(NodeId),
+    EditorFocusDiagnosticNode(NodeId),
     EditorClearSelection,
-    EditorBeginDragNode(NodeId),
+    EditorBeginDragNode(NodeId, i32, i32),
     EditorDragNode(NodeId, i32, i32),
     EditorStartWiring(PortId),
     EditorCommitWiring(PortId),
@@ -490,7 +500,7 @@ pub(crate) enum Message {
     LoadEgglogSample(&'static str),
     RunEgglogRemote,
     RunEgglogOffline,
-    EgglogFinished(Result<String, String>),
+    EgglogFinished(u64, Result<String, String>),
     ClearEgglogOutput,
 }
 
@@ -500,6 +510,7 @@ impl CockpitApp {
         modules: CockpitModuleConfig,
         initial_tab: CockpitTab,
     ) -> (Self, Task<Message>) {
+        let url = url.trim().trim_end_matches('/').to_owned();
         let initial_url = url.clone();
         let start_sse = url.starts_with("https://");
         let ep_gen = 1u64;
@@ -540,6 +551,8 @@ impl CockpitApp {
             pane_control_renew_inflight: false,
             rio_focused: false,
             rio_interactive: false,
+            rio_selection_text: None,
+            rio_cursor_blink_ticks: 0,
             rio_quick_send: String::new(),
             rio_cols: RIO_DEFAULT_COLS,
             rio_rows: RIO_DEFAULT_ROWS,
@@ -597,6 +610,7 @@ impl CockpitApp {
             editor_import_draft: String::new(),
             egglog_editor,
             egglog_output: None,
+            egglog_inflight: false,
         };
         let fetch_task = off_thread_task(
             move || Box::new(client::fetch_snapshot(&initial_url)),
@@ -617,13 +631,20 @@ impl CockpitApp {
         (app, initial_task)
     }
 
-    fn detach_rio_session(&mut self) {
-        self.rio_session = None;
+    pub(crate) fn rio_cursor_blink_on(&self) -> bool {
+        self.rio_cursor_blink_ticks < 16
+    }
+
+    fn detach_rio_session(&mut self) -> bool {
+        let had = self.rio_session.take().is_some();
         self.pane_control = None;
         self.pane_control_renew_inflight = false;
         self.rio_focused = false;
+        self.rio_selection_text = None;
+        self.rio_cursor_blink_ticks = 0;
         self.pane_capture_inflight = false;
         self.capture_in_flight = None;
+        had
     }
 
     fn apply_loaded_snapshot(&mut self, mut snap: CockpitSnapshot) {
@@ -667,9 +688,7 @@ impl CockpitApp {
     }
 
     fn current_hc_expected_rv(&self) -> Option<u64> {
-        (self.snapshot.hc_connections_rv > 0)
-            .then_some(self.snapshot.hc_connections_rv)
-            .or_else(|| self.current_expected_rv())
+        (self.snapshot.hc_connections_rv > 0).then_some(self.snapshot.hc_connections_rv)
     }
 
     fn active_hc_socket_path(&self) -> Option<String> {
@@ -846,11 +865,20 @@ impl CockpitApp {
                         let url = self.url.clone();
                         let machine = session.machine.clone();
                         let pane_id = session.pane_id.clone();
+                        let map_machine = machine.clone();
+                        let map_pane = pane_id.clone();
                         tasks.push(off_thread_task(
                             move || {
                                 client::acquire_pane_control(&url, &machine, &pane_id, None, false)
                             },
-                            move |res| Message::PaneControlAutoRenewed(ep_gen, res),
+                            move |res| {
+                                Message::PaneControlAutoRenewed(
+                                    ep_gen,
+                                    map_machine.clone(),
+                                    map_pane.clone(),
+                                    res,
+                                )
+                            },
                         ));
                     }
                     if self.tick_count.is_multiple_of(3) {
@@ -1023,7 +1051,13 @@ impl CockpitApp {
                 }
             }
             Message::KeyPressed(key, modifiers) => {
-                if self.tab == CockpitTab::Panes && self.rio_interactive && self.rio_focused {
+                // When the embedded Rio terminal is open and interactively focused, every keystroke
+                // belongs exclusively to the terminal (never trigger Cockpit global shortcuts).
+                if self.tab == CockpitTab::Panes
+                    && self.rio_session.is_some()
+                    && self.rio_interactive
+                    && self.rio_focused
+                {
                     return Task::none();
                 }
                 if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
@@ -1044,30 +1078,46 @@ impl CockpitApp {
                     }
                     return Task::none();
                 }
-                if matches!(key, Key::Named(keyboard::key::Named::Tab))
-                    && (modifiers.control() || modifiers.alt())
-                {
-                    let next = self.modules.next_enabled(self.tab);
-                    return self.update(Message::SelectTab(next));
+                // Require Command/Ctrl without Alt so AltGr international typing or Alt-chords
+                // inside text inputs/editors never accidentally trigger Cockpit shortcuts.
+                let cmd = modifiers.command() && !modifiers.alt();
+                if matches!(key, Key::Named(keyboard::key::Named::Tab)) && cmd {
+                    let target = if modifiers.shift() {
+                        let enabled = self.modules.enabled_tabs();
+                        enabled
+                            .iter()
+                            .position(|t| *t == self.tab)
+                            .and_then(|pos| {
+                                let prev = if pos == 0 {
+                                    enabled.len().saturating_sub(1)
+                                } else {
+                                    pos - 1
+                                };
+                                enabled.get(prev).copied()
+                            })
+                            .unwrap_or_else(|| self.modules.next_enabled(self.tab))
+                    } else {
+                        self.modules.next_enabled(self.tab)
+                    };
+                    return self.update(Message::SelectTab(target));
                 }
-                if (modifiers.control() || modifiers.alt())
-                    && let Key::Character(ref ch) = key
-                {
+                if cmd && let Key::Character(ref ch) = key {
                     match ch.as_str() {
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" if !modifiers.shift() => {
                             if let Ok(idx) = ch.parse::<usize>()
                                 && let Some(target) = self.modules.tab_for_hotkey(idx)
                             {
                                 return self.update(Message::SelectTab(target));
                             }
                         }
-                        "m" | "M" => {
+                        "m" | "M" if !modifiers.shift() => {
                             self.modules_drawer_open = !self.modules_drawer_open;
                             return Task::none();
                         }
-                        "r" | "R" => return self.update(Message::RefreshNow),
+                        "r" | "R" if !modifiers.shift() => return self.update(Message::RefreshNow),
                         "f" | "F"
-                            if !matches!(self.tab, CockpitTab::Egglog | CockpitTab::Editor) =>
+                            if !modifiers.shift()
+                                && !matches!(self.tab, CockpitTab::Egglog | CockpitTab::Editor) =>
                         {
                             return text_input::focus(filter_input_id());
                         }
@@ -1079,11 +1129,11 @@ impl CockpitApp {
                             }
                             return Task::none();
                         }
-                        "y" | "Y" if self.tab == CockpitTab::Editor => {
+                        "y" | "Y" if !modifiers.shift() && self.tab == CockpitTab::Editor => {
                             let _ = self.graph_editor.redo();
                             return Task::none();
                         }
-                        "d" | "D" => {
+                        "d" | "D" if !modifiers.shift() => {
                             self.dark_mode = !self.dark_mode;
                             return Task::none();
                         }
@@ -1096,22 +1146,28 @@ impl CockpitApp {
                 if !self.modules.is_enabled(tab) {
                     return Task::none();
                 }
-                if tab != CockpitTab::Panes {
-                    self.detach_rio_session();
-                }
+                let detached_rio = if tab != CockpitTab::Panes {
+                    self.detach_rio_session()
+                } else {
+                    false
+                };
                 if tab == CockpitTab::Egglog && self.egglog_editor.is_none() {
                     self.egglog_editor =
                         Some(text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW));
                 }
                 self.tab = tab;
+                let mut tasks = Vec::new();
+                if detached_rio {
+                    tasks.push(self.presence_heartbeat_task());
+                }
                 if tab == CockpitTab::Cairn
                     && self.snapshot.projects.is_empty()
                     && self.snapshot.cairn_changes.is_empty()
                     && !self.loading
                 {
-                    return self.update(Message::RefreshNow);
+                    tasks.push(self.update(Message::RefreshNow));
                 }
-                Task::none()
+                Task::batch(tasks)
             }
             Message::ToggleModulesDrawer => {
                 self.modules_drawer_open = !self.modules_drawer_open;
@@ -1131,6 +1187,7 @@ impl CockpitApp {
                     } else {
                         self.egglog_editor = None;
                         self.egglog_output = None;
+                        self.egglog_inflight = false;
                     }
                 }
                 let next_tab = self.modules.ensure_active_tab(self.tab);
@@ -1153,6 +1210,7 @@ impl CockpitApp {
                 self.modules = CockpitModuleConfig::default();
                 self.egglog_editor = None;
                 self.egglog_output = None;
+                self.egglog_inflight = false;
                 let next_tab = self.modules.ensure_active_tab(self.tab);
                 if next_tab != self.tab {
                     if self.tab == CockpitTab::Panes {
@@ -1169,7 +1227,7 @@ impl CockpitApp {
                 self.endpoint_gen = self.endpoint_gen.saturating_add(1);
                 let ep_gen = self.endpoint_gen;
                 self.tick_count = 0;
-                self.url = next_url;
+                self.url = next_url.trim().trim_end_matches('/').to_owned();
                 self.pending = None;
                 self.conflict_banner = None;
                 self.notice = None;
@@ -1189,6 +1247,7 @@ impl CockpitApp {
                 self.cairn_sync_inflight = false;
                 self.slurm_cairn_dag_inflight = false;
                 self.slurm_cairn_dag_form.last_wave = None;
+                self.egglog_inflight = false;
                 self.remediation_preview = None;
                 self.live_policy = None;
                 self.autoscale_decision = None;
@@ -1722,6 +1781,8 @@ impl CockpitApp {
                 Task::none()
             }
             Message::OpenRioPane(machine, pane_id) => {
+                // Stop & reap any previous local `hc attach` PTY or SSE stream before attaching anew.
+                self.rio_session = None;
                 let conn = self.active_hc_connection.clone();
                 let socket_path = self.active_hc_socket_path();
                 let terminal_id = self
@@ -1757,6 +1818,8 @@ impl CockpitApp {
                     transport == HcTransportKind::HttpSnapshot || session.needs_http_fallback;
                 let target = session.target_address.clone();
                 self.rio_focused = self.rio_interactive;
+                self.rio_selection_text = None;
+                self.rio_cursor_blink_ticks = 0;
                 self.pane_control = None;
                 self.pane_control_renew_inflight = false;
                 self.rio_session = Some(session);
@@ -1830,6 +1893,12 @@ impl CockpitApp {
                 )
             }
             Message::ReleasePaneControl(force) => {
+                let perms = self.caller_permissions();
+                if !perms.can_control_panes || (force && !perms.is_admin) {
+                    self.notice =
+                        Some("Insufficient role permission to release pane control.".to_owned());
+                    return Task::none();
+                }
                 let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
@@ -1857,7 +1926,12 @@ impl CockpitApp {
                                 state.machine, state.pane_id
                             ),
                         };
-                        self.pane_control = Some(state);
+                        if let Some(session) = &self.rio_session
+                            && session.machine == state.machine
+                            && session.pane_id == state.pane_id
+                        {
+                            self.pane_control = Some(state);
+                        }
                         self.conflict_banner = None;
                         self.notice = Some(status_msg);
                     }
@@ -1871,10 +1945,16 @@ impl CockpitApp {
                 }
                 Task::none()
             }
-            Message::PaneControlAutoRenewed(ep_gen, res) => {
-                self.pane_control_renew_inflight = false;
+            Message::PaneControlAutoRenewed(ep_gen, machine, pane_id, res) => {
                 if ep_gen != self.endpoint_gen {
                     return Task::none();
+                }
+                let still_attached = self
+                    .rio_session
+                    .as_ref()
+                    .is_some_and(|s| s.machine == machine && s.pane_id == pane_id);
+                if still_attached {
+                    self.pane_control_renew_inflight = false;
                 }
                 match res {
                     Ok(state) => {
@@ -1886,7 +1966,9 @@ impl CockpitApp {
                         }
                     }
                     Err(MutationError::Conflict(banner)) => {
-                        self.conflict_banner = Some(banner);
+                        if still_attached {
+                            self.conflict_banner = Some(banner);
+                        }
                     }
                     Err(MutationError::Message(_)) => {}
                 }
@@ -1909,6 +1991,11 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RioPtyTick => {
+                if self.rio_interactive && self.rio_focused {
+                    self.rio_cursor_blink_ticks = self.rio_cursor_blink_ticks.wrapping_add(1) % 32;
+                } else {
+                    self.rio_cursor_blink_ticks = 0;
+                }
                 let mut trigger_http_fallback: Option<(String, String, String)> = None;
                 if let Some(session) = &mut self.rio_session {
                     session.drain_pty_events();
@@ -1928,7 +2015,7 @@ impl CockpitApp {
                     self.capture_in_flight = Some((machine.clone(), pane_id.clone()));
                     return off_thread_task(
                         move || client::capture_pane(&url, &machine, &pane_id, &conn),
-                        move |res| Message::PaneCaptured(ep_gen, true, res),
+                        move |res| Message::PaneCaptured(ep_gen, false, res),
                     );
                 }
                 Task::none()
@@ -1936,6 +2023,9 @@ impl CockpitApp {
             Message::RioAction(action) => match action {
                 RioTerminalAction::FocusChanged(focused) => {
                     self.rio_focused = focused;
+                    if focused {
+                        self.rio_cursor_blink_ticks = 0;
+                    }
                     Task::none()
                 }
                 RioTerminalAction::Resized { cols, rows } => {
@@ -1952,15 +2042,56 @@ impl CockpitApp {
                     }
                     Task::none()
                 }
+                RioTerminalAction::ScrollToBottom => {
+                    if let Some(session) = &mut self.rio_session {
+                        session.scroll_to_bottom();
+                    }
+                    Task::none()
+                }
+                RioTerminalAction::SelectionChanged(selected) => {
+                    self.rio_selection_text = selected;
+                    Task::none()
+                }
+                RioTerminalAction::CopyRequested(selected) => {
+                    let text = selected
+                        .or_else(|| self.rio_selection_text.clone())
+                        .or_else(|| {
+                            self.rio_session
+                                .as_ref()
+                                .map(|s| s.grid.plain_text())
+                                .filter(|t| !t.is_empty())
+                        });
+                    if let Some(content) = text {
+                        self.notice = Some(format!(
+                            "Copied {} byte(s) from Rio terminal to clipboard.",
+                            content.len()
+                        ));
+                        clipboard::write(content)
+                    } else {
+                        self.notice =
+                            Some("Rio terminal viewport is empty; nothing to copy.".to_owned());
+                        Task::none()
+                    }
+                }
                 RioTerminalAction::PasteRequested => {
+                    if !self.caller_permissions().can_control_panes || !self.rio_interactive {
+                        return Task::none();
+                    }
                     clipboard::read().map(Message::RioClipboardLoaded)
                 }
                 RioTerminalAction::KeyInput(bytes) => {
+                    if !self.caller_permissions().can_control_panes {
+                        return Task::none();
+                    }
                     let Some(session) = &mut self.rio_session else {
                         return Task::none();
                     };
                     if !self.rio_interactive {
                         return Task::none();
+                    }
+                    self.rio_cursor_blink_ticks = 0;
+                    if session.display_offset > 0 {
+                        session.scroll_to_bottom();
                     }
                     if session.transport == HcTransportKind::LivePty {
                         if let Err(err) = session.write_pty_bytes(&bytes) {
@@ -1999,7 +2130,17 @@ impl CockpitApp {
                     )
                 }
             },
+            Message::RioCopy => self.update(Message::RioAction(RioTerminalAction::CopyRequested(
+                self.rio_selection_text.clone(),
+            ))),
             Message::ToggleRioMode => {
+                if !self.rio_interactive && !self.caller_permissions().can_control_panes {
+                    self.notice = Some(
+                        "Read-only token: interactive terminal control requires operator role."
+                            .to_owned(),
+                    );
+                    return Task::none();
+                }
                 self.rio_interactive = !self.rio_interactive;
                 let Some(prev) = self.rio_session.take() else {
                     return Task::none();
@@ -2014,6 +2155,13 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RioQuickSendSubmit => {
+                if !self.caller_permissions().can_control_panes {
+                    self.notice = Some(
+                        "Read-only token: sending terminal input requires operator role."
+                            .to_owned(),
+                    );
+                    return Task::none();
+                }
                 let text_to_send = self.rio_quick_send.clone();
                 if text_to_send.trim().is_empty() {
                     return Task::none();
@@ -2050,6 +2198,11 @@ impl CockpitApp {
                 )
             }
             Message::RioSendCtrlC => {
+                if !self.caller_permissions().can_control_panes {
+                    self.notice =
+                        Some("Read-only token: sending Ctrl+C requires operator role.".to_owned());
+                    return Task::none();
+                }
                 let Some(session) = &mut self.rio_session else {
                     return Task::none();
                 };
@@ -2076,6 +2229,11 @@ impl CockpitApp {
                 )
             }
             Message::RioSendEsc => {
+                if !self.caller_permissions().can_control_panes {
+                    self.notice =
+                        Some("Read-only token: sending Esc requires operator role.".to_owned());
+                    return Task::none();
+                }
                 let Some(session) = &mut self.rio_session else {
                     return Task::none();
                 };
@@ -2102,6 +2260,12 @@ impl CockpitApp {
                 )
             }
             Message::RioInterruptPane => {
+                if !self.caller_permissions().can_control_panes {
+                    self.notice = Some(
+                        "Read-only token: interrupting a pane requires operator role.".to_owned(),
+                    );
+                    return Task::none();
+                }
                 let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
@@ -2121,6 +2285,9 @@ impl CockpitApp {
                 )
             }
             Message::RioClipboardLoaded(opt_text) => {
+                if !self.caller_permissions().can_control_panes {
+                    return Task::none();
+                }
                 let Some(pasted) = opt_text.filter(|s| !s.is_empty()) else {
                     return Task::none();
                 };
@@ -2185,8 +2352,12 @@ impl CockpitApp {
                 Task::none()
             }
             Message::DetachRio => {
-                self.detach_rio_session();
-                Task::none()
+                let had = self.detach_rio_session();
+                if had {
+                    self.presence_heartbeat_task()
+                } else {
+                    Task::none()
+                }
             }
             Message::CapturePollTick => {
                 if self.tab != CockpitTab::Panes
@@ -2220,12 +2391,10 @@ impl CockpitApp {
                 if ep_gen != self.endpoint_gen {
                     return Task::none();
                 }
-                if !is_poll {
-                    self.capture_in_flight = None;
-                    self.pane_capture_inflight = false;
-                } else {
-                    self.pane_capture_inflight = self.capture_in_flight.is_some();
-                }
+                // Always clear both inflight flags on completion so neither `OPENING…` nor the
+                // 3-second HTTP capture poll loop can ever deadlock after fallback or error.
+                self.capture_in_flight = None;
+                self.pane_capture_inflight = false;
                 match res {
                     Ok(cap) => {
                         if let Some(session) = &mut self.rio_session
@@ -2536,22 +2705,18 @@ impl CockpitApp {
                 self.cairn_promote_form = CairnPromoteForm::default();
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
+                let map_repo = repository.clone();
+                let map_id = change_id.clone();
                 Task::batch([
                     off_thread_task(
                         move || client::fetch_cairn_detail(&url, &repository, &change_id, archived),
-                        move |res| match &res {
-                            Ok(d) => Message::CairnDetailLoaded(
+                        move |res| {
+                            Message::CairnDetailLoaded(
                                 ep_gen,
-                                d.repository.clone(),
-                                d.change_id.clone(),
+                                map_repo.clone(),
+                                map_id.clone(),
                                 res,
-                            ),
-                            Err(_) => Message::CairnDetailLoaded(
-                                ep_gen,
-                                String::new(),
-                                String::new(),
-                                res,
-                            ),
+                            )
                         },
                     ),
                     self.presence_heartbeat_task(),
@@ -2568,15 +2733,18 @@ impl CockpitApp {
                 if ep_gen != self.endpoint_gen {
                     return Task::none();
                 }
-                self.cairn_detail_loading = false;
+                let matches_requested = self
+                    .cairn_inspected
+                    .as_ref()
+                    .is_some_and(|(r, c, _)| r == &repo && c == &change_id);
                 match res {
                     Ok(detail) => {
-                        let matches_open =
-                            self.cairn_inspected.as_ref().is_some_and(|(r, c, _)| {
-                                (r == &repo && c == &change_id)
-                                    || (r == &detail.repository && c == &detail.change_id)
+                        let matches_open = matches_requested
+                            || self.cairn_inspected.as_ref().is_some_and(|(r, c, _)| {
+                                r == &detail.repository && c == &detail.change_id
                             });
                         if matches_open {
+                            self.cairn_detail_loading = false;
                             let initial_text = match self.cairn_artifact_tab {
                                 CairnArtifactTab::Proposal => detail.proposal.as_str(),
                                 CairnArtifactTab::Design => detail.design.as_str(),
@@ -2588,7 +2756,10 @@ impl CockpitApp {
                         }
                     }
                     Err(err) => {
-                        self.notice = Some(format!("Failed to load Cairn detail: {err}"));
+                        if matches_requested {
+                            self.cairn_detail_loading = false;
+                            self.notice = Some(format!("Failed to load Cairn detail: {err}"));
+                        }
                     }
                 }
                 Task::none()
@@ -2973,13 +3144,22 @@ impl CockpitApp {
                 self.graph_editor.select_node(node_id, false);
                 Task::none()
             }
+            Message::EditorFocusDiagnosticNode(node_id) => {
+                let _ = self.graph_editor.focus_and_center_node(
+                    node_id,
+                    views::editor::DEFAULT_FIT_WIDTH,
+                    views::editor::DEFAULT_FIT_HEIGHT,
+                );
+                Task::none()
+            }
             Message::EditorClearSelection => {
                 self.graph_editor.clear_selection();
                 Task::none()
             }
-            Message::EditorBeginDragNode(node_id) => {
+            Message::EditorBeginDragNode(node_id, x, y) => {
                 self.graph_editor.select_node(node_id, false);
                 self.graph_editor.push_undo_checkpoint();
+                let _ = self.graph_editor.move_node_live(node_id, x, y);
                 Task::none()
             }
             Message::EditorDragNode(node_id, x, y) => {
@@ -3133,15 +3313,27 @@ impl CockpitApp {
                 Task::none()
             }
             Message::EditorCopyExport => {
+                let active_fmt = self
+                    .graph_editor
+                    .export_format
+                    .normalize_for_domain(self.graph_editor.domain);
+                self.graph_editor.export_format = active_fmt;
                 let content = self.graph_editor.render_export_preview();
-                self.notice = Some(format!(
+                let msg = format!(
                     "Copied {} export ({} bytes) to clipboard.",
-                    self.graph_editor.export_format.label(),
+                    active_fmt.label(),
                     content.len()
-                ));
+                );
+                self.graph_editor.last_status = Some(msg.clone());
+                self.notice = Some(msg);
                 clipboard::write(content)
             }
             Message::EditorSaveExport => {
+                let active_fmt = self
+                    .graph_editor
+                    .export_format
+                    .normalize_for_domain(self.graph_editor.domain);
+                self.graph_editor.export_format = active_fmt;
                 let content = self.graph_editor.render_export_preview();
                 let xdg = std::env::var("XDG_STATE_HOME").ok();
                 let home = std::env::var("HOME").ok();
@@ -3149,7 +3341,7 @@ impl CockpitApp {
                     xdg.as_deref(),
                     home.as_deref(),
                     &self.graph_editor.workflow_name,
-                    self.graph_editor.export_format,
+                    active_fmt,
                 ) else {
                     self.notice = Some("Cannot resolve export directory ($HOME unset).".to_owned());
                     return Task::none();
@@ -3162,7 +3354,9 @@ impl CockpitApp {
                 }
                 match std::fs::write(&path, &content) {
                     Ok(()) => {
-                        self.notice = Some(format!("Saved export to {}", path.display()));
+                        let msg = format!("Saved export to {}", path.display());
+                        self.graph_editor.last_status = Some(msg.clone());
+                        self.notice = Some(msg);
                     }
                     Err(err) => {
                         self.notice = Some(format!("Failed to write export: {err}"));
@@ -3186,7 +3380,11 @@ impl CockpitApp {
                 };
                 match imported {
                     Ok(next) => {
-                        self.graph_editor = next;
+                        self.graph_editor.replace_from_imported(next);
+                        self.graph_editor.fit_to_viewport(
+                            views::editor::DEFAULT_FIT_WIDTH,
+                            views::editor::DEFAULT_FIT_HEIGHT,
+                        );
                         self.editor_import_open = false;
                         self.editor_import_draft.clear();
                         self.notice = Some("Imported graph JSON successfully.".to_owned());
@@ -3207,25 +3405,52 @@ impl CockpitApp {
             Message::LoadEgglogSample(sample) => {
                 self.egglog_editor = Some(text_editor::Content::with_text(sample));
                 self.egglog_output = None;
+                self.notice = Some("Loaded Egglog proof sample.".to_owned());
                 Task::none()
             }
             Message::RunEgglogRemote => {
+                let payload = self
+                    .egglog_editor
+                    .get_or_insert_with(|| text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW))
+                    .text();
+                if payload.trim().is_empty() {
+                    let msg = "Egglog payload is empty — click WORKFLOW SAMPLE or MERGE SAMPLE, or enter proof JSON first.".to_owned();
+                    self.notice = Some(msg.clone());
+                    self.egglog_output = Some(msg);
+                    return Task::none();
+                }
+                if api_prefix(&self.url) == "/v1" {
+                    let msg = format!(
+                        "Remote Egglog proof is REMOTE ONLY (served by kiln-web-service at {DEFAULT_REMOTE_URL}/api/verify/egglog, not local kiln-fleet {}). Click OFFLINE CHECK to verify locally, or click SWITCH -> REMOTE.",
+                        self.url
+                    );
+                    self.notice = Some(msg.clone());
+                    self.egglog_output = Some(msg);
+                    return Task::none();
+                }
+                if self.egglog_inflight {
+                    return Task::none();
+                }
+                self.egglog_inflight = true;
                 let url = self.url.clone();
-                let payload = self.egglog_editor.as_ref().map_or_else(
-                    || SAMPLE_EGGLOG_WORKFLOW.to_owned(),
-                    text_editor::Content::text,
-                );
+                let ep_gen = self.endpoint_gen;
                 self.notice = Some("Verifying via /api/verify/egglog...".to_owned());
                 off_thread_task(
                     move || client::verify_egglog(&url, &payload),
-                    Message::EgglogFinished,
+                    move |res| Message::EgglogFinished(ep_gen, res),
                 )
             }
             Message::RunEgglogOffline => {
-                let payload = self.egglog_editor.as_ref().map_or_else(
-                    || SAMPLE_EGGLOG_WORKFLOW.to_owned(),
-                    text_editor::Content::text,
-                );
+                let payload = self
+                    .egglog_editor
+                    .get_or_insert_with(|| text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW))
+                    .text();
+                if payload.trim().is_empty() {
+                    let msg = "Egglog payload is empty — click WORKFLOW SAMPLE or MERGE SAMPLE, or enter proof JSON first.".to_owned();
+                    self.notice = Some(msg.clone());
+                    self.egglog_output = Some(msg);
+                    return Task::none();
+                }
                 match verify_egglog_offline(&payload) {
                     Ok(out) => {
                         self.notice = Some("Local offline proof complete.".to_owned());
@@ -3238,15 +3463,27 @@ impl CockpitApp {
                 }
                 Task::none()
             }
-            Message::EgglogFinished(res) => {
+            Message::EgglogFinished(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                self.egglog_inflight = false;
                 match res {
                     Ok(receipt) => {
                         self.notice = Some("Proof receipt received.".to_owned());
                         self.egglog_output = Some(receipt);
                     }
                     Err(err) => {
-                        self.notice = Some(format!("Egglog error: {err}"));
-                        self.egglog_output = Some(err);
+                        let lower = err.to_ascii_lowercase();
+                        let display = if lower.contains("404") || lower.contains("no such route") {
+                            format!(
+                                "Endpoint does not serve /api/verify/egglog ({err}). Use OFFLINE CHECK locally or SWITCH -> REMOTE ({DEFAULT_REMOTE_URL})."
+                            )
+                        } else {
+                            err
+                        };
+                        self.notice = Some(format!("Egglog error: {display}"));
+                        self.egglog_output = Some(display);
                     }
                 }
                 Task::none()
@@ -3678,9 +3915,12 @@ impl CockpitApp {
             .width(Length::Fill);
 
         // Pin operator confirmation, conflict, error, and notice banners ABOVE the workspace
-        // scrollable so actions triggered deep in a scrolled list always show immediate feedback.
+        // scrollable so actions triggered deep in a scrolled list always show immediate feedback,
+        // while capping simultaneous multi-banner stacks in a shrink-to-fit scrollable tray so
+        // narrow 800x600 viewports never crush dismiss buttons or starve the main workspace.
+        let mut banner_items: Vec<Element<'_, Message>> = Vec::new();
         if let Some(pending) = &self.pending {
-            content = content.push(
+            banner_items.push(
                 container(
                     column![
                         views::wrap_row(vec![
@@ -3728,12 +3968,13 @@ impl CockpitApp {
                 )
                 .padding([8, 14])
                 .width(Length::Fill)
-                .style(theme::confirm_banner_style(p)),
+                .style(theme::confirm_banner_style(p))
+                .into(),
             );
         }
 
         if let Some(conflict) = &self.conflict_banner {
-            content = content.push(
+            banner_items.push(
                 container(
                     column![
                         views::wrap_row(vec![
@@ -3781,12 +4022,13 @@ impl CockpitApp {
                 )
                 .padding([8, 14])
                 .width(Length::Fill)
-                .style(theme::confirm_banner_style(p)),
+                .style(theme::confirm_banner_style(p))
+                .into(),
             );
         }
 
         if let Some(err) = &self.snapshot.error {
-            content = content.push(
+            banner_items.push(
                 container(
                     text(format!("ERR  {err}"))
                         .font(FONT_MONO)
@@ -3796,11 +4038,12 @@ impl CockpitApp {
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
-                .style(theme::error_banner_style(p)),
+                .style(theme::error_banner_style(p))
+                .into(),
             );
         }
         if let Some(notice) = &self.notice {
-            content = content.push(
+            banner_items.push(
                 container(
                     row![
                         text(notice)
@@ -3825,7 +4068,27 @@ impl CockpitApp {
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
-                .style(theme::notice_banner_style(p)),
+                .style(theme::notice_banner_style(p))
+                .into(),
+            );
+        }
+        if !banner_items.is_empty() {
+            let banners_col = column(banner_items).spacing(8).width(Length::Fill);
+            content = content.push(
+                container(
+                    scrollable(banners_col)
+                        .direction(scrollable::Direction::Vertical(
+                            scrollable::Scrollbar::new()
+                                .width(4)
+                                .scroller_width(4)
+                                .spacing(2),
+                        ))
+                        .style(theme::scrollable_style(p))
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                )
+                .max_height(260.0)
+                .width(Length::Fill),
             );
         }
 
@@ -4190,4 +4453,225 @@ pub(crate) fn live_scale_observation(snap: &CockpitSnapshot) -> (u32, u32, u32, 
             .min(1_000)
     });
     (queue_depth, active_workers, idle_workers, pressure_permille)
+}
+
+#[cfg(test)]
+mod pass34_tests {
+    use super::*;
+    use crate::core::SAMPLE_EGGLOG_MERGE;
+
+    fn test_app(url: &str, tab: CockpitTab) -> CockpitApp {
+        let mut modules = CockpitModuleConfig::default();
+        if tab == CockpitTab::Egglog {
+            let _ = modules.toggle(CockpitTab::Egglog);
+        }
+        let (mut app, _) = CockpitApp::new(url.to_owned(), modules, tab);
+        app.loading = false;
+        app
+    }
+
+    #[test]
+    fn keyboard_shortcuts_respect_rio_focus_and_reject_alt_and_altgr() {
+        let mut app = test_app(DEFAULT_LOCAL_URL, CockpitTab::Panes);
+        app.filter = "aspen3".to_owned();
+        app.rio_session = Some(
+            HcRioSession::new_headless_http_snapshot("aspen3", "t1", "all", 80, 24, "hi\r\n")
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        app.rio_interactive = true;
+        app.rio_focused = true;
+
+        // While Rio is open + interactive + focused, global shortcuts MUST NOT fire.
+        let _ = app.update(Message::KeyPressed(
+            Key::Character("d".into()),
+            Modifiers::CTRL,
+        ));
+        let _ = app.update(Message::KeyPressed(
+            Key::Character("m".into()),
+            Modifiers::CTRL,
+        ));
+        let _ = app.update(Message::KeyPressed(
+            Key::Character("1".into()),
+            Modifiers::CTRL,
+        ));
+        let _ = app.update(Message::KeyPressed(
+            Key::Named(keyboard::key::Named::Escape),
+            Modifiers::empty(),
+        ));
+        assert!(!app.dark_mode);
+        assert!(!app.modules_drawer_open);
+        assert_eq!(app.tab, CockpitTab::Panes);
+        assert_eq!(app.filter, "aspen3");
+
+        // Unfocus Rio: Alt and AltGr (Ctrl+Alt) and Ctrl+Shift+D MUST NOT trigger global shortcuts.
+        app.rio_focused = false;
+        for mods in [
+            Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        ] {
+            let _ = app.update(Message::KeyPressed(Key::Character("d".into()), mods));
+            let _ = app.update(Message::KeyPressed(Key::Character("m".into()), mods));
+            assert!(!app.dark_mode, "mods {mods:?} must not toggle dark_mode");
+            assert!(
+                !app.modules_drawer_open,
+                "mods {mods:?} must not toggle modules_drawer"
+            );
+        }
+
+        // Plain Ctrl+D toggles dark mode cleanly, and Ctrl+Shift+Tab cycles backward.
+        let _ = app.update(Message::KeyPressed(
+            Key::Character("d".into()),
+            Modifiers::CTRL,
+        ));
+        assert!(app.dark_mode);
+        let prev_tab = app.tab;
+        let _ = app.update(Message::KeyPressed(
+            Key::Named(keyboard::key::Named::Tab),
+            Modifiers::CTRL | Modifiers::SHIFT,
+        ));
+        assert_ne!(app.tab, prev_tab);
+    }
+
+    #[test]
+    fn inflight_flags_reset_cleanly_on_capture_fallback_stale_events_and_endpoint_switch() {
+        let mut app = test_app(DEFAULT_LOCAL_URL, CockpitTab::Panes);
+        app.snapshot.head_rv = 1183;
+        app.snapshot.hc_connections_rv = 0;
+        // Cross-namespace CAS RV fix: must NOT fall back to fleet head_rv!
+        assert_eq!(app.current_hc_expected_rv(), None);
+        app.snapshot.hc_connections_rv = 4;
+        assert_eq!(app.current_hc_expected_rv(), Some(4));
+
+        // Simulate Rio fallback capture completion (is_poll = true or false, Ok or Err):
+        // must clear BOTH `capture_in_flight` and `pane_capture_inflight` so neither deadlocks!
+        app.pane_capture_inflight = true;
+        app.capture_in_flight = Some(("aspen3".to_owned(), "t1".to_owned()));
+        let ep = app.endpoint_gen;
+        let _ = app.update(Message::PaneCaptured(
+            ep,
+            true,
+            Err("temporary timeout".to_owned()),
+        ));
+        assert!(!app.pane_capture_inflight);
+        assert!(app.capture_in_flight.is_none());
+
+        // PaneControlAutoRenewed with stale ep_gen must NOT clobber active renew flag.
+        app.rio_session = Some(
+            HcRioSession::new_headless_http_snapshot("aspen3", "t1", "all", 80, 24, "ok\r\n")
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        app.pane_control_renew_inflight = true;
+        let _ = app.update(Message::PaneControlAutoRenewed(
+            ep.saturating_sub(1),
+            "aspen3".to_owned(),
+            "t1".to_owned(),
+            Err(MutationError::Message("stale".to_owned())),
+        ));
+        assert!(app.pane_control_renew_inflight);
+        let _ = app.update(Message::PaneControlAutoRenewed(
+            ep,
+            "aspen3".to_owned(),
+            "t1".to_owned(),
+            Err(MutationError::Message("err".to_owned())),
+        ));
+        assert!(!app.pane_control_renew_inflight);
+
+        // Stale CairnDetailLoaded for change A must NOT clear cairn_detail_loading for change B!
+        app.cairn_inspected = Some(("org/repo".to_owned(), "change-b".to_owned(), false));
+        app.cairn_detail_loading = true;
+        let _ = app.update(Message::CairnDetailLoaded(
+            ep,
+            "org/repo".to_owned(),
+            "change-a".to_owned(),
+            Err("404".to_owned()),
+        ));
+        assert!(app.cairn_detail_loading);
+        let _ = app.update(Message::CairnDetailLoaded(
+            ep,
+            "org/repo".to_owned(),
+            "change-b".to_owned(),
+            Err("404".to_owned()),
+        ));
+        assert!(!app.cairn_detail_loading);
+
+        // SwitchEndpoint trims trailing slash and resets every inflight flag cleanly.
+        app.cairn_sync_inflight = true;
+        app.slurm_cairn_dag_inflight = true;
+        app.cairn_detail_loading = true;
+        app.cairn_archived_loading = true;
+        app.pane_capture_inflight = true;
+        app.capture_in_flight = Some(("aspen3".to_owned(), "t1".to_owned()));
+        app.pane_control_renew_inflight = true;
+        app.egglog_inflight = true;
+        let _ = app.update(Message::SwitchEndpoint(
+            "https://kiln.blr.dev///".to_owned(),
+        ));
+        assert_eq!(app.url, "https://kiln.blr.dev");
+        assert!(!app.cairn_sync_inflight);
+        assert!(!app.slurm_cairn_dag_inflight);
+        assert!(!app.cairn_detail_loading);
+        assert!(!app.cairn_archived_loading);
+        assert!(!app.pane_capture_inflight);
+        assert!(app.capture_in_flight.is_none());
+        assert!(!app.pane_control_renew_inflight);
+        assert!(!app.egglog_inflight);
+        assert!(app.rio_session.is_none());
+    }
+
+    #[test]
+    fn egglog_local_remote_only_guidance_empty_guard_and_lazy_init() {
+        let mut app = test_app(DEFAULT_LOCAL_URL, CockpitTab::Egglog);
+
+        // On local http://127.0.0.1:8095, RUN REMOTE PROOF shows crystal-clear actionable guidance.
+        let _ = app.update(Message::RunEgglogRemote);
+        assert!(!app.egglog_inflight);
+        assert!(
+            app.egglog_output
+                .as_deref()
+                .is_some_and(|o| o.contains("REMOTE ONLY") && o.contains("OFFLINE CHECK"))
+        );
+
+        // Empty editor payload is cleanly rejected for both offline and remote.
+        app.egglog_editor = Some(text_editor::Content::with_text("   \n  "));
+        let _ = app.update(Message::RunEgglogOffline);
+        assert!(
+            app.egglog_output
+                .as_deref()
+                .is_some_and(|o| o.contains("empty"))
+        );
+
+        // Loading MERGE SAMPLE + OFFLINE CHECK works cleanly.
+        let _ = app.update(Message::LoadEgglogSample(SAMPLE_EGGLOG_MERGE));
+        let _ = app.update(Message::RunEgglogOffline);
+        assert!(
+            app.egglog_output
+                .as_deref()
+                .is_some_and(|o| o.contains("verified") || o.contains("semantic_merge"))
+        );
+
+        // Lazy init on EgglogEdited when egglog_editor is None.
+        app.egglog_editor = None;
+        let _ = app.update(Message::EgglogEdited(text_editor::Action::Edit(
+            text_editor::Edit::Insert(' '),
+        )));
+        assert!(app.egglog_editor.is_some());
+
+        // On remote https:// endpoint, RunEgglogRemote sets egglog_inflight and EgglogFinished resets it
+        // and enriches cryptic 404 errors.
+        let _ = app.update(Message::SwitchEndpoint(DEFAULT_REMOTE_URL.to_owned()));
+        let ep = app.endpoint_gen;
+        let _ = app.update(Message::RunEgglogRemote);
+        assert!(app.egglog_inflight);
+        let _ = app.update(Message::EgglogFinished(
+            ep,
+            Err("HTTP 404: no such route".to_owned()),
+        ));
+        assert!(!app.egglog_inflight);
+        assert!(
+            app.egglog_output
+                .as_deref()
+                .is_some_and(|o| o.contains("OFFLINE CHECK") && o.contains("SWITCH -> REMOTE"))
+        );
+    }
 }

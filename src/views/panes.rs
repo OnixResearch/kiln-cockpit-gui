@@ -13,7 +13,7 @@ use crate::core::{
     format_hc_connection_header_badge, format_herdr_pane_subtitle, format_viewing_indicator,
     is_removable_hc_connection, viewers_for_pane,
 };
-use crate::rio_terminal::{HcTransportKind, RioTerminalCanvas};
+use crate::rio_terminal::{HcTransportKind, RioTerminalAction, RioTerminalCanvas};
 use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
 use crate::views::{
     FONT_MONO, FONT_MONO_BOLD, FONT_MONO_BOLD_ITALIC, FONT_MONO_ITALIC, RIO_VIEWPORT_HEIGHT,
@@ -774,12 +774,35 @@ impl CockpitApp {
                 );
             }
 
-            if self.rio_interactive && self.rio_focused {
+            if self.rio_focused {
                 rio_left.push(signal_badge(
                     dark_p,
-                    SignalTone::Success,
+                    if self.rio_interactive {
+                        SignalTone::Success
+                    } else {
+                        SignalTone::Info
+                    },
                     "FOCUSED".to_owned(),
                 ));
+            }
+            if session.display_offset > 0 {
+                rio_left.push(signal_badge(
+                    dark_p,
+                    SignalTone::Warning,
+                    format!("SCROLL +{}", session.display_offset),
+                ));
+                rio_left.push(
+                    button(
+                        text("BOTTOM")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::sidebar_control_button_style())
+                    .padding([3, 8])
+                    .on_press(Message::RioAction(RioTerminalAction::ScrollToBottom))
+                    .into(),
+                );
             }
 
             let mut rio_right_items: Vec<Element<'_, Message>> = Vec::new();
@@ -817,6 +840,29 @@ impl CockpitApp {
             }
 
             rio_right_items.extend([
+                button(
+                    text("COPY")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::sidebar_control_button_style())
+                .padding([3, 8])
+                .on_press(Message::RioCopy)
+                .into(),
+                button(
+                    text("PASTE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::sidebar_control_button_style())
+                .padding([3, 8])
+                .on_press_maybe(
+                    (perms.can_control_panes && self.rio_interactive)
+                        .then_some(Message::RioAction(RioTerminalAction::PasteRequested)),
+                )
+                .into(),
                 button(
                     text("CTRL+C")
                         .font(FONT_MONO_BOLD)
@@ -881,8 +927,11 @@ impl CockpitApp {
 
             let rio_canvas = canvas(RioTerminalCanvas {
                 grid: &session.grid,
+                history_size: session.history_size,
+                display_offset: session.display_offset,
                 interactive: self.rio_interactive,
                 focused: self.rio_focused,
+                cursor_blink_on: self.rio_cursor_blink_on(),
                 font_normal: FONT_MONO,
                 font_bold: FONT_MONO_BOLD,
                 font_italic: FONT_MONO_ITALIC,
@@ -892,22 +941,32 @@ impl CockpitApp {
             .width(Length::Fill)
             .height(Length::Fixed(RIO_VIEWPORT_HEIGHT));
 
+            let quick_send_input = text_input("Send text to terminal…", &self.rio_quick_send)
+                .style(theme::input_style(dark_p))
+                .on_input(Message::RioQuickSendChanged)
+                .padding([6, 10])
+                .size(12)
+                .width(Length::Fill);
+            let quick_send_input = if perms.can_control_panes {
+                quick_send_input.on_submit(Message::RioQuickSendSubmit)
+            } else {
+                quick_send_input
+            };
             let quick_send_bar = row![
-                text_input("Send text to terminal…", &self.rio_quick_send)
-                    .style(theme::input_style(dark_p))
-                    .on_input(Message::RioQuickSendChanged)
-                    .on_submit(Message::RioQuickSendSubmit)
-                    .padding([6, 10])
-                    .size(12)
-                    .width(Length::Fill),
-                button(text("SEND").font(FONT_MONO_BOLD).size(11))
-                    .style(theme::primary_button_style(dark_p))
-                    .padding([6, 12])
-                    .on_press_maybe(
-                        perms
-                            .can_control_panes
-                            .then_some(Message::RioQuickSendSubmit),
-                    ),
+                quick_send_input,
+                button(
+                    text("SEND")
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::primary_button_style(dark_p))
+                .padding([6, 12])
+                .on_press_maybe(
+                    perms
+                        .can_control_panes
+                        .then_some(Message::RioQuickSendSubmit),
+                ),
             ]
             .spacing(8)
             .align_y(Alignment::Center);

@@ -56,6 +56,9 @@ pub const MAX_ZOOM: f32 = 2.25;
 pub const ZOOM_STEP: f32 = 0.15;
 /// Padding around bounding box when fitting graph into viewport.
 pub const FIT_VIEW_PADDING: f32 = 48.0;
+/// Upper bound on project-level Cairn changes projected into one interactive canvas so
+/// large live repos stay well within `rat-nodegraph` interaction bounds and remain readable.
+pub const MAX_PROJECTED_CAIRN_CHANGES: usize = 32;
 
 /// Active visual editor domain mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -600,6 +603,7 @@ struct EditorSnapshot {
     graph: Graph,
     meta: BTreeMap<NodeId, NodeMeta>,
     layout_direction: LayoutDirection,
+    export_format: ExportFormat,
     next_slug_seq: u64,
 }
 
@@ -1015,11 +1019,39 @@ impl GraphEditorState {
             return ed;
         }
 
+        // Prioritize active changes over archived changes, and bound projection so large live
+        // repos stay well within `rat-nodegraph` interaction limits and remain visually navigable.
+        let active_changes: Vec<&CairnChangeSummaryView> =
+            summary.changes.iter().filter(|c| !c.archived).collect();
+        let source_changes: Vec<&CairnChangeSummaryView> = if active_changes.is_empty() {
+            summary.changes.iter().collect()
+        } else {
+            active_changes
+        };
+        let total_candidates = source_changes.len();
+        let projected_changes: Vec<&CairnChangeSummaryView> = source_changes
+            .into_iter()
+            .take(MAX_PROJECTED_CAIRN_CHANGES)
+            .collect();
+
         let mut change_primary_node: BTreeMap<String, NodeId> = BTreeMap::new();
         let mut change_terminal_node: BTreeMap<String, NodeId> = BTreeMap::new();
+        let mut used_bases: BTreeSet<String> = BTreeSet::new();
 
-        for change in &summary.changes {
-            let base = slugify(&change.change_id);
+        for (idx, change) in projected_changes.iter().enumerate() {
+            let raw_base = slugify(&change.change_id);
+            let mut base = raw_base.clone();
+            if !used_bases.insert(base.clone()) {
+                let mut suffix = idx + 1;
+                loop {
+                    let cand = format!("{raw_base}-{suffix}");
+                    if used_bases.insert(cand.clone()) {
+                        base = cand;
+                        break;
+                    }
+                    suffix = suffix.saturating_add(1);
+                }
+            }
             let summary_text = if change.summary.trim().is_empty() {
                 format!(
                     "stage={} tasks={}/{}",
@@ -1103,11 +1135,15 @@ impl GraphEditorState {
         }
 
         // Wire cross-change `depends_on` edges as `SpecReq -> SpecReq` (`spec` port) when DAG-safe.
-        for change in &summary.changes {
+        let mut skipped_cyclic_deps = 0usize;
+        for change in &projected_changes {
             if let Some(&target_req) = change_primary_node.get(&change.change_id) {
                 for dep_id in &change.depends_on {
-                    if let Some(&source_req) = change_primary_node.get(dep_id) {
-                        let _ = ed.wire_by_label(source_req, "spec", target_req, "spec");
+                    if let Some(&source_req) = change_primary_node.get(dep_id)
+                        && let Err(GraphError::WouldCycle | GraphError::SelfLoop) =
+                            ed.wire_by_label(source_req, "spec", target_req, "spec")
+                    {
+                        skipped_cyclic_deps = skipped_cyclic_deps.saturating_add(1);
                     }
                 }
             }
@@ -1119,12 +1155,28 @@ impl GraphEditorState {
         if let Some(first) = ed.graph.node_ids().first().copied() {
             ed.select_node(first, false);
         }
-        ed.last_status = Some(format!(
-            "Projected Cairn project '{}' ({} changes -> {} nodes).",
-            summary.repository,
-            summary.changes.len(),
-            ed.graph.node_count()
-        ));
+        let mut status = if total_candidates > projected_changes.len() {
+            format!(
+                "Projected Cairn project '{}' ({}/{} changes -> {} nodes).",
+                summary.repository,
+                projected_changes.len(),
+                total_candidates,
+                ed.graph.node_count()
+            )
+        } else {
+            format!(
+                "Projected Cairn project '{}' ({} changes -> {} nodes).",
+                summary.repository,
+                projected_changes.len(),
+                ed.graph.node_count()
+            )
+        };
+        if skipped_cyclic_deps > 0 {
+            status.push_str(&format!(
+                " Skipped {skipped_cyclic_deps} cyclic depends_on edge(s)."
+            ));
+        }
+        ed.last_status = Some(status);
         let _ = change_terminal_node;
         ed
     }
@@ -1212,7 +1264,8 @@ impl GraphEditorState {
     // Domain switching & project loading
     // -----------------------------------------------------------------------
 
-    /// Switch editor domain mode (`Lattice` <-> `Cairn`), recording an undo checkpoint.
+    /// Switch editor domain mode (`Lattice` <-> `Cairn`), recording an undo checkpoint
+    /// and cleanly resetting any in-progress wiring session.
     pub fn switch_domain(&mut self, domain: EditorDomain) {
         if self.domain == domain {
             return;
@@ -1231,9 +1284,12 @@ impl GraphEditorState {
         self.zoom = next.zoom;
         self.last_error = None;
         self.last_status = next.last_status;
+        self.cancel_wiring_silent();
         self.sync_interaction();
         if let Some(first) = self.graph.node_ids().first().copied() {
             self.select_node(first, false);
+        } else {
+            self.clear_selection();
         }
     }
 
@@ -1249,9 +1305,35 @@ impl GraphEditorState {
         self.export_format = ExportFormat::Markdown;
         self.last_error = None;
         self.last_status = next.last_status;
+        self.cancel_wiring_silent();
         self.sync_interaction();
         if let Some(first) = self.graph.node_ids().first().copied() {
             self.select_node(first, false);
+        } else {
+            self.clear_selection();
+        }
+    }
+
+    /// Replace current graph with a validated imported [`GraphEditorState`] while preserving
+    /// undo history and resetting any active wiring session.
+    pub fn replace_from_imported(&mut self, next: Self) {
+        self.push_undo_checkpoint();
+        self.domain = next.domain;
+        self.workflow_name = next.workflow_name;
+        self.graph = next.graph;
+        self.graph.dag_mode = true;
+        self.meta = next.meta;
+        self.layout_direction = next.layout_direction;
+        self.next_slug_seq = next.next_slug_seq;
+        self.export_format = next.export_format.normalize_for_domain(next.domain);
+        self.last_error = None;
+        self.last_status = next.last_status;
+        self.cancel_wiring_silent();
+        self.sync_interaction();
+        if let Some(first) = self.graph.node_ids().first().copied() {
+            self.select_node(first, false);
+        } else {
+            self.clear_selection();
         }
     }
 
@@ -1270,6 +1352,7 @@ impl GraphEditorState {
             graph: self.graph.clone(),
             meta: self.meta.clone(),
             layout_direction: self.layout_direction,
+            export_format: self.export_format,
             next_slug_seq: self.next_slug_seq,
         });
         self.redo_stack.clear();
@@ -1307,6 +1390,7 @@ impl GraphEditorState {
             node.y = snap_to_grid(y, LAYOUT_GRID_SIZE);
         }
 
+        self.cancel_wiring_silent();
         self.sync_interaction();
         self.select_node(id, false);
         self.last_error = None;
@@ -1345,6 +1429,7 @@ impl GraphEditorState {
             return false;
         }
 
+        self.cancel_wiring_silent();
         self.sync_interaction();
         self.last_error = None;
         self.last_status = Some(format!("Deleted {removed} node(s)."));
@@ -1439,10 +1524,11 @@ impl GraphEditorState {
                 graph_generation: self.graph_generation,
             },
         );
+        // Ensure the wiring session always closes even if a preceding move bumped `graph_generation`.
+        self.cancel_wiring_silent();
         match validation {
             Ok(()) => self.connect_ports(source, target),
             Err(err) => {
-                let _ = reduce_nodegraph(&mut self.interaction, NodeGraphMessage::Cancel);
                 self.last_error = Some(format!("Wire rejected: {err}"));
                 Err(err)
             }
@@ -1572,6 +1658,7 @@ impl GraphEditorState {
         self.push_undo_checkpoint();
         let cfg = self.layout_config();
         auto_layout(&mut self.graph, &cfg);
+        self.cancel_wiring_silent();
         self.sync_interaction();
         self.last_error = None;
         self.last_status = Some(format!(
@@ -1592,6 +1679,7 @@ impl GraphEditorState {
         };
         let cfg = self.layout_config();
         auto_layout(&mut self.graph, &cfg);
+        self.cancel_wiring_silent();
         self.sync_interaction();
         self.last_error = None;
         self.last_status = Some(format!(
@@ -1617,6 +1705,7 @@ impl GraphEditorState {
             graph: self.graph.clone(),
             meta: self.meta.clone(),
             layout_direction: self.layout_direction,
+            export_format: self.export_format,
             next_slug_seq: self.next_slug_seq,
         });
         self.apply_snapshot(prev);
@@ -1639,6 +1728,7 @@ impl GraphEditorState {
             graph: self.graph.clone(),
             meta: self.meta.clone(),
             layout_direction: self.layout_direction,
+            export_format: self.export_format,
             next_slug_seq: self.next_slug_seq,
         });
         self.apply_snapshot(next);
@@ -1653,13 +1743,41 @@ impl GraphEditorState {
 
     /// Adjust zoom clamped to `[MIN_ZOOM, MAX_ZOOM]`.
     pub fn set_zoom(&mut self, next_zoom: f32) {
+        if !next_zoom.is_finite() {
+            return;
+        }
         self.zoom = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     }
 
     /// Pan camera by screen-space deltas `(dx, dy)`.
     pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         self.pan_x += dx;
         self.pan_y += dy;
+    }
+
+    /// Select `node_id` and pan/center the canvas viewport on that node (used by diagnostic FOCUS).
+    pub fn focus_and_center_node(&mut self, node_id: NodeId, width: f32, height: f32) -> bool {
+        let Some((cx, cy)) = self.graph.node(node_id).map(|node| {
+            let h = node_card_height(node);
+            (
+                node.x as f32 + NODE_CARD_WIDTH * 0.5,
+                node.y as f32 + h * 0.5,
+            )
+        }) else {
+            return false;
+        };
+        self.select_node(node_id, false);
+        if width.is_finite() && height.is_finite() && width > 1.0 && height > 1.0 {
+            if self.zoom < 0.75 {
+                self.zoom = 0.75;
+            }
+            self.pan_x = width * 0.5 - cx * self.zoom;
+            self.pan_y = height * 0.5 - cy * self.zoom;
+        }
+        true
     }
 
     /// Convert world coordinates to screen coordinates inside the canvas.
@@ -1677,7 +1795,12 @@ impl GraphEditorState {
 
     /// Center and scale the viewport to fit all nodes cleanly inside `(width, height)`.
     pub fn fit_to_viewport(&mut self, width: f32, height: f32) {
-        if self.graph.node_count() == 0 || width <= 1.0 || height <= 1.0 {
+        if self.graph.node_count() == 0
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 1.0
+            || height <= 1.0
+        {
             self.pan_x = FIT_VIEW_PADDING;
             self.pan_y = FIT_VIEW_PADDING;
             self.zoom = 1.0;
@@ -1779,7 +1902,7 @@ impl GraphEditorState {
             });
         }
 
-        // 2. Duplicate deterministic IDs (slugs).
+        // 2. Empty, invalid, or duplicate deterministic IDs (slugs).
         let mut slug_owners: BTreeMap<&str, Vec<NodeId>> = BTreeMap::new();
         for (&nid, meta) in &self.meta {
             let trimmed = meta.slug.trim();
@@ -1791,6 +1914,16 @@ impl GraphEditorState {
                     message: format!("Node {nid} has an empty deterministic ID."),
                 });
             } else {
+                if !is_valid_node_slug(trimmed) {
+                    diags.push(GraphDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "node.invalid_id",
+                        node_id: Some(nid),
+                        message: format!(
+                            "Node ID '{trimmed}' must contain only ASCII letters, digits, '-', '_', or '.'."
+                        ),
+                    });
+                }
                 slug_owners.entry(trimmed).or_default().push(nid);
             }
         }
@@ -2333,6 +2466,12 @@ impl GraphEditorState {
         if let Some(first) = ed.graph.node_ids().first().copied() {
             ed.select_node(first, false);
         }
+        ed.last_status = Some(format!(
+            "Imported Cairn package '{}' ({} nodes, {} edges).",
+            ed.workflow_name,
+            ed.graph.node_count(),
+            ed.graph.edge_count()
+        ));
         Ok(ed)
     }
 
@@ -2362,7 +2501,11 @@ impl GraphEditorState {
             out.push_str("- _No proposal nodes defined._\n\n");
         } else {
             for (node, meta) in proposals {
-                out.push_str(&format!("### {}\n\n{}\n\n", node.label, meta.detail));
+                out.push_str(&format!(
+                    "### {}\n\n{}\n\n",
+                    single_line_markdown(&node.label),
+                    meta.detail.trim()
+                ));
             }
         }
 
@@ -2370,7 +2513,11 @@ impl GraphEditorState {
         if !designs.is_empty() {
             out.push_str("## design.md\n\n");
             for (node, meta) in designs {
-                out.push_str(&format!("### {}\n\n{}\n\n", node.label, meta.detail));
+                out.push_str(&format!(
+                    "### {}\n\n{}\n\n",
+                    single_line_markdown(&node.label),
+                    meta.detail.trim()
+                ));
             }
         }
 
@@ -2378,7 +2525,11 @@ impl GraphEditorState {
         if !specs.is_empty() {
             out.push_str("## Specifications\n\n");
             for (node, meta) in specs {
-                out.push_str(&format!("- **{}**: {}\n", node.label, meta.detail));
+                out.push_str(&format!(
+                    "- **{}**: {}\n",
+                    single_line_markdown(&node.label),
+                    single_line_markdown(&meta.detail)
+                ));
             }
             out.push('\n');
         }
@@ -2392,7 +2543,8 @@ impl GraphEditorState {
                 let mark = if meta.completed { "x" } else { " " };
                 out.push_str(&format!(
                     "- [{mark}] **{}** — {}\n",
-                    node.label, meta.detail
+                    single_line_markdown(&node.label),
+                    single_line_markdown(&meta.detail)
                 ));
             }
             out.push('\n');
@@ -2402,7 +2554,11 @@ impl GraphEditorState {
         if !gates.is_empty() {
             out.push_str("## Verification Gates\n\n");
             for (node, meta) in gates {
-                out.push_str(&format!("- `{}`: {}\n", node.label, meta.detail));
+                out.push_str(&format!(
+                    "- `{}`: {}\n",
+                    single_line_markdown(&node.label),
+                    single_line_markdown(&meta.detail)
+                ));
             }
             out.push('\n');
         }
@@ -2411,7 +2567,11 @@ impl GraphEditorState {
         if !evidence.is_empty() {
             out.push_str("## Evidence Receipts\n\n");
             for (node, meta) in evidence {
-                out.push_str(&format!("- **{}**: {}\n", node.label, meta.detail));
+                out.push_str(&format!(
+                    "- **{}**: {}\n",
+                    single_line_markdown(&node.label),
+                    single_line_markdown(&meta.detail)
+                ));
             }
         }
 
@@ -2470,6 +2630,14 @@ impl GraphEditorState {
             .and_then(|n| n.input_ports.iter().find(|p| p.label == tgt_port_label))
             .map(|p| p.id)
             .ok_or(GraphError::NodeNotFound(tgt_node))?;
+        if self
+            .graph
+            .edges()
+            .iter()
+            .any(|e| e.source == src_port && e.target == tgt_port)
+        {
+            return Ok(());
+        }
         self.graph.add_edge(src_port, tgt_port)
     }
 
@@ -2512,7 +2680,21 @@ impl GraphEditorState {
                 target_tag: "none".to_owned(),
             });
         };
+        if self
+            .graph
+            .edges()
+            .iter()
+            .any(|e| e.source == sp && e.target == tp)
+        {
+            return Ok(());
+        }
         self.graph.add_edge(sp, tp)
+    }
+
+    fn cancel_wiring_silent(&mut self) {
+        if self.wiring_source().is_some() {
+            let _ = reduce_nodegraph(&mut self.interaction, NodeGraphMessage::Cancel);
+        }
     }
 
     fn apply_snapshot(&mut self, snap: EditorSnapshot) {
@@ -2522,7 +2704,9 @@ impl GraphEditorState {
         self.graph.dag_mode = true;
         self.meta = snap.meta;
         self.layout_direction = snap.layout_direction;
+        self.export_format = snap.export_format.normalize_for_domain(snap.domain);
         self.next_slug_seq = snap.next_slug_seq;
+        self.cancel_wiring_silent();
         self.sync_interaction();
     }
 
@@ -2575,8 +2759,9 @@ impl GraphEditorState {
     fn node_slug(&self, id: NodeId) -> String {
         self.meta
             .get(&id)
-            .map(|m| m.slug.clone())
-            .unwrap_or_else(|| format!("node-{}", id.0))
+            .map(|m| m.slug.trim())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("node-{}", id.0), ToOwned::to_owned)
     }
 
     fn node_adjacency(&self) -> (BTreeMap<NodeId, Vec<NodeId>>, BTreeMap<NodeId, Vec<NodeId>>) {
@@ -2781,12 +2966,27 @@ fn slugify(raw: &str) -> String {
     }
 }
 
+fn is_valid_node_slug(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn single_line_markdown(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn escape_nickel_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '%' if chars.peek() == Some(&'{') => {
+                out.push_str("\\%");
+            }
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -3381,5 +3581,246 @@ mod tests {
             ExportFormat::Nickel.normalize_for_domain(EditorDomain::Cairn),
             ExportFormat::Markdown
         );
+    }
+
+    #[test]
+    fn domain_switch_cancels_wiring_and_undo_restores_export_format() {
+        let mut ed = GraphEditorState::new(EditorDomain::Lattice);
+        ed.export_format = ExportFormat::Nickel;
+        let first_out = ed
+            .graph()
+            .nodes()
+            .find_map(|n| n.output_ports.first().map(|p| p.id))
+            .unwrap_or_else(|| unreachable!());
+        assert!(ed.start_wiring(first_out).is_ok());
+        assert_eq!(ed.wiring_source(), Some(first_out));
+
+        // Switching to Cairn MUST cancel any active wiring session (never leak PortId across domains!).
+        ed.switch_domain(EditorDomain::Cairn);
+        assert_eq!(ed.domain, EditorDomain::Cairn);
+        assert_eq!(ed.export_format, ExportFormat::Markdown);
+        assert!(ed.wiring_source().is_none());
+
+        // Undo restores Lattice + Nickel export format cleanly.
+        assert!(ed.undo());
+        assert_eq!(ed.domain, EditorDomain::Lattice);
+        assert_eq!(ed.export_format, ExportFormat::Nickel);
+        assert!(ed.wiring_source().is_none());
+
+        // Redo restores Cairn + Markdown.
+        assert!(ed.redo());
+        assert_eq!(ed.domain, EditorDomain::Cairn);
+        assert_eq!(ed.export_format, ExportFormat::Markdown);
+    }
+
+    #[test]
+    fn cairn_project_loader_handles_zero_one_multi_dep_cyclic_duplicate_and_large_repos() {
+        let make_change = |id: &str, deps: Vec<&str>, archived: bool| CairnChangeSummaryView {
+            repository: "OnixResearch/kiln".to_owned(),
+            change_id: id.to_owned(),
+            stage: "tasks".to_owned(),
+            archived,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 1,
+            task_total: 2,
+            depends_on: deps.into_iter().map(str::to_owned).collect(),
+            summary: format!("Summary for {id}"),
+            updated_ms: 1_700_000_000_000,
+        };
+
+        // 1. 0-change project.
+        let empty_summary = CairnProjectSummary {
+            repository: "OnixResearch/empty".to_owned(),
+            project: "empty".to_owned(),
+            changes: vec![],
+            detail: None,
+        };
+        let mut empty_ed = GraphEditorState::load_from_cairn_project(&empty_summary);
+        assert_eq!(empty_ed.graph().node_count(), 1);
+        empty_ed.fit_to_viewport(820.0, 520.0);
+        assert!(empty_ed.zoom.is_finite() && empty_ed.pan_x.is_finite());
+
+        // 2. 1-change project.
+        let one_summary = CairnProjectSummary {
+            repository: "OnixResearch/one".to_owned(),
+            project: "one".to_owned(),
+            changes: vec![make_change("single-change", vec![], false)],
+            detail: None,
+        };
+        let one_ed = GraphEditorState::load_from_cairn_project(&one_summary);
+        assert!(one_ed.graph().node_count() >= 4);
+        assert!(one_ed.validate().is_empty());
+
+        // 3. Multi-dependency + cyclic depends_on + colliding slugifiable IDs ("foo_bar" vs "foo-bar").
+        let cyclic_summary = CairnProjectSummary {
+            repository: "OnixResearch/kiln".to_owned(),
+            project: "kiln".to_owned(),
+            changes: vec![
+                make_change("foo_bar", vec!["foo-bar", "foo_bar"], false),
+                make_change("foo-bar", vec!["foo_bar"], false),
+                make_change("downstream", vec!["foo_bar", "foo_bar"], false),
+            ],
+            detail: None,
+        };
+        let cyclic_ed = GraphEditorState::load_from_cairn_project(&cyclic_summary);
+        let diags = cyclic_ed.validate();
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code == "graph.cycle" || d.code == "node.duplicate_id"),
+            "cyclic/colliding Cairn project must stay acyclic and slug-unique: {diags:?}"
+        );
+        assert!(
+            cyclic_ed
+                .last_status
+                .as_deref()
+                .is_some_and(|s| s.contains("cyclic"))
+        );
+
+        // 4. Large repo (> MAX_PROJECTED_CAIRN_CHANGES) + archived changes stays bounded & selectable.
+        let mut many = Vec::new();
+        for i in 0..50 {
+            many.push(make_change(&format!("active-{i:03}"), vec![], false));
+            many.push(make_change(&format!("arch-{i:03}"), vec![], true));
+        }
+        let large_summary = CairnProjectSummary {
+            repository: "OnixResearch/kiln".to_owned(),
+            project: "kiln".to_owned(),
+            changes: many,
+            detail: None,
+        };
+        let mut large_ed = GraphEditorState::load_from_cairn_project(&large_summary);
+        assert!(large_ed.graph().node_count() <= MAX_PROJECTED_CAIRN_CHANGES * 5);
+        assert!(large_ed.selected_node().is_some());
+        large_ed.fit_to_viewport(820.0, 520.0);
+        assert!(large_ed.zoom >= MIN_ZOOM && large_ed.zoom <= MAX_ZOOM);
+    }
+
+    #[test]
+    fn wiring_delete_source_delete_last_duplicate_edge_invalid_slug_and_focus_center() {
+        let mut ed = GraphEditorState::empty(EditorDomain::Lattice, "edge-cases");
+
+        // Add every Lattice node kind.
+        let mut ids = Vec::new();
+        for kind in LatticeNodeKind::ALL {
+            let id = ed.add_node(
+                EditorNodeKind::Lattice(kind),
+                format!("Node {}", kind.label()),
+                kind.default_detail(),
+            );
+            ids.push(id);
+        }
+        assert_eq!(ids.len(), 7);
+
+        let a = ids.first().copied().unwrap_or_else(|| unreachable!());
+        let b = ids.get(1).copied().unwrap_or_else(|| unreachable!());
+        let a_out = ed
+            .graph()
+            .node(a)
+            .and_then(|n| n.output_ports.first())
+            .map(|p| p.id)
+            .unwrap_or_else(|| unreachable!());
+        let b_in = ed
+            .graph()
+            .node(b)
+            .and_then(|n| n.input_ports.first())
+            .map(|p| p.id)
+            .unwrap_or_else(|| unreachable!());
+
+        // Start wiring, move node (bumping graph_generation), then commit -> MUST connect & close wiring!
+        assert!(ed.start_wiring(a_out).is_ok());
+        assert!(ed.move_node_live(b, 500, 320).is_ok());
+        let edge = ed
+            .commit_wiring(b_in)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(ed.wiring_source().is_none());
+        assert_eq!(ed.graph().edge_count(), 1);
+
+        // Duplicate edge rejection: edge count remains 1 and last_error is set.
+        let _ = ed.connect_ports(a_out, b_in);
+        assert_eq!(ed.graph().edge_count(), 1);
+        assert!(
+            ed.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("already exists"))
+        );
+
+        // Invalid slug character validation + empty slug validation.
+        assert!(
+            ed.update_node_metadata(b, "bad slug/name", "nix-local", 1_000)
+                .is_ok()
+        );
+        assert!(
+            ed.validate()
+                .iter()
+                .any(|d| d.code == "node.invalid_id" && d.node_id == Some(b))
+        );
+        assert!(
+            ed.update_node_metadata(b, "   ", "nix-local", 1_000)
+                .is_ok()
+        );
+        assert!(
+            ed.validate()
+                .iter()
+                .any(|d| d.code == "node.empty_id" && d.node_id == Some(b))
+        );
+
+        // Nickel export escapes `%{` interpolation safely.
+        assert!(
+            ed.update_node_properties(b, "Build %{var}", "echo \"%{HOME}\"")
+                .is_ok()
+        );
+        let ncl = ed.export_lattice_nickel();
+        assert!(ncl.contains("\\%{var}"));
+        assert!(ncl.contains("\\\"\\%{HOME}\\\""));
+
+        // Focus-and-center diagnostic jump pans viewport so offending node sits at viewport center.
+        ed.set_zoom(0.5);
+        ed.pan_by(-999.0, 777.0);
+        assert!(ed.focus_and_center_node(b, 800.0, 500.0));
+        assert_eq!(ed.selected_node(), Some(b));
+        assert!(ed.zoom >= 0.75);
+        let nb = ed.graph().node(b).unwrap_or_else(|| unreachable!());
+        let (sx, sy) = ed.world_to_screen(
+            nb.x as f32 + NODE_CARD_WIDTH * 0.5,
+            nb.y as f32 + node_card_height(nb) * 0.5,
+        );
+        assert!((sx - 400.0).abs() < 1.0, "expected x ~400, got {sx}");
+        assert!((sy - 250.0).abs() < 1.0, "expected y ~250, got {sy}");
+
+        // Deleting the active wiring source node clears wiring cleanly.
+        assert!(ed.disconnect_edge(edge).is_ok());
+        assert!(ed.start_wiring(a_out).is_ok());
+        ed.select_node(a, false);
+        assert!(ed.delete_selected());
+        assert!(ed.wiring_source().is_none());
+
+        // Deleting every remaining node (including the last node) never panics.
+        while let Some(nid) = ed.graph().node_ids().first().copied() {
+            ed.select_node(nid, false);
+            assert!(ed.delete_selected());
+        }
+        assert_eq!(ed.graph().node_count(), 0);
+        assert!(ed.selected_node().is_none());
+        assert!(ed.validate().iter().any(|d| d.code == "graph.empty"));
+        ed.run_auto_layout();
+        ed.fit_to_viewport(800.0, 500.0);
+        assert!(ed.export_lattice_json().is_ok());
+
+        // Undoable JSON import preserves undo history.
+        let imported = GraphEditorState::new_cairn_template();
+        let json = imported
+            .export_cairn_json()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let parsed =
+            GraphEditorState::import_cairn_json(&json).unwrap_or_else(|e| unreachable!("{e}"));
+        ed.replace_from_imported(parsed);
+        assert_eq!(ed.domain, EditorDomain::Cairn);
+        assert_eq!(ed.graph().node_count(), 8);
+        assert!(ed.undo());
+        assert_eq!(ed.domain, EditorDomain::Lattice);
+        assert_eq!(ed.graph().node_count(), 0);
     }
 }
