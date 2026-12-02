@@ -6,7 +6,8 @@ use iced::{Alignment, Element, Length};
 use crate::client;
 use crate::core::{
     PendingMutation, abbreviate_id, active_claim_sessions, claim_renew_minutes_for_scope,
-    classify_claim_ttl_badge, matches_filter,
+    classify_claim_ttl_badge, matches_filter, prove_claim_release, prove_claim_renew,
+    prove_session_renew, prove_token_revoke,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{FONT_MONO, FONT_MONO_BOLD, panel_header, signal_badge, wrap_row};
@@ -14,6 +15,7 @@ use crate::{CockpitApp, Message};
 
 impl CockpitApp {
     pub(crate) fn view_claims(&self, p: KilnPalette) -> Element<'_, Message> {
+        let auth = self.caller_auth_context();
         let now_ms = client::unix_now_ms();
         let active_sessions =
             active_claim_sessions(&self.snapshot.claims, &self.snapshot.claim_meta);
@@ -21,6 +23,7 @@ impl CockpitApp {
             .first()
             .map(|(s, _)| s.as_str())
             .unwrap_or("session id");
+        let can_renew_default_session = self.prove_renew_session(None).is_ok();
 
         let session_controls = row![
             text("BATCH RENEW")
@@ -42,7 +45,9 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([5, 10])
-            .on_press(Message::RequestRenewSession(None)),
+            .on_press_maybe(
+                can_renew_default_session.then_some(Message::RequestRenewSession(None))
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -53,6 +58,9 @@ impl CockpitApp {
             let mut session_items: Vec<Element<'_, Message>> =
                 Vec::with_capacity(active_sessions.len());
             for (sess, sess_count) in &active_sessions {
+                let chip_msg = prove_session_renew(&auth, sess)
+                    .ok()
+                    .map(|_| Message::RequestRenewSession(Some(sess.clone())));
                 session_items.push(
                     button(
                         text(format!("{sess} ({sess_count})"))
@@ -62,7 +70,7 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([4, 8])
-                    .on_press(Message::RequestRenewSession(Some(sess.clone())))
+                    .on_press_maybe(chip_msg)
                     .into(),
                 );
             }
@@ -115,6 +123,39 @@ impl CockpitApp {
                     .width(Length::Fill),
             );
 
+            let expires_ms = claim_meta.and_then(|m| m.expires_ms).or(c.expires_ms);
+            let is_open = c.state.as_deref().is_none_or(|s| {
+                s.trim().eq_ignore_ascii_case("open") || s.trim().eq_ignore_ascii_case("active")
+            });
+            let holder_host = claim_meta
+                .and_then(|m| m.host.as_deref())
+                .or_else(|| c.holder.rsplit_once('@').map(|(_, host)| host));
+            let renew_msg = prove_claim_renew(
+                &auth,
+                &c.identity,
+                c.fence,
+                is_open,
+                expires_ms,
+                now_ms,
+                holder_host,
+            )
+            .ok()
+            .map(|witness| {
+                Message::RequestMutation(PendingMutation::RenewClaim {
+                    witness,
+                    scope: c.scope.clone(),
+                })
+            });
+            let release_msg =
+                prove_claim_release(&auth, &c.identity, c.fence, is_open, holder_host)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::ReleaseClaim {
+                            witness,
+                            scope: c.scope.clone(),
+                        })
+                    });
+
             let claim_row = row![
                 column![
                     title_row,
@@ -136,11 +177,7 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 10])
-                .on_press(Message::RequestMutation(PendingMutation::RenewClaim {
-                    identity: c.identity.clone(),
-                    fence: c.fence,
-                    scope: c.scope.clone(),
-                })),
+                .on_press_maybe(renew_msg),
                 button(
                     text("RELEASE")
                         .font(FONT_MONO_BOLD)
@@ -149,13 +186,7 @@ impl CockpitApp {
                 )
                 .style(theme::danger_button_style(p))
                 .padding([5, 10])
-                .on_press(Message::RequestMutation(
-                    PendingMutation::ReleaseClaim {
-                        identity: c.identity.clone(),
-                        fence: c.fence,
-                        scope: c.scope.clone(),
-                    }
-                )),
+                .on_press_maybe(release_msg),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -261,6 +292,12 @@ impl CockpitApp {
             .align_y(Alignment::Center);
 
             if !is_revoked {
+                let auth = self.caller_auth_context();
+                let revoke_msg = prove_token_revoke(&auth, &tok.token_id, is_revoked)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::RevokeToken { witness })
+                    });
                 tok_row = tok_row.push(
                     button(
                         text("REVOKE")
@@ -270,11 +307,7 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(p))
                     .padding([5, 10])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::RevokeToken {
-                            token_id: tok.token_id.clone(),
-                        },
-                    )),
+                    .on_press_maybe(revoke_msg),
                 );
             }
 

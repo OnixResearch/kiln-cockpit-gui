@@ -25,17 +25,19 @@ use kiln_fleet_core::wire_types::{
 use crate::client::{MutationError, MutationOutcome, WatchStepOutcome};
 use crate::core::{
     AutoscaleDecisionView, AutoscaleProviderKind, COCKPIT_MODULES, CairnArtifactTab,
-    CairnChangeDetailView, CairnChangeSummaryView, CairnStageFilter, CairnTaskItemView,
-    CairnValidationResultView, ClaimItemMeta, ClaimRow, CockpitModuleConfig, CockpitSnapshot,
-    CockpitTab, ConflictBanner, ConflictKind, FinalizerRow, HC_ALL_CONNECTION_ID, HerdrPaneMeta,
-    HerdrScrollMetrics, LivePolicyView, MachineConditionSummary, MachineRow, MergeQueueFilter,
-    MergeTrainActiveBatchView, MergeTrainAllowlistRuleView, MergeTrainBisectPhaseView,
-    MergeTrainBisectView, MergeTrainConflictLocationView, MergeTrainEntryView, MergeTrainEventView,
+    CairnChangeDetailView, CairnChangeSummaryView, CairnPromoteInput, CairnStageFilter,
+    CairnTaskItemView, CairnValidationResultView, CallerAuthContext, ClaimItemMeta, ClaimRow,
+    CockpitModuleConfig, CockpitSnapshot, CockpitTab, ConflictBanner, ConflictKind, FinalizerRow,
+    HC_ALL_CONNECTION_ID, HerdrPaneMeta, HerdrScrollMetrics, LivePolicyView,
+    MachineConditionSummary, MachineRow, MergeQueueFilter, MergeTrainActiveBatchView,
+    MergeTrainAllowlistRuleView, MergeTrainBisectPhaseView, MergeTrainBisectView,
+    MergeTrainConflictLocationView, MergeTrainEntryView, MergeTrainEventView,
     MergeTrainMetricsView, MergeTrainNextBatchPreviewView, MergeTrainPathMatchRuleView,
     MergeTrainPolicySummaryView, MergeTrainSkippedPrPreviewView, MergeTrainStatusView, PaneRow,
     PendingMutation, PrApprovalView, ProjectRecordView, ReconcilePlanSummary, RemediationPreview,
     SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, WatchEventFrame, WatchPollBatch, WorkItemMeta,
     WorkQueueSummary, WorkRow, WorkStatusFilter, WorkloadIdentityView, pane_meta_key,
+    prove_cairn_promote, prove_dispatch_toggle, prove_finalizer_force_clear, prove_machine_pause,
     work_meta_key,
 };
 use crate::graph_editor::{CairnNodeKind, EditorDomain, EditorNodeKind, LatticeNodeKind};
@@ -1249,6 +1251,12 @@ fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
         let id = format!("claim-{i:03}-deadbeefcafebabe");
         let scope =
             format!("{repo} crates/kiln-web-service/src/components/module_{i:02}_subsystem");
+        let ttl_offset_ms = match i % 3 {
+            0 => 4 * 60 * 1_000,
+            1 => 18 * 60 * 1_000,
+            _ => 55 * 60 * 1_000,
+        };
+        let exp = now_ms.saturating_add(ttl_offset_ms);
         claims.push(ClaimRow {
             identity: id.clone(),
             fence: 1900 + i as u64,
@@ -1257,16 +1265,13 @@ fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
             purpose: format!(
                 "Implementing deterministic layout verification and property-based fuzzer pass #{i}"
             ),
+            expires_ms: Some(exp),
+            state: Some("open".to_owned()),
         });
-        let ttl_offset_ms = match i % 3 {
-            0 => 4 * 60 * 1_000,
-            1 => 18 * 60 * 1_000,
-            _ => 55 * 60 * 1_000,
-        };
         claim_meta.insert(
             id,
             ClaimItemMeta {
-                expires_ms: Some(now_ms.saturating_add(ttl_offset_ms)),
+                expires_ms: Some(exp),
                 session: Some(format!("agy-session-{:02}", i % 4)),
                 tool: Some("antigravity".to_owned()),
                 host: Some("aspen3".to_owned()),
@@ -1999,9 +2004,7 @@ fn build_populated_app(tab: CockpitTab) -> Result<CockpitApp, String> {
     modules.enable(CockpitTab::Egglog);
     let (mut app, _) = CockpitApp::new("http://127.0.0.1:8095".to_owned(), modules, tab);
     app.loading = false;
-    app.snapshot = dense_cockpit_snapshot()?;
-    app.last_watch_rv = app.snapshot.head_rv;
-    app.gauges.set_targets(&app.snapshot.machines);
+    app.apply_loaded_snapshot(dense_cockpit_snapshot()?);
     app.live_policy = Some(LivePolicyView {
         generation: 17,
         autonomous_reconcile: true,
@@ -2178,9 +2181,22 @@ fn exhaustive_sweep_all_views_and_viewports_passes_invariants() -> Result<(), St
 
                 // State B: Dense snapshot with ALL drawers, banners, forms & inspectors open
                 app.modules_drawer_open = true;
+                let peer_auth = CallerAuthContext {
+                    connected: true,
+                    role: TokenRole::Admin,
+                    is_peer_operator: true,
+                    principal: "britton@onix.dev",
+                    machine: "britton-desktop-primary-workstation",
+                    allowed_repos: &[],
+                };
                 app.pending = Some(PendingMutation::PauseMachine {
-                    machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
-                    pause: true,
+                    witness: prove_machine_pause(
+                        &peer_auth,
+                        "aspen3-gpu-cluster-node-us-east-01",
+                        &[],
+                        &BTreeSet::new(),
+                    )
+                    .map_err(|b| b.reason())?,
                     reason: "scheduled kernel update".to_owned(),
                 });
                 app.conflict_banner = Some(ConflictBanner {
@@ -2363,9 +2379,20 @@ fn bombadil_randomized_explorer_multi_seed_1100_steps() -> Result<(), String> {
                 }
                 7 => {
                     // Request a confirmation modal, inspect it, then press Escape and verify it ALWAYS closes!
-                    let _ = app.update(Message::RequestMutation(PendingMutation::DispatchPause {
-                        pause: true,
-                    }));
+                    let peer_auth = CallerAuthContext {
+                        connected: true,
+                        role: TokenRole::Admin,
+                        is_peer_operator: true,
+                        principal: "britton@onix.dev",
+                        machine: "britton-desktop-primary-workstation",
+                        allowed_repos: &[],
+                    };
+                    if let Ok(witness) = prove_dispatch_toggle(&peer_auth, "running", true) {
+                        let _ =
+                            app.update(Message::RequestMutation(PendingMutation::DispatchPause {
+                                witness,
+                            }));
+                    }
                     let ctx = format!(
                         "seed={seed:#x} step={step}-modal tab={} {}x{}",
                         app.tab.as_str(),
@@ -2643,15 +2670,26 @@ fn bombadil_randomized_explorer_multi_seed_1100_steps() -> Result<(), String> {
                     let _ = app.update(Message::SubmitSlurmJobForm);
                 }
                 _ => {
-                    // Malformed finalizer reason / empty prompt validation
+                    // Malformed finalizer reason cannot mint a witness (compile-time & runtime fail-closed).
                     let _ = app.update(Message::FinalizerReasonChanged("   ".to_owned()));
-                    let _ = app.update(Message::RequestMutation(
-                        PendingMutation::ForceClearFinalizer {
-                            attempt_id: "att_stuck_0196f8a1b2c3".to_owned(),
-                            key: "worktree_pruned".to_owned(),
-                            reason: "   ".to_owned(),
-                        },
-                    ));
+                    let auth = app.caller_auth_context();
+                    if prove_finalizer_force_clear(
+                        &auth,
+                        "att_stuck_0196f8a1b2c3",
+                        "finalizer_stuck",
+                        &["worktree_pruned"],
+                        "worktree_pruned",
+                        "   ",
+                    )
+                    .is_ok()
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::BehavioralInvariant,
+                            context: format!("seed={seed:#x} step={step}"),
+                            detail: "blank finalizer reason minted a VerifiedFinalizerForceClear"
+                                .to_owned(),
+                        });
+                    }
                     let _ = app.update(Message::DismissNotice);
                 }
             }
@@ -2805,7 +2843,17 @@ fn empty_readonly_paused_and_wave_receipt_edge_states_pass_invariants() -> Resul
     // 3. Behavioral invariant: Esc priority chain (pending -> modules drawer -> filter)
     //    and min-1 enabled module enforcement.
     let _ = app.update(Message::SelectTab(CockpitTab::Machines));
-    app.pending = Some(PendingMutation::DispatchPause { pause: true });
+    let peer_auth = CallerAuthContext {
+        connected: true,
+        role: TokenRole::Admin,
+        is_peer_operator: true,
+        principal: "britton@onix.dev",
+        machine: "britton-desktop-primary-workstation",
+        allowed_repos: &[],
+    };
+    app.pending = Some(PendingMutation::DispatchPause {
+        witness: prove_dispatch_toggle(&peer_auth, "running", true).map_err(|b| b.reason())?,
+    });
     app.modules_drawer_open = true;
     app.filter = "aspen3".to_owned();
 
@@ -2904,13 +2952,33 @@ fn live_scale_zero_gpu_and_pinned_confirm_bar_invariants() -> Result<(), String>
 
     // 2. Pinned confirmation modal must render visible above the fold on every tab
     app.tab = CockpitTab::Cairn;
+    let peer_auth = CallerAuthContext {
+        connected: true,
+        role: TokenRole::Admin,
+        is_peer_operator: true,
+        principal: "britton@onix.dev",
+        machine: "britton-desktop-primary-workstation",
+        allowed_repos: &[],
+    };
     app.pending = Some(PendingMutation::CairnPromote {
-        repository: "onixresearch/kiln".to_owned(),
-        change_id: "add-kiln-deterministic-fuzzer-pipeline-000".to_owned(),
-        priority: 75,
+        witness: prove_cairn_promote(
+            &peer_auth,
+            &CairnPromoteInput {
+                repository: "onixresearch/kiln",
+                change_id: "add-kiln-deterministic-fuzzer-pipeline-000",
+                project_has_checkout: true,
+                is_dispatchable: true,
+                archived: false,
+                validation_passed: true,
+                task_done: 1,
+                task_total: 4,
+                priority: 75,
+                budget_attempts: 3,
+            },
+        )
+        .map_err(|b| b.reason())?,
         interactive: true,
         permitted_paths: Vec::new(),
-        budget_attempts: 3,
     });
     violations.extend(inspect_app_view(
         &app,
@@ -4433,9 +4501,22 @@ fn pass5_adversarial_strings_unicode_ansi_offline_and_simultaneous_banners() -> 
             current_blake3: Some("a".repeat(64)),
             holder: Some("alice@onix.dev".to_owned()),
         });
+        let peer_auth = CallerAuthContext {
+            connected: true,
+            role: TokenRole::Admin,
+            is_peer_operator: true,
+            principal: "britton@onix.dev",
+            machine: "britton-desktop-primary-workstation",
+            allowed_repos: &[],
+        };
         app.pending = Some(PendingMutation::PauseMachine {
-            machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
-            pause: true,
+            witness: prove_machine_pause(
+                &peer_auth,
+                "aspen3-gpu-cluster-node-us-east-01",
+                &[],
+                &BTreeSet::new(),
+            )
+            .map_err(|b| b.reason())?,
             reason: long_reason.clone(),
         });
         app.notice = Some(format!("Notice café 日本語: {}", "x".repeat(160)));
@@ -4778,5 +4859,1323 @@ fn work_queue_live_slurm_subview_invariants_and_detail_log_parsing() -> Result<(
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn completed_or_unlaunchable_cairn_changes_cannot_trigger_live_slurm_launch() -> Result<(), String>
+{
+    use crate::core::{
+        CairnChangeSummaryView, CairnDagLaunchability, evaluate_cairn_dag_launchability,
+        slurm_cairn_dag_candidate_changes,
+    };
+
+    let mut app = build_populated_app(CockpitTab::Cairn)?;
+    app.slurm_cairn_dag_open = true;
+    app.snapshot.projects.push(ProjectRecordView {
+        repository: "onixcomputer/onix-core".to_owned(),
+        project: "onix-core-ext".to_owned(),
+        checkout: Some("/home/brittonr/git/onixcomputer/onix-core".to_owned()),
+        mode: "dispatchable".to_owned(),
+        source: "dynamic".to_owned(),
+        enabled: true,
+        cairn_detected: true,
+        added_at_ms: 1_796_228_000_000,
+    });
+    app.snapshot.cairn_changes = vec![
+        CairnChangeSummaryView {
+            repository: "onixcomputer/onix-core".to_owned(),
+            change_id: "done-only".to_owned(),
+            stage: "ready".to_owned(),
+            archived: false,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 60,
+            task_total: 60,
+            depends_on: Vec::new(),
+            summary: "Already finished all tasks".to_owned(),
+            updated_ms: 1_796_228_000_000,
+        },
+        CairnChangeSummaryView {
+            repository: "onixcomputer/onix-core".to_owned(),
+            change_id: "archived-change".to_owned(),
+            stage: "archived".to_owned(),
+            archived: true,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 0,
+            task_total: 4,
+            depends_on: Vec::new(),
+            summary: "Archived".to_owned(),
+            updated_ms: 1_796_228_000_000,
+        },
+        CairnChangeSummaryView {
+            repository: "onixresearch/cyclic".to_owned(),
+            change_id: "cyc-a".to_owned(),
+            stage: "ready".to_owned(),
+            archived: false,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 0,
+            task_total: 2,
+            depends_on: vec!["cyc-b".to_owned()],
+            summary: "Cycle A".to_owned(),
+            updated_ms: 1_796_228_000_000,
+        },
+        CairnChangeSummaryView {
+            repository: "onixresearch/cyclic".to_owned(),
+            change_id: "cyc-b".to_owned(),
+            stage: "ready".to_owned(),
+            archived: false,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 0,
+            task_total: 2,
+            depends_on: vec!["cyc-a".to_owned()],
+            summary: "Cycle B".to_owned(),
+            updated_ms: 1_796_228_000_000,
+        },
+    ];
+    app.slurm_cairn_dag_form.repository = "onixcomputer/onix-core".to_owned();
+    app.slurm_cairn_dag_form.root_change_id = None;
+
+    assert_eq!(
+        evaluate_cairn_dag_launchability(
+            &app.snapshot.cairn_changes,
+            "onixcomputer/onix-core",
+            None,
+        ),
+        CairnDagLaunchability::AllTasksCompleted { active_nodes: 1 }
+    );
+    assert!(
+        slurm_cairn_dag_candidate_changes(&app.snapshot.cairn_changes, "onixcomputer/onix-core")
+            .is_empty()
+    );
+
+    // 1. UI layout invariants pass in light & dark modes at 800x600 and 1532x966.
+    let tags = WidgetTags::probe();
+    let mut violations = Vec::new();
+    for dark in [false, true] {
+        app.dark_mode = dark;
+        for vp in [Size::new(800.0, 600.0), Size::new(1532.0, 966.0)] {
+            violations.extend(inspect_app_view(
+                &app,
+                vp,
+                &tags,
+                &format!("cairn-all-done dark={dark} {}x{}", vp.width, vp.height),
+            ));
+        }
+    }
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
+
+    // 2. Programmatic defense-in-depth: live launch MUST NEVER arm pending_mutation
+    // for completed changes, all-completed repos, archived roots, cyclic DAGs, or disabled Slurm.
+    for (repo, root) in [
+        ("onixcomputer/onix-core", Some("done-only")),
+        ("onixcomputer/onix-core", None),
+        ("onixcomputer/onix-core", Some("archived-change")),
+        ("onixresearch/cyclic", Some("cyc-a")),
+        ("onixresearch/cyclic", None),
+    ] {
+        app.pending = None;
+        app.notice = None;
+        let _ = if let Some(cid) = root {
+            app.update(Message::RunSlurmCairnDagForChange {
+                repository: repo.to_owned(),
+                change_id: cid.to_owned(),
+                dry_run: false,
+            })
+        } else {
+            app.slurm_cairn_dag_form.repository = repo.to_owned();
+            app.slurm_cairn_dag_form.root_change_id = None;
+            app.update(Message::RunSlurmCairnDag { dry_run: false })
+        };
+        if app.pending.is_some() {
+            return Err(format!(
+                "unlaunchable Cairn selection ({repo}, {root:?}) unexpectedly armed pending"
+            ));
+        }
+        if app.notice.is_none() {
+            return Err(format!(
+                "unlaunchable Cairn selection ({repo}, {root:?}) did not set refusal notice"
+            ));
+        }
+    }
+
+    // 3. Adding an incomplete change DOES allow live launch (unless Slurm is disabled).
+    app.snapshot.cairn_changes.push(CairnChangeSummaryView {
+        repository: "onixcomputer/onix-core".to_owned(),
+        change_id: "still-open".to_owned(),
+        stage: "ready".to_owned(),
+        archived: false,
+        has_proposal: true,
+        has_design: true,
+        has_tasks: true,
+        task_done: 1,
+        task_total: 4,
+        depends_on: Vec::new(),
+        summary: "Remaining work".to_owned(),
+        updated_ms: 1_796_228_000_000,
+    });
+    app.pending = None;
+    let _ = app.update(Message::RunSlurmCairnDagForChange {
+        repository: "onixcomputer/onix-core".to_owned(),
+        change_id: "still-open".to_owned(),
+        dry_run: false,
+    });
+    if app.pending.is_none() {
+        return Err("incomplete active Cairn change should arm pending".to_owned());
+    }
+
+    // 4. When Slurm is disabled, even incomplete active changes cannot arm live launch.
+    if let Some(slurm) = app.snapshot.slurm_status.as_mut() {
+        slurm.enabled = false;
+    }
+    app.pending = None;
+    let _ = app.update(Message::RunSlurmCairnDagForChange {
+        repository: "onixcomputer/onix-core".to_owned(),
+        change_id: "still-open".to_owned(),
+        dry_run: false,
+    });
+    if app.pending.is_some() {
+        return Err("disabled Slurm must never arm live launch pending".to_owned());
+    }
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn all_views_illegal_mutations_are_unrepresentable() -> Result<(), String> {
+    use crate::core::{
+        CairnCreateForm, CairnDependInput, LivePolicyReloadMode, MergeTrainEnqueueForm,
+        PaneInputKind, ProjectEnrollForm, SlurmSubmitForm, WorkAdmitForm, prove_attempt_interrupt,
+        prove_attempt_prompt, prove_cairn_archive, prove_cairn_depend, prove_cairn_promote,
+        prove_claim_release, prove_claim_renew, prove_compute_scale_apply, prove_dispatch_toggle,
+        prove_finalizer_force_clear, prove_hc_connection_remove, prove_live_policy_reload,
+        prove_machine_resume, prove_merge_train_dequeue, prove_merge_train_flush,
+        prove_merge_train_pause, prove_merge_train_reorder, prove_merge_train_resume,
+        prove_pane_window_input, prove_pr_approval_decision, prove_remediation_apply,
+        prove_slurm_cancel, prove_token_revoke, prove_work_budget_reset, prove_work_reprioritize,
+    };
+    use crate::rio_terminal::RioTerminalAction;
+    use kiln_fleet_core::autoscaler::ComputeProviderKind;
+
+    let tags = WidgetTags::probe();
+    let mut violations = Vec::new();
+    let all_tabs = [
+        CockpitTab::Machines,
+        CockpitTab::Claims,
+        CockpitTab::Work,
+        CockpitTab::MergeQueue,
+        CockpitTab::Panes,
+        CockpitTab::Cairn,
+        CockpitTab::Editor,
+        CockpitTab::Egglog,
+    ];
+
+    let make_whoami = |role: TokenRole,
+                       token_id: Option<&str>,
+                       allowed_repos: Vec<&str>,
+                       machine: &str|
+     -> CallerWhoamiDto {
+        let is_admin = matches!(role, TokenRole::Admin);
+        CallerWhoamiDto {
+            principal: "tester@onix.dev".to_owned(),
+            machine: machine.to_owned(),
+            user_login: Some("tester@onix.dev".to_owned()),
+            token_id: token_id.map(ToOwned::to_owned),
+            role,
+            allowed_repos: allowed_repos.into_iter().map(ToOwned::to_owned).collect(),
+            can_mutate_work: !matches!(role, TokenRole::ReadOnly),
+            can_write_cairn: matches!(role, TokenRole::RepoWriter | TokenRole::Admin),
+            can_manage_projects: is_admin,
+            can_control_panes: !matches!(role, TokenRole::ReadOnly),
+            is_admin,
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Role Matrix + Global Header (G1) + Layout Invariants (light/dark, 800x600 & 1532x966)
+    // -------------------------------------------------------------------------
+    let role_cases: Vec<(&str, Option<CallerWhoamiDto>)> = vec![
+        (
+            "read-only",
+            Some(make_whoami(
+                TokenRole::ReadOnly,
+                Some("tok_ro"),
+                vec!["*"],
+                "audit-box",
+            )),
+        ),
+        (
+            "pr-author",
+            Some(make_whoami(
+                TokenRole::PrAuthor,
+                Some("tok_pr"),
+                vec!["*"],
+                "pr-box",
+            )),
+        ),
+        (
+            "repo-writer-wild",
+            Some(make_whoami(
+                TokenRole::RepoWriter,
+                Some("tok_rw"),
+                vec!["*"],
+                "dev-box",
+            )),
+        ),
+        (
+            "repo-writer-narrow",
+            Some(make_whoami(
+                TokenRole::RepoWriter,
+                Some("tok_rw_narrow"),
+                vec!["onixresearch/only-this"],
+                "dev-box",
+            )),
+        ),
+        (
+            "admin-token",
+            Some(make_whoami(
+                TokenRole::Admin,
+                Some("tok_admin_non_peer"),
+                vec!["*"],
+                "admin-laptop",
+            )),
+        ),
+        ("whoami-none", None),
+    ];
+
+    for (label, whoami) in &role_cases {
+        let mut app = build_populated_app(CockpitTab::Machines)?;
+        app.snapshot.whoami.clone_from(whoami);
+        let auth = app.caller_auth_context();
+
+        // G1: Every non-peer caller (including Admin-with-token & whoami: None) is blocked from DispatchPause
+        assert!(
+            prove_dispatch_toggle(&auth, "running", true).is_err(),
+            "G1: role={label} must not prove DispatchPause"
+        );
+        // Also peer-operator cannot toggle to the already-active state (no-op rejected).
+        let peer_auth = CallerAuthContext {
+            connected: true,
+            role: TokenRole::Admin,
+            is_peer_operator: true,
+            principal: "britton",
+            machine: "britton-desktop",
+            allowed_repos: &[],
+        };
+        assert!(
+            prove_dispatch_toggle(&peer_auth, "unreachable", true).is_err(),
+            "G1: toggling dispatch when state is unreachable must fail"
+        );
+        assert!(
+            prove_dispatch_toggle(&peer_auth, "unknown", false).is_err(),
+            "G1: toggling dispatch when state is unknown must fail"
+        );
+
+        // Render check across Views 01..08 in light & dark at 800x600 and 1532x966
+        // (sample 2 roles across all 8 views and all roles across critical views to keep runtime fast)
+        let tabs_to_render: &[CockpitTab] = if *label == "read-only" || *label == "admin-token" {
+            &all_tabs
+        } else {
+            &[
+                CockpitTab::Machines,
+                CockpitTab::Claims,
+                CockpitTab::Work,
+                CockpitTab::MergeQueue,
+                CockpitTab::Panes,
+                CockpitTab::Cairn,
+            ]
+        };
+        for &tab in tabs_to_render {
+            let _ = app.update(Message::SelectTab(tab));
+            for dark in [false, true] {
+                app.dark_mode = dark;
+                for vp in [Size::new(800.0, 600.0), Size::new(1532.0, 966.0)] {
+                    let ctx = format!(
+                        "witness-matrix role={label} tab={} dark={dark} {}x{}",
+                        tab.as_str(),
+                        vp.width as u32,
+                        vp.height as u32
+                    );
+                    violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. View 01 — Machines (M1–M7)
+    // -------------------------------------------------------------------------
+    {
+        let mut app = build_populated_app(CockpitTab::Machines)?;
+        let peer_whoami = make_whoami(
+            TokenRole::Admin,
+            None,
+            vec!["*"],
+            "britton-desktop-primary-workstation",
+        );
+        app.snapshot.whoami = Some(peer_whoami.clone());
+        let peer_auth = CallerAuthContext::from_whoami(Some(&peer_whoami), true);
+
+        // M1: Degraded paused host cannot be resumed
+        assert!(
+            prove_machine_resume(&peer_auth, "aspen4-aarch64-builder-node", true).is_err(),
+            "M1: degraded paused host must not prove resume"
+        );
+
+        // M2: Non-admin LivePolicy reload rejected
+        let rw_whoami = make_whoami(TokenRole::RepoWriter, Some("tok_rw"), vec!["*"], "dev-box");
+        let rw_auth = CallerAuthContext::from_whoami(Some(&rw_whoami), true);
+        assert!(
+            prove_live_policy_reload(&rw_auth, LivePolicyReloadMode::ReloadDisk).is_err(),
+            "M2: RepoWriter must not reload live policy"
+        );
+        assert!(
+            prove_live_policy_reload(&rw_auth, LivePolicyReloadMode::Reconcile).is_err(),
+            "M2: RepoWriter must not toggle autonomous_reconcile"
+        );
+
+        // M3: Fail-closed compute providers (CloudApi, BareMetalWake, DryRun, disabled Slurm)
+        for bad_provider in [
+            ComputeProviderKind::CloudApi,
+            ComputeProviderKind::BareMetalWake,
+            ComputeProviderKind::DryRun,
+        ] {
+            assert!(
+                prove_compute_scale_apply(&peer_auth, "nix-builders", bad_provider, true).is_err(),
+                "M3: provider {bad_provider:?} must fail closed"
+            );
+        }
+        assert!(
+            prove_compute_scale_apply(&peer_auth, "slurm-pool", ComputeProviderKind::Slurm, false)
+                .is_err(),
+            "M3: disabled Slurm provider must fail closed"
+        );
+
+        // M4: Terminal Slurm job cancel & RepoWriter cancel rejected
+        let readiness =
+            crate::core::slurm_readiness_from_status(app.snapshot.slurm_status.as_ref());
+        for terminal_state in ["COMPLETED", "FAILED", "CANCELLED", "TIMEOUT"] {
+            assert!(
+                prove_slurm_cancel(
+                    &peer_auth,
+                    readiness.as_ref(),
+                    "slurm:48291",
+                    terminal_state
+                )
+                .is_err(),
+                "M4: terminal Slurm job ({terminal_state}) must not prove cancel"
+            );
+        }
+        assert!(
+            prove_slurm_cancel(&rw_auth, readiness.as_ref(), "slurm:48291", "RUNNING").is_err(),
+            "M4: RepoWriter must not prove Slurm cancel"
+        );
+
+        // M5: Slurm submit with full capacity, unknown partition, empty command, or slurm_status == None
+        app.slurm_submit_form = SlurmSubmitForm {
+            partition: "gpu-h100".to_owned(),
+            cpus: "4".to_owned(),
+            gpus: "0".to_owned(),
+            mem_mb: "4096".to_owned(),
+            time_min: "30".to_owned(),
+            command: "   ".to_owned(),
+        };
+        app.pending = None;
+        let _ = app.update(Message::SubmitSlurmJobForm);
+        assert!(
+            app.pending.is_none(),
+            "M5: empty command must never arm Slurm submit"
+        );
+
+        app.slurm_submit_form.command = "echo hi".to_owned();
+        app.slurm_submit_form.partition = "nonexistent-partition".to_owned();
+        let _ = app.update(Message::SubmitSlurmJobForm);
+        assert!(
+            app.pending.is_none(),
+            "M5: unknown partition must never arm Slurm submit"
+        );
+
+        app.slurm_submit_form.partition = "gpu-h100".to_owned();
+        if let Some(slurm) = app.snapshot.slurm_status.as_mut() {
+            slurm.active_jobs = slurm.max_in_flight;
+        }
+        let _ = app.update(Message::SubmitSlurmJobForm);
+        assert!(
+            app.pending.is_none(),
+            "M5: full Slurm capacity must never arm Slurm submit"
+        );
+
+        app.snapshot.slurm_status = None;
+        let _ = app.update(Message::SubmitSlurmJobForm);
+        assert!(
+            app.pending.is_none(),
+            "M5: slurm_status == None must fail closed"
+        );
+
+        // M6: PrAuthor & ReadOnly cannot apply remediation
+        let pr_whoami = make_whoami(TokenRole::PrAuthor, Some("tok_pr"), vec!["*"], "pr-box");
+        let pr_auth = CallerAuthContext::from_whoami(Some(&pr_whoami), true);
+        assert!(
+            prove_remediation_apply(&pr_auth, "onixresearch/kiln:cand-1:cargo-test").is_err(),
+            "M6: PrAuthor must not prove remediation apply"
+        );
+
+        // M7: running-phase finalizer, token-admin, and empty reason rejected
+        assert!(
+            prove_finalizer_force_clear(
+                &peer_auth,
+                "att-running",
+                "running",
+                &["worktree_pruned"],
+                "worktree_pruned",
+                "verified clean",
+            )
+            .is_err(),
+            "M7: running-phase finalizer must not prove force-clear"
+        );
+        assert!(
+            prove_finalizer_force_clear(
+                &peer_auth,
+                "att-stuck",
+                "finalizer_stuck",
+                &["worktree_pruned"],
+                "worktree_pruned",
+                "   ",
+            )
+            .is_err(),
+            "M7: blank reason must not prove force-clear"
+        );
+        let tok_admin = make_whoami(TokenRole::Admin, Some("tok_adm"), vec!["*"], "laptop");
+        let tok_admin_auth = CallerAuthContext::from_whoami(Some(&tok_admin), true);
+        assert!(
+            prove_finalizer_force_clear(
+                &tok_admin_auth,
+                "att-stuck",
+                "finalizer_stuck",
+                &["worktree_pruned"],
+                "worktree_pruned",
+                "verified clean",
+            )
+            .is_err(),
+            "M7: API-token Admin must not prove peer-only force-clear"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. View 02 — Claims & Tokens (C1–C4)
+    // -------------------------------------------------------------------------
+    {
+        let mut app = build_populated_app(CockpitTab::Claims)?;
+        let now_ms = app.snapshot.observed_at_ms;
+        let peer_whoami = make_whoami(TokenRole::Admin, None, vec!["*"], "britton-desktop");
+        let peer_auth = CallerAuthContext::from_whoami(Some(&peer_whoami), true);
+
+        // C1: Expired claim cannot be renewed
+        assert!(
+            prove_claim_renew(
+                &peer_auth,
+                "claim-001",
+                1900,
+                true,
+                Some(now_ms.saturating_sub(1_000)),
+                now_ms,
+                Some("britton-desktop"),
+            )
+            .is_err(),
+            "C1: expired claim must not prove renew"
+        );
+
+        // C2: Foreign-host non-operator cannot renew or release another host's claim
+        let rw_whoami = make_whoami(
+            TokenRole::RepoWriter,
+            Some("tok_rw"),
+            vec!["*"],
+            "other-host",
+        );
+        let rw_auth = CallerAuthContext::from_whoami(Some(&rw_whoami), true);
+        assert!(
+            prove_claim_renew(
+                &rw_auth,
+                "claim-001",
+                1900,
+                true,
+                Some(now_ms.saturating_add(60_000)),
+                now_ms,
+                Some("aspen3"),
+            )
+            .is_err(),
+            "C2: non-operator on foreign host must not prove claim renew"
+        );
+        assert!(
+            prove_claim_release(&rw_auth, "claim-001", 1900, true, Some("aspen3")).is_err(),
+            "C2: non-operator on foreign host must not prove claim release"
+        );
+
+        // C3: ReadOnly & empty session cannot arm RequestRenewSession
+        app.snapshot.whoami = Some(make_whoami(
+            TokenRole::ReadOnly,
+            Some("tok_ro"),
+            vec!["*"],
+            "audit-box",
+        ));
+        app.pending = None;
+        let _ = app.update(Message::RequestRenewSession(Some(
+            "agy-session-00".to_owned(),
+        )));
+        assert!(
+            app.pending.is_none(),
+            "C3: ReadOnly must never arm RenewSession"
+        );
+        app.snapshot.whoami = Some(peer_whoami.clone());
+        app.snapshot.claims.clear();
+        app.snapshot.claim_meta.clear();
+        app.claim_renew_session_input.clear();
+        let _ = app.update(Message::RequestRenewSession(None));
+        assert!(
+            app.pending.is_none(),
+            "C3: empty session must never arm RenewSession"
+        );
+
+        // C4: Non-admin & already-revoked token cannot be revoked
+        assert!(
+            prove_token_revoke(&rw_auth, "tok_01", false).is_err(),
+            "C4: RepoWriter must not prove token revoke"
+        );
+        assert!(
+            prove_token_revoke(&peer_auth, "tok_revoked", true).is_err(),
+            "C4: already-revoked token must not prove revoke"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. View 03 — Work Queue & PR Approvals (W1–W4)
+    // -------------------------------------------------------------------------
+    {
+        let mut app = build_populated_app(CockpitTab::Work)?;
+        let ro_whoami = make_whoami(TokenRole::ReadOnly, Some("tok_ro"), vec!["*"], "box");
+        let ro_auth = CallerAuthContext::from_whoami(Some(&ro_whoami), true);
+        let pr_whoami = make_whoami(TokenRole::PrAuthor, Some("tok_pr"), vec!["*"], "box");
+        let pr_auth = CallerAuthContext::from_whoami(Some(&pr_whoami), true);
+        let peer_whoami = make_whoami(TokenRole::Admin, None, vec!["*"], "britton-desktop");
+        let peer_auth = CallerAuthContext::from_whoami(Some(&peer_whoami), true);
+
+        // W1: ReadOnly / PrAuthor & already-decided PR approvals rejected
+        assert!(
+            prove_pr_approval_decision(
+                &ro_auth,
+                "apr_1",
+                Some("onixresearch/kiln"),
+                "cand_1",
+                true,
+                true,
+                None,
+            )
+            .is_err(),
+            "W1: ReadOnly must not prove PR approval"
+        );
+        assert!(
+            prove_pr_approval_decision(
+                &pr_auth,
+                "apr_1",
+                Some("onixresearch/kiln"),
+                "cand_1",
+                true,
+                true,
+                None,
+            )
+            .is_err(),
+            "W1: PrAuthor must not prove PR approval"
+        );
+        assert!(
+            prove_pr_approval_decision(
+                &peer_auth,
+                "apr_2",
+                Some("onixresearch/kiln"),
+                "cand_2",
+                false,
+                true,
+                None,
+            )
+            .is_err(),
+            "W1: already-approved PR gate must not prove decision"
+        );
+
+        // W2: +2 RETRY rejected when budget/attempts already at 10 cap
+        let valid_wid = "0123456789abcdef".repeat(4);
+        assert!(
+            prove_work_budget_reset(&peer_auth, &valid_wid, "onixresearch/kiln", 10, 10).is_err(),
+            "W2: budget at 10 cap must not prove +2 retry"
+        );
+
+        // W3: Work-inspector LAUNCH ON SLURM fails on completed/archived/cyclic Cairn & disabled/None Slurm
+        app.snapshot.cairn_changes.push(CairnChangeSummaryView {
+            repository: "onixresearch/kiln".to_owned(),
+            change_id: "w3-done-change".to_owned(),
+            stage: "ready".to_owned(),
+            archived: false,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 5,
+            task_total: 5,
+            depends_on: Vec::new(),
+            summary: "Completed".to_owned(),
+            updated_ms: 1_796_228_000_000,
+        });
+        app.pending = None;
+        let _ = app.update(Message::RunSlurmCairnDagForChange {
+            repository: "onixresearch/kiln".to_owned(),
+            change_id: "w3-done-change".to_owned(),
+            dry_run: false,
+        });
+        assert!(
+            app.pending.is_none(),
+            "W3: completed Cairn change must never arm live Slurm launch"
+        );
+
+        // W4: Narrow allowed_repos & unenrolled repo AdmitWork rejected; unchanged priority rejected
+        app.snapshot.whoami = Some(make_whoami(
+            TokenRole::RepoWriter,
+            Some("tok_rw_narrow"),
+            vec!["onixresearch/only-this"],
+            "dev-box",
+        ));
+        app.work_admit_form = WorkAdmitForm {
+            repository: "onixresearch/kiln".to_owned(),
+            title: "out-of-scope-task".to_owned(),
+            requested_outcome: "Should fail scope check".to_owned(),
+            permitted_paths: String::new(),
+            priority: "80".to_owned(),
+            interactive: true,
+            budget_attempts: "3".to_owned(),
+        };
+        app.pending = None;
+        let _ = app.update(Message::SubmitWorkAdmit);
+        assert!(
+            app.pending.is_none(),
+            "W4: narrow allowed_repos must block AdmitWork for out-of-scope repo"
+        );
+
+        app.snapshot.whoami = Some(peer_whoami.clone());
+        app.work_admit_form.repository = "onixresearch/not-enrolled".to_owned();
+        let _ = app.update(Message::SubmitWorkAdmit);
+        assert!(
+            app.pending.is_none(),
+            "W4: unenrolled repo must block AdmitWork"
+        );
+        assert!(
+            prove_work_reprioritize(&peer_auth, &valid_wid, "onixresearch/kiln", 80, 80).is_err(),
+            "W4: unchanged priority must not prove reprioritize"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. View 04 — Merge Queue (Q1–Q4)
+    // -------------------------------------------------------------------------
+    {
+        let mut app = build_populated_app(CockpitTab::MergeQueue)?;
+        let peer_whoami = make_whoami(TokenRole::Admin, None, vec!["*"], "britton-desktop");
+        let peer_auth = CallerAuthContext::from_whoami(Some(&peer_whoami), true);
+
+        // Q1: FLUSH BATCH rejected while active_batch is present
+        assert!(
+            prove_merge_train_flush(&peer_auth, false, true, false, 5, true).is_err(),
+            "Q1: FLUSH BATCH must fail while active batch is in flight"
+        );
+        assert!(
+            prove_merge_train_flush(&peer_auth, true, false, false, 5, true).is_err(),
+            "Q1: FLUSH BATCH must fail while train is paused"
+        );
+        assert!(
+            prove_merge_train_flush(&peer_auth, false, false, false, 0, true).is_err(),
+            "Q1: FLUSH BATCH must fail when queue is empty"
+        );
+
+        // Q2: RepoWriter & whoami: None blocked on ALL merge train mutations
+        for (lbl, whoami_opt) in [
+            (
+                "repo-writer",
+                Some(make_whoami(
+                    TokenRole::RepoWriter,
+                    Some("tok_rw"),
+                    vec!["*"],
+                    "dev",
+                )),
+            ),
+            ("whoami-none", None),
+        ] {
+            app.snapshot.whoami = whoami_opt;
+            let auth = app.caller_auth_context();
+            assert!(
+                prove_merge_train_pause(&auth, "tester", false).is_err(),
+                "Q2: {lbl} must not prove MergeTrainPause"
+            );
+            assert!(
+                prove_merge_train_resume(&auth, "tester", true).is_err(),
+                "Q2: {lbl} must not prove MergeTrainResume"
+            );
+            assert!(
+                prove_merge_train_flush(&auth, false, false, false, 2, true).is_err(),
+                "Q2: {lbl} must not prove MergeTrainFlush"
+            );
+            assert!(
+                prove_merge_train_reorder(&auth, "tester", 705, Some(2), 1, 5).is_err(),
+                "Q2: {lbl} must not prove MergeTrainReorder"
+            );
+            assert!(
+                prove_merge_train_dequeue(&auth, "tester", 705).is_err(),
+                "Q2: {lbl} must not prove MergeTrainDequeue"
+            );
+            app.mq_enqueue_form = MergeTrainEnqueueForm {
+                pr_number: "999".to_owned(),
+                repository: "onixresearch/kiln".to_owned(),
+                target_branch: "dev".to_owned(),
+                head_sha: "deadbeef1234".to_owned(),
+                change_id: String::new(),
+                author: "tester".to_owned(),
+                reviewed: true,
+                touched_paths: "src/lib.rs".to_owned(),
+            };
+            app.pending = None;
+            let _ = app.update(Message::SubmitMergeQueueEnqueue);
+            assert!(
+                app.pending.is_none(),
+                "Q2: {lbl} must never arm MergeTrainEnqueue"
+            );
+        }
+
+        // Q3: ENQUEUE PR rejected for reviewed == false, duplicate PR, wrong repo/branch, empty form
+        app.snapshot.whoami = Some(peer_whoami);
+        for (case_name, mut form) in [
+            (
+                "unreviewed",
+                MergeTrainEnqueueForm {
+                    pr_number: "991".to_owned(),
+                    repository: "onixresearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "deadbeef1234".to_owned(),
+                    change_id: String::new(),
+                    author: "tester".to_owned(),
+                    reviewed: false,
+                    touched_paths: String::new(),
+                },
+            ),
+            (
+                "duplicate-pr",
+                MergeTrainEnqueueForm {
+                    pr_number: "705".to_owned(), // already in dense queue
+                    repository: "onixresearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "deadbeef1234".to_owned(),
+                    change_id: String::new(),
+                    author: "tester".to_owned(),
+                    reviewed: true,
+                    touched_paths: String::new(),
+                },
+            ),
+            (
+                "wrong-branch",
+                MergeTrainEnqueueForm {
+                    pr_number: "992".to_owned(),
+                    repository: "onixresearch/kiln".to_owned(),
+                    target_branch: "main".to_owned(),
+                    head_sha: "deadbeef1234".to_owned(),
+                    change_id: String::new(),
+                    author: "tester".to_owned(),
+                    reviewed: true,
+                    touched_paths: String::new(),
+                },
+            ),
+            (
+                "wrong-repo",
+                MergeTrainEnqueueForm {
+                    pr_number: "993".to_owned(),
+                    repository: "onixresearch/other-repo".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "deadbeef1234".to_owned(),
+                    change_id: String::new(),
+                    author: "tester".to_owned(),
+                    reviewed: true,
+                    touched_paths: String::new(),
+                },
+            ),
+            ("empty-form", MergeTrainEnqueueForm::default()),
+        ] {
+            app.mq_enqueue_form = std::mem::take(&mut form);
+            app.pending = None;
+            let _ = app.update(Message::SubmitMergeQueueEnqueue);
+            assert!(
+                app.pending.is_none(),
+                "Q3: {case_name} must never arm MergeTrainEnqueue"
+            );
+        }
+
+        // Q4: REORDER on same position or empty queue rejected
+        app.mq_reorder_pos_input = "1".to_owned();
+        app.pending = None;
+        let _ = app.update(Message::SubmitMergeQueueReorder(705)); // 705 is already at pos 1
+        assert!(
+            app.pending.is_none(),
+            "Q4: reorder to same position must never arm pending"
+        );
+        if let Some(mt) = app.snapshot.merge_train.as_mut() {
+            mt.queue.clear();
+        }
+        let _ = app.update(Message::SubmitMergeQueueReorder(705));
+        assert!(
+            app.pending.is_none(),
+            "Q4: reorder on empty queue must never arm pending"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. View 05 — Live Panes & Rio (P1–P3)
+    // -------------------------------------------------------------------------
+    {
+        let mut app = build_populated_app(CockpitTab::Panes)?;
+        attach_headless_rio(&mut app)?;
+        let peer_whoami = make_whoami(TokenRole::Admin, None, vec!["*"], "britton-desktop");
+        let peer_auth = CallerAuthContext::from_whoami(Some(&peer_whoami), true);
+        let tok_admin = make_whoami(TokenRole::Admin, Some("tok_adm"), vec!["*"], "laptop");
+        let tok_admin_auth = CallerAuthContext::from_whoami(Some(&tok_admin), true);
+
+        // P1: PROMPT/INTERRUPT rejected on API token, handoff_received, empty agent_name, empty nudge
+        assert!(
+            prove_attempt_prompt(&tok_admin_auth, "att_1", "running", "agent-1", "hi").is_err(),
+            "P1: API-token Admin must not prove attempt prompt"
+        );
+        assert!(
+            prove_attempt_interrupt(&tok_admin_auth, "att_1", "running", "agent-1").is_err(),
+            "P1: API-token Admin must not prove attempt interrupt"
+        );
+        assert!(
+            prove_attempt_prompt(&peer_auth, "att_1", "handoff_received", "agent-1", "hi").is_err(),
+            "P1: handoff_received attempt must not prove prompt"
+        );
+        assert!(
+            prove_attempt_prompt(&peer_auth, "att_1", "running", "   ", "hi").is_err(),
+            "P1: empty agent_name must not prove prompt"
+        );
+        assert!(
+            prove_attempt_prompt(&peer_auth, "att_1", "running", "agent-1", "   ").is_err(),
+            "P1: empty nudge must not prove prompt"
+        );
+
+        // P2: Rio SEND/CTRL+C/ESC/INTERRUPT/PASTE rejected while another user holds active pane_control
+        let now_ms = crate::client::unix_now_ms();
+        app.snapshot.whoami = Some(peer_whoami);
+        app.rio_interactive = true;
+        app.pane_control = Some(PaneControlStateDto {
+            machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+            pane_id: "pane-00".to_owned(),
+            controller: Some("other-operator@onix.dev".to_owned()),
+            controller_machine: Some("other-box".to_owned()),
+            expires_ms: Some(now_ms.saturating_add(120_000)),
+            fence: 1,
+            observers: Vec::new(),
+            observer_count: 0,
+        });
+        let holder = app.current_pane_control_holder();
+        let auth = app.caller_auth_context();
+        for (kind, payload) in [
+            (PaneInputKind::SendText, Some("echo hi")),
+            (PaneInputKind::SendKeys, Some("C-c")),
+            (PaneInputKind::SendKeys, Some("Escape")),
+            (PaneInputKind::Interrupt, None),
+            (PaneInputKind::Paste, Some("clipboard")),
+        ] {
+            assert!(
+                prove_pane_window_input(
+                    &auth,
+                    "aspen3-gpu-cluster-node-us-east-01",
+                    "pane-00",
+                    holder.as_ref(),
+                    now_ms,
+                    kind,
+                    payload,
+                )
+                .is_err(),
+                "P2: Rio input {kind:?} must fail while another operator holds pane_control"
+            );
+        }
+        app.rio_quick_send = "echo blocked".to_owned();
+        app.notice = None;
+        let _ = app.update(Message::RioQuickSendSubmit);
+        assert!(
+            app.notice.is_some(),
+            "P2: RioQuickSendSubmit must refuse when another operator holds floor"
+        );
+        app.notice = None;
+        let _ = app.update(Message::RioSendCtrlC);
+        assert!(app.notice.is_some(), "P2: RioSendCtrlC must refuse");
+        app.notice = None;
+        let _ = app.update(Message::RioSendEsc);
+        assert!(app.notice.is_some(), "P2: RioSendEsc must refuse");
+        app.notice = None;
+        let _ = app.update(Message::RioInterruptPane);
+        assert!(app.notice.is_some(), "P2: RioInterruptPane must refuse");
+        for raw_key in [b"ls".as_slice(), b"\r".as_slice(), b"\x03".as_slice()] {
+            app.notice = None;
+            let _ = app.update(Message::RioAction(RioTerminalAction::KeyInput(
+                raw_key.to_vec(),
+            )));
+            assert!(
+                app.notice.is_some(),
+                "P2: Rio KeyInput ({raw_key:?}) must refuse when another operator holds floor"
+            );
+        }
+
+        // P3: REMOVE another user's dynamic hc connection as non-admin & empty/reserved REGISTER rejected
+        let rw_whoami = make_whoami(TokenRole::RepoWriter, Some("tok_rw"), vec!["*"], "dev-box");
+        let rw_auth = CallerAuthContext::from_whoami(Some(&rw_whoami), true);
+        assert!(
+            prove_hc_connection_remove(&rw_auth, "hc-britton-local", true, "britton").is_err(),
+            "P3: non-admin must not remove another user's dynamic hc connection"
+        );
+        app.snapshot.whoami = Some(rw_whoami);
+        app.pending = None;
+        let _ = app.update(Message::RequestRemoveHcConnection(
+            "hc-britton-local".to_owned(),
+            "britton-desktop-local".to_owned(),
+        ));
+        assert!(
+            app.pending.is_none(),
+            "P3: RequestRemoveHcConnection for another owner must not arm pending"
+        );
+        app.hc_register_form.label = "all".to_owned();
+        let _ = app.update(Message::SubmitHcRegister);
+        assert!(
+            app.pending.is_none(),
+            "P3: reserved label 'all' must not arm RegisterHcConnection"
+        );
+        app.hc_register_form.label.clear();
+        let _ = app.update(Message::SubmitHcRegister);
+        assert!(
+            app.pending.is_none(),
+            "P3: empty label must not arm RegisterHcConnection"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. View 06 — Cairn & Projects (K1–K7)
+    // -------------------------------------------------------------------------
+    {
+        let mut app = build_populated_app(CockpitTab::Cairn)?;
+        attach_cairn_inspector(&mut app);
+
+        // K1: RepoWriter cannot run SyncAllCairns (requires ProjectManage / Admin)
+        app.snapshot.whoami = Some(make_whoami(
+            TokenRole::RepoWriter,
+            Some("tok_rw"),
+            vec!["*"],
+            "dev-box",
+        ));
+        app.cairn_sync_inflight = false;
+        let _ = app.update(Message::SyncAllCairns);
+        assert!(
+            !app.cairn_sync_inflight,
+            "K1: RepoWriter must never start SyncAllCairns"
+        );
+
+        // K2: VALIDATE blocked on archived change and for ReadOnly
+        let peer_whoami = make_whoami(TokenRole::Admin, None, vec!["*"], "britton-desktop");
+        app.snapshot.whoami = Some(peer_whoami.clone());
+        assert!(
+            app.prove_cairn_validate_target(
+                "onixresearch/kiln",
+                "archived-kiln-legacy-wave-000",
+                Some(true),
+            )
+            .is_err(),
+            "K2: archived change must fail CairnValidate"
+        );
+        app.snapshot.whoami = Some(make_whoami(
+            TokenRole::ReadOnly,
+            Some("tok_ro"),
+            vec!["*"],
+            "audit-box",
+        ));
+        assert!(
+            app.prove_cairn_validate_target(
+                "onixresearch/kiln",
+                "add-kiln-deterministic-fuzzer-pipeline-000",
+                Some(false),
+            )
+            .is_err(),
+            "K2: ReadOnly must fail CairnValidate"
+        );
+
+        // K3: CairnDepend rejected on archived, self-dep, missing target, and cycle
+        app.snapshot.whoami = Some(peer_whoami.clone());
+        let peer_auth = CallerAuthContext::from_whoami(Some(&peer_whoami), true);
+        let mut graph = BTreeMap::new();
+        graph.insert("chg-a".to_owned(), vec!["chg-b".to_owned()]);
+        graph.insert("chg-b".to_owned(), Vec::new());
+        for (case_name, archived, cid, dep) in [
+            ("archived", true, "chg-a", "chg-b"),
+            ("self-dep", false, "chg-a", "chg-a"),
+            ("missing-target", false, "chg-a", "does-not-exist"),
+            ("cycle", false, "chg-b", "chg-a"),
+        ] {
+            assert!(
+                prove_cairn_depend(
+                    &peer_auth,
+                    &CairnDependInput {
+                        repository: "onixresearch/kiln",
+                        change_id: cid,
+                        dependency: dep,
+                        add: true,
+                        project_has_checkout: true,
+                        archived,
+                        active_graph: &graph,
+                    },
+                )
+                .is_err(),
+                "K3: CairnDepend ({case_name}) must fail"
+            );
+        }
+
+        // K4: CairnPromote rejected on PrAuthor, observed project, incomplete stage, or 100%-completed change
+        let pr_whoami = make_whoami(TokenRole::PrAuthor, Some("tok_pr"), vec!["*"], "pr-box");
+        let pr_auth = CallerAuthContext::from_whoami(Some(&pr_whoami), true);
+        assert!(
+            prove_cairn_promote(
+                &pr_auth,
+                &CairnPromoteInput {
+                    repository: "onixresearch/kiln",
+                    change_id: "chg-a",
+                    project_has_checkout: true,
+                    is_dispatchable: true,
+                    archived: false,
+                    validation_passed: true,
+                    task_done: 1,
+                    task_total: 4,
+                    priority: 80,
+                    budget_attempts: 3,
+                },
+            )
+            .is_err(),
+            "K4: PrAuthor must not prove CairnPromote"
+        );
+        for (case_name, is_dispatchable, validation_passed, done, total) in [
+            ("observed-project", false, true, 1, 4),
+            ("gates-failed", true, false, 1, 4),
+            ("all-tasks-done", true, true, 4, 4),
+        ] {
+            assert!(
+                prove_cairn_promote(
+                    &peer_auth,
+                    &CairnPromoteInput {
+                        repository: "onixresearch/kiln",
+                        change_id: "chg-a",
+                        project_has_checkout: true,
+                        is_dispatchable,
+                        archived: false,
+                        validation_passed,
+                        task_done: done,
+                        task_total: total,
+                        priority: 80,
+                        budget_attempts: 3,
+                    },
+                )
+                .is_err(),
+                "K4: CairnPromote ({case_name}) must fail"
+            );
+        }
+        // Structural gate check in cockpit GUI rejects proposal / design / tasks(0/0) stages.
+        for (stage, has_design, has_tasks, total) in [
+            ("proposal", false, false, 0),
+            ("design", true, false, 0),
+            ("tasks", true, true, 0),
+        ] {
+            let summary = CairnChangeSummaryView {
+                repository: "onixresearch/kiln".to_owned(),
+                change_id: format!("k4-stage-{stage}"),
+                stage: stage.to_owned(),
+                archived: false,
+                has_proposal: true,
+                has_design,
+                has_tasks,
+                task_done: 0,
+                task_total: total,
+                depends_on: Vec::new(),
+                summary: "Incomplete stage".to_owned(),
+                updated_ms: 1,
+            };
+            assert!(
+                !crate::core::cairn_structural_gates_pass(&summary, &[]),
+                "K4: stage={stage} (total={total}) must fail cairn_structural_gates_pass"
+            );
+        }
+        // Also verify inspector SubmitCairnPromote rejects tasks(0/0) through the real app handler.
+        app.cairn_inspected = Some((
+            "onixresearch/kiln".to_owned(),
+            "k4-zero-tasks".to_owned(),
+            false,
+        ));
+        app.cairn_validation = None;
+        app.cairn_detail = Some(CairnChangeDetailView {
+            repository: "onixresearch/kiln".to_owned(),
+            change_id: "k4-zero-tasks".to_owned(),
+            stage: "tasks".to_owned(),
+            archived: false,
+            proposal: "# Proposal".to_owned(),
+            design: "# Design".to_owned(),
+            tasks: "# Tasks".to_owned(),
+            specs: Vec::new(),
+            depends_on: Vec::new(),
+            task_items: Vec::new(),
+            proposal_blake3: None,
+            design_blake3: None,
+            tasks_blake3: None,
+        });
+        app.pending = None;
+        let _ = app.update(Message::SubmitCairnPromote);
+        assert!(
+            app.pending.is_none(),
+            "K4: inspector SubmitCairnPromote on tasks(0/0) must never arm pending"
+        );
+
+        // K5: PREVIEW DAG & LAUNCH ON SLURM rejected on no-checkout, slurm_status == None, full capacity
+        app.snapshot.projects.push(ProjectRecordView {
+            repository: "onixresearch/no-checkout-repo".to_owned(),
+            project: "no-checkout".to_owned(),
+            checkout: None,
+            mode: "dispatchable".to_owned(),
+            source: "dynamic".to_owned(),
+            enabled: true,
+            cairn_detected: true,
+            added_at_ms: 1,
+        });
+        app.snapshot.cairn_changes.push(CairnChangeSummaryView {
+            repository: "onixresearch/no-checkout-repo".to_owned(),
+            change_id: "nc-1".to_owned(),
+            stage: "ready".to_owned(),
+            archived: false,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 0,
+            task_total: 2,
+            depends_on: Vec::new(),
+            summary: "No checkout".to_owned(),
+            updated_ms: 1,
+        });
+        app.pending = None;
+        app.slurm_cairn_dag_inflight = false;
+        let _ = app.update(Message::RunSlurmCairnDagForChange {
+            repository: "onixresearch/no-checkout-repo".to_owned(),
+            change_id: "nc-1".to_owned(),
+            dry_run: true,
+        });
+        assert!(
+            !app.slurm_cairn_dag_inflight,
+            "K5: dry-run preview without checkout must never fire"
+        );
+        let _ = app.update(Message::RunSlurmCairnDagForChange {
+            repository: "onixresearch/no-checkout-repo".to_owned(),
+            change_id: "nc-1".to_owned(),
+            dry_run: false,
+        });
+        assert!(
+            app.pending.is_none(),
+            "K5: live launch without checkout must never arm pending"
+        );
+
+        // K6: CairnCreate rejected on duplicate ID or no-checkout project
+        app.cairn_create_form = CairnCreateForm {
+            repository: "onixresearch/no-checkout-repo".to_owned(),
+            change_id: "nc-1".to_owned(),
+            request: "Duplicate ID and no checkout".to_owned(),
+            domain: String::new(),
+        };
+        let _ = app.update(Message::SubmitCairnCreate);
+        assert!(
+            app.pending.is_none(),
+            "K6: duplicate / no-checkout CairnCreate must never arm pending"
+        );
+
+        // K7: SaveCairnArtifact on archived change, CairnArchive on archived, EnrollProject as RepoWriter
+        if let Some(detail) = app.cairn_detail.as_mut() {
+            detail.archived = true;
+        }
+        let _ = app.update(Message::SaveCairnArtifact);
+        assert!(
+            app.pending.is_none(),
+            "K7: SaveCairnArtifact on archived change must never arm pending"
+        );
+        assert!(
+            prove_cairn_archive(&peer_auth, "onixresearch/kiln", "chg-a", true, true).is_err(),
+            "K7: archiving already-archived change must fail"
+        );
+        app.snapshot.whoami = Some(make_whoami(
+            TokenRole::RepoWriter,
+            Some("tok_rw"),
+            vec!["*"],
+            "dev-box",
+        ));
+        app.project_enroll_form = ProjectEnrollForm {
+            repository: "onixresearch/new-repo".to_owned(),
+            project: "new-repo".to_owned(),
+            checkout: "/home/brittonr/git/onixresearch/new-repo".to_owned(),
+            dispatchable: true,
+        };
+        let _ = app.update(Message::SubmitProjectEnroll);
+        assert!(
+            app.pending.is_none(),
+            "K7: RepoWriter must never arm EnrollProject"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. View 08 — Egglog Verifier (E1)
+    // -------------------------------------------------------------------------
+    {
+        let mut app = build_populated_app(CockpitTab::Egglog)?;
+        // E1: Local /v1 endpoint cannot run remote egglog proof
+        app.url = "http://127.0.0.1:8095".to_owned();
+        app.egglog_inflight = false;
+        let _ = app.update(Message::RunEgglogRemote);
+        assert!(
+            !app.egglog_inflight,
+            "E1: local /v1 endpoint must never launch remote egglog proof"
+        );
+        // E1: Empty editor cannot run remote egglog proof even on remote /api/fleet endpoint
+        app.url = "https://kiln.blr.dev".to_owned();
+        app.egglog_editor = Some(text_editor::Content::new());
+        let _ = app.update(Message::RunEgglogRemote);
+        assert!(
+            !app.egglog_inflight,
+            "E1: empty egglog editor must never launch remote egglog proof"
+        );
+        for dark in [false, true] {
+            app.dark_mode = dark;
+            for vp in [Size::new(800.0, 600.0), Size::new(1532.0, 966.0)] {
+                violations.extend(inspect_app_view(
+                    &app,
+                    vp,
+                    &tags,
+                    &format!(
+                        "witness-egglog dark={dark} {}x{}",
+                        vp.width as u32, vp.height as u32
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
     Ok(())
 }

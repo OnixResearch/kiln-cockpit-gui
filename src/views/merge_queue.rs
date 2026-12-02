@@ -17,13 +17,14 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Size, mouse};
 
 use crate::core::{
-    DEFAULT_MERGE_TRAIN_BATCH_WAIT_MS, DEFAULT_MERGE_TRAIN_GREEN_WINDOW_MS,
+    ApiTokenAction, DEFAULT_MERGE_TRAIN_BATCH_WAIT_MS, DEFAULT_MERGE_TRAIN_GREEN_WINDOW_MS,
     DEFAULT_MERGE_TRAIN_MAX_CONFLICT_ITERS, DEFAULT_MERGE_TRAIN_MAX_FIFO_SKIPS,
     MERGE_TRAIN_GREEN_WARN_MS, MergeQueueFilter, MergeQueueRowKind, MergeQueueUnifiedRow,
     MergeTrainBisectPhaseView, MergeTrainEventView, MergeTrainStatusView, PendingMutation,
     abbreviate_id, classify_pr_touched_paths, compute_green_freshness, format_compact_duration_ms,
     format_utc_hms_ms, merge_train_entry_matches_filter, merge_train_in_flight_count,
-    normalize_merge_train_dequeue_reason, project_merge_queue_rows,
+    project_merge_queue_rows, prove_merge_train_flush, prove_merge_train_pause,
+    prove_merge_train_reorder, prove_merge_train_resume,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{
@@ -930,9 +931,12 @@ pub(crate) fn classify_merge_train_event_badge(kind: &str) -> (&'static str, Sig
 
 impl CockpitApp {
     pub(crate) fn view_merge_queue(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
+        let auth = self.caller_auth_context();
         let now_ms = self.snapshot.observed_at_ms;
         let actor = self.active_actor_label();
+        let can_mutate = auth.is_connected()
+            && auth.permits_action(ApiTokenAction::AdminControl)
+            && actor.is_some();
 
         let Some(mt) = &self.snapshot.merge_train else {
             let empty_panel = container(
@@ -1010,7 +1014,7 @@ impl CockpitApp {
         let header_card = self.view_mq_header_card(
             p,
             mt,
-            perms.can_mutate_work,
+            can_mutate,
             batch_wait_ms,
             max_fifo_skips,
             actor.clone(),
@@ -1062,7 +1066,7 @@ impl CockpitApp {
             now_ms,
             green_window_ms,
             max_fifo_skips,
-            perms.can_mutate_work,
+            can_mutate,
             actor.clone(),
         );
         let inspector_card = self.view_mq_inspector_card(
@@ -1072,7 +1076,8 @@ impl CockpitApp {
             now_ms,
             green_window_ms,
             max_fifo_skips,
-            perms.can_mutate_work,
+            mt.queue.len(),
+            can_mutate,
             actor,
         );
         let events_card = view_mq_events_card(p, &mt.recent_events);
@@ -1084,7 +1089,7 @@ impl CockpitApp {
 
         let mut page = column![header_card].spacing(14).width(Length::Fill);
         if self.mq_show_enqueue_form {
-            page = page.push(self.view_mq_enqueue_drawer(p, mt, perms.can_mutate_work));
+            page = page.push(self.view_mq_enqueue_drawer(p, mt));
         }
         page = page
             .push(kpi_strip)
@@ -1164,11 +1169,35 @@ impl CockpitApp {
             None => p.muted_foreground,
         };
 
+        let auth = self.caller_auth_context();
+        let actor_str = actor.as_deref().unwrap_or("");
         let pause_reason_val = {
             let trimmed = self.mq_pause_reason.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
-        let can_flush = can_mutate && !mt.paused && !mt.queue.is_empty();
+        let has_active_batch = mt.active_batch.is_some() || mt.active_batch_id.is_some();
+        let has_bisect =
+            mt.bisect.is_some() || mt.bisect_phase.is_some() || mt.active_batch_is_bisect;
+        let has_target_base_sha = mt
+            .target_base_sha
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let flush_action = prove_merge_train_flush(
+            &auth,
+            mt.paused,
+            has_active_batch,
+            has_bisect,
+            mt.queue.len(),
+            has_target_base_sha,
+        )
+        .ok()
+        .filter(|_| actor.is_some())
+        .map(|witness| {
+            Message::RequestMutation(PendingMutation::MergeTrainFlush {
+                witness,
+                actor: actor.clone(),
+            })
+        });
 
         let countdown_line = text(countdown_text)
             .font(FONT_MONO_BOLD)
@@ -1216,14 +1245,15 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([6, 10])
-            .on_press_maybe(can_flush.then(|| {
-                Message::RequestMutation(PendingMutation::MergeTrainFlush {
-                    actor: actor.clone(),
-                })
-            }))
+            .on_press_maybe(flush_action)
             .into(),
         );
         let pause_resume_btn: Element<'_, Message> = if mt.paused {
+            let resume_action = prove_merge_train_resume(&auth, actor_str, mt.paused)
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::MergeTrainResume { witness })
+                });
             button(
                 text("RESUME TRAIN")
                     .font(FONT_MONO_BOLD)
@@ -1232,15 +1262,17 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([6, 11])
-            .on_press_maybe(can_mutate.then(|| {
-                Message::RequestMutation(PendingMutation::MergeTrainPause {
-                    pause: false,
-                    reason: pause_reason_val.clone(),
-                    actor: actor.clone(),
-                })
-            }))
+            .on_press_maybe(resume_action)
             .into()
         } else {
+            let pause_action = prove_merge_train_pause(&auth, actor_str, mt.paused)
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::MergeTrainPause {
+                        witness,
+                        reason: pause_reason_val,
+                    })
+                });
             button(
                 text("PAUSE TRAIN")
                     .font(FONT_MONO_BOLD)
@@ -1249,13 +1281,7 @@ impl CockpitApp {
             )
             .style(theme::danger_button_style(p))
             .padding([6, 11])
-            .on_press_maybe(can_mutate.then_some(Message::RequestMutation(
-                PendingMutation::MergeTrainPause {
-                    pause: true,
-                    reason: pause_reason_val,
-                    actor,
-                },
-            )))
+            .on_press_maybe(pause_action)
             .into()
         };
         action_items.push(pause_resume_btn);
@@ -1292,9 +1318,9 @@ impl CockpitApp {
         &self,
         p: KilnPalette,
         mt: &MergeTrainStatusView,
-        can_mutate: bool,
     ) -> Element<'_, Message> {
         let form = &self.mq_enqueue_form;
+        let can_submit_enqueue = self.prove_merge_train_enqueue_form().is_ok();
         let repo_placeholder = mt.repository.as_deref().unwrap_or("onixresearch/kiln");
         let row1 = row![
             text_input("PR # (e.g. 412)", &form.pr_number)
@@ -1372,7 +1398,7 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([6, 12])
-            .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueEnqueue)),
+            .on_press_maybe(can_submit_enqueue.then_some(Message::SubmitMergeQueueEnqueue)),
             button(
                 text("CANCEL")
                     .font(FONT_MONO)
@@ -1534,6 +1560,8 @@ impl CockpitApp {
             col_head,
         ];
 
+        let auth = self.caller_auth_context();
+        let actor_str = actor.as_deref().unwrap_or("");
         let queue_len = mt.queue.len();
         for row_item in &filtered {
             panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
@@ -1644,8 +1672,36 @@ impl CockpitApp {
                 .align_y(Alignment::Center)
                 .width(Length::Fill);
             if let Some(pos) = row_item.position {
-                let can_up = can_mutate && pos > 1;
-                let can_down = can_mutate && pos < queue_len;
+                let up_action = prove_merge_train_reorder(
+                    &auth,
+                    actor_str,
+                    pr,
+                    Some(pos),
+                    pos.saturating_sub(1),
+                    queue_len,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::MergeTrainReorder { witness })
+                });
+                let down_action = prove_merge_train_reorder(
+                    &auth,
+                    actor_str,
+                    pr,
+                    Some(pos),
+                    pos.saturating_add(1),
+                    queue_len,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::MergeTrainReorder { witness })
+                });
+                let top_action =
+                    prove_merge_train_reorder(&auth, actor_str, pr, Some(pos), 1, queue_len)
+                        .ok()
+                        .map(|witness| {
+                            Message::RequestMutation(PendingMutation::MergeTrainReorder { witness })
+                        });
                 actions = actions
                     .push(
                         button(
@@ -1656,13 +1712,7 @@ impl CockpitApp {
                         )
                         .style(theme::secondary_button_style(p))
                         .padding([4, 5])
-                        .on_press_maybe(can_up.then(|| {
-                            Message::RequestMutation(PendingMutation::MergeTrainReorder {
-                                pr_number: pr,
-                                new_position: pos.saturating_sub(1),
-                                actor: actor.clone(),
-                            })
-                        })),
+                        .on_press_maybe(up_action),
                     )
                     .push(
                         button(
@@ -1673,13 +1723,7 @@ impl CockpitApp {
                         )
                         .style(theme::secondary_button_style(p))
                         .padding([4, 5])
-                        .on_press_maybe(can_down.then(|| {
-                            Message::RequestMutation(PendingMutation::MergeTrainReorder {
-                                pr_number: pr,
-                                new_position: pos.saturating_add(1),
-                                actor: actor.clone(),
-                            })
-                        })),
+                        .on_press_maybe(down_action),
                     )
                     .push(
                         button(
@@ -1690,13 +1734,7 @@ impl CockpitApp {
                         )
                         .style(theme::secondary_button_style(p))
                         .padding([4, 5])
-                        .on_press_maybe(can_up.then(|| {
-                            Message::RequestMutation(PendingMutation::MergeTrainReorder {
-                                pr_number: pr,
-                                new_position: 1,
-                                actor: actor.clone(),
-                            })
-                        })),
+                        .on_press_maybe(top_action),
                     );
             }
 
@@ -1771,6 +1809,7 @@ impl CockpitApp {
         now_ms: u64,
         green_window_ms: u64,
         max_fifo_skips: u32,
+        queue_len: usize,
         can_mutate: bool,
         actor: Option<String>,
     ) -> Element<'_, Message> {
@@ -1937,9 +1976,18 @@ impl CockpitApp {
         }
 
         // Inline Reorder & Eject Controls
+        let auth = self.caller_auth_context();
+        let actor_str = actor.as_deref().unwrap_or("");
         body = body.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
         let mut reorder_items: Vec<Element<'_, Message>> = Vec::new();
         if let Some(pos) = row_item.position {
+            let can_submit_reorder = self.prove_merge_train_reorder_input(pr).is_ok();
+            let top_action =
+                prove_merge_train_reorder(&auth, actor_str, pr, Some(pos), 1, queue_len)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::MergeTrainReorder { witness })
+                    });
             reorder_items.extend([
                 text("POS")
                     .font(FONT_MONO)
@@ -1962,7 +2010,7 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 8])
-                .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueReorder(pr)))
+                .on_press_maybe(can_submit_reorder.then_some(Message::SubmitMergeQueueReorder(pr)))
                 .into(),
                 button(
                     text("TOP")
@@ -1972,13 +2020,7 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 8])
-                .on_press_maybe((can_mutate && pos > 1).then_some(Message::RequestMutation(
-                    PendingMutation::MergeTrainReorder {
-                        pr_number: pr,
-                        new_position: 1,
-                        actor,
-                    },
-                )))
+                .on_press_maybe(top_action)
                 .into(),
             ]);
         }
@@ -2001,7 +2043,7 @@ impl CockpitApp {
 
         // Tier-3 Eject Confirmation Panel (required reason + in-flight unwind danger banner)
         if self.mq_eject_confirm_open {
-            let reason_valid = normalize_merge_train_dequeue_reason(&self.mq_eject_reason).is_ok();
+            let can_confirm_eject = self.prove_merge_train_eject(pr).is_ok();
             let mut eject_box = column![
                 text(format!("TIER-3 CONFIRMATION · DEQUEUE / EJECT PR #{pr}"))
                     .font(FONT_MONO_BOLD)
@@ -2049,8 +2091,7 @@ impl CockpitApp {
                             .style(theme::danger_button_style(p))
                             .padding([5, 10])
                             .on_press_maybe(
-                                (can_mutate && reason_valid)
-                                    .then_some(Message::SubmitMergeQueueEject(pr))
+                                can_confirm_eject.then_some(Message::SubmitMergeQueueEject(pr))
                             ),
                         button(text("CANCEL").font(FONT_MONO).size(10))
                             .style(theme::secondary_button_style(p))

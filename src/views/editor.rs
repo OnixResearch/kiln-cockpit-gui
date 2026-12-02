@@ -1411,7 +1411,10 @@ impl CockpitApp {
                     )
                     .style(theme::primary_button_style(p))
                     .padding([5, 9])
-                    .on_press(Message::EditorApplyImportJson),
+                    .on_press_maybe(
+                        (!self.editor_import_draft.trim().is_empty())
+                            .then_some(Message::EditorApplyImportJson),
+                    ),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)

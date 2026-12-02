@@ -7,11 +7,13 @@ use iced::{Alignment, Element, Length};
 
 use crate::client;
 use crate::core::{
-    CallerPermissions, HC_ALL_CONNECTION_ID, PendingMutation, build_panes_view_model,
-    classify_attempt_phase_tone, classify_herdr_pane_badge, derive_pane_control_ui_at,
-    effective_hc_connections, find_hc_connection_profile, format_hc_connection_chip_label,
-    format_hc_connection_header_badge, format_herdr_pane_subtitle, format_viewing_indicator,
-    is_removable_hc_connection, viewers_for_pane,
+    ApiTokenAction, HC_ALL_CONNECTION_ID, PaneInputKind, PendingMutation, attempt_effective_state,
+    build_panes_view_model, classify_attempt_phase_tone, classify_herdr_pane_badge,
+    derive_pane_control_ui_at, effective_hc_connections, find_hc_connection_profile,
+    format_hc_connection_chip_label, format_hc_connection_header_badge, format_herdr_pane_subtitle,
+    format_viewing_indicator, is_removable_hc_connection, prove_attempt_interrupt,
+    prove_attempt_prompt, prove_pane_control_acquire, prove_pane_control_release,
+    prove_pane_window_input, viewers_for_pane,
 };
 use crate::rio_terminal::{HcTransportKind, RioTerminalAction, RioTerminalCanvas};
 use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
@@ -22,11 +24,8 @@ use crate::views::{
 use crate::{CockpitApp, Message};
 
 impl CockpitApp {
-    fn view_hc_connection_bar(
-        &self,
-        p: KilnPalette,
-        perms: CallerPermissions,
-    ) -> Element<'_, Message> {
+    fn view_hc_connection_bar(&self, p: KilnPalette) -> Element<'_, Message> {
+        let auth = self.caller_auth_context();
         let connections = effective_hc_connections(&self.snapshot.hc_connections);
         let mut conn_items: Vec<Element<'_, Message>> = Vec::with_capacity(connections.len());
 
@@ -45,6 +44,7 @@ impl CockpitApp {
             .on_press(Message::SelectHcConnection(conn_id));
 
             if is_removable_hc_connection(conn) {
+                let can_remove = self.prove_hc_remove(&conn.id, &conn.label).is_ok();
                 let rem_id = conn.id.clone();
                 let rem_label = conn.label.clone();
                 conn_items.push(
@@ -59,9 +59,8 @@ impl CockpitApp {
                         .style(theme::danger_button_style(p))
                         .padding([5, 7])
                         .on_press_maybe(
-                            perms
-                                .can_control_panes
-                                .then_some(Message::RequestRemoveHcConnection(rem_id, rem_label),)
+                            can_remove
+                                .then_some(Message::RequestRemoveHcConnection(rem_id, rem_label,)),
                         ),
                     ]
                     .spacing(3)
@@ -73,6 +72,8 @@ impl CockpitApp {
             }
         }
 
+        let can_open_register = self.hc_show_register_form
+            || (auth.is_connected() && auth.permits_action(ApiTokenAction::ManageClaims));
         let chip_header = row![
             text("HC CONNECTION")
                 .font(FONT_MONO_BOLD)
@@ -92,11 +93,7 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(p, self.hc_show_register_form))
             .padding([5, 10])
-            .on_press_maybe(
-                perms
-                    .can_control_panes
-                    .then_some(Message::ToggleHcRegisterForm),
-            ),
+            .on_press_maybe(can_open_register.then_some(Message::ToggleHcRegisterForm)),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -136,6 +133,55 @@ impl CockpitApp {
 
         if self.hc_show_register_form {
             let form = &self.hc_register_form;
+            let can_register = self.prove_hc_register_form().is_ok();
+            let label_input = text_input("Label (required, e.g. alice-local)", &form.label)
+                .style(theme::input_style(p))
+                .on_input(Message::HcRegisterLabelChanged)
+                .width(Length::FillPortion(2))
+                .padding([6, 10])
+                .size(12);
+            let label_input = if can_register {
+                label_input.on_submit(Message::SubmitHcRegister)
+            } else {
+                label_input
+            };
+            let socket_input = text_input(
+                "Local socket_path (optional, e.g. /run/user/1001/herdr-core/daemon.sock)",
+                &form.socket_path,
+            )
+            .style(theme::input_style(p))
+            .on_input(Message::HcRegisterSocketChanged)
+            .width(Length::FillPortion(3))
+            .padding([6, 10])
+            .size(12);
+            let socket_input = if can_register {
+                socket_input.on_submit(Message::SubmitHcRegister)
+            } else {
+                socket_input
+            };
+            let herdr_machine_input =
+                text_input("herdr_machine alias (optional)", &form.herdr_machine)
+                    .style(theme::input_style(p))
+                    .on_input(Message::HcRegisterHerdrMachineChanged)
+                    .width(Length::FillPortion(2))
+                    .padding([6, 10])
+                    .size(12);
+            let herdr_machine_input = if can_register {
+                herdr_machine_input.on_submit(Message::SubmitHcRegister)
+            } else {
+                herdr_machine_input
+            };
+            let machine_input = text_input("Fleet machine (optional, e.g. aspen3)", &form.machine)
+                .style(theme::input_style(p))
+                .on_input(Message::HcRegisterMachineChanged)
+                .width(Length::FillPortion(2))
+                .padding([6, 10])
+                .size(12);
+            let machine_input = if can_register {
+                machine_input.on_submit(Message::SubmitHcRegister)
+            } else {
+                machine_input
+            };
             let form_panel = container(
                 column![
                     row![
@@ -150,42 +196,12 @@ impl CockpitApp {
                             .color(p.muted_foreground),
                     ]
                     .align_y(Alignment::Center),
+                    row![label_input, socket_input]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
                     row![
-                        text_input("Label (required, e.g. alice-local)", &form.label)
-                            .style(theme::input_style(p))
-                            .on_input(Message::HcRegisterLabelChanged)
-                            .on_submit(Message::SubmitHcRegister)
-                            .width(Length::FillPortion(2))
-                            .padding([6, 10])
-                            .size(12),
-                        text_input(
-                            "Local socket_path (optional, e.g. /run/user/1001/herdr-core/daemon.sock)",
-                            &form.socket_path,
-                        )
-                        .style(theme::input_style(p))
-                        .on_input(Message::HcRegisterSocketChanged)
-                        .on_submit(Message::SubmitHcRegister)
-                        .width(Length::FillPortion(3))
-                        .padding([6, 10])
-                        .size(12),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    row![
-                        text_input("herdr_machine alias (optional)", &form.herdr_machine)
-                            .style(theme::input_style(p))
-                            .on_input(Message::HcRegisterHerdrMachineChanged)
-                            .on_submit(Message::SubmitHcRegister)
-                            .width(Length::FillPortion(2))
-                            .padding([6, 10])
-                            .size(12),
-                        text_input("Fleet machine (optional, e.g. aspen3)", &form.machine)
-                            .style(theme::input_style(p))
-                            .on_input(Message::HcRegisterMachineChanged)
-                            .on_submit(Message::SubmitHcRegister)
-                            .width(Length::FillPortion(2))
-                            .padding([6, 10])
-                            .size(12),
+                        herdr_machine_input,
+                        machine_input,
                         button(
                             text("REGISTER")
                                 .font(FONT_MONO_BOLD)
@@ -194,9 +210,7 @@ impl CockpitApp {
                         )
                         .style(theme::primary_button_style(p))
                         .padding([6, 12])
-                        .on_press_maybe(
-                            perms.can_control_panes.then_some(Message::SubmitHcRegister),
-                        ),
+                        .on_press_maybe(can_register.then_some(Message::SubmitHcRegister)),
                         button(
                             text("CANCEL")
                                 .font(FONT_MONO_BOLD)
@@ -229,8 +243,8 @@ impl CockpitApp {
     }
 
     pub(crate) fn view_panes(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
-        let hc_connection_bar = self.view_hc_connection_bar(p, perms);
+        let auth = self.caller_auth_context();
+        let hc_connection_bar = self.view_hc_connection_bar(p);
         let nudge_bar = container(
             row![
                 text("NUDGE PROMPT")
@@ -458,7 +472,33 @@ impl CockpitApp {
                 let mut action_row = row![left_col].spacing(8).align_y(Alignment::Center);
 
                 if let Some(a) = item.attempt {
-                    let nudge = self.nudge_text.clone();
+                    let prompt_action = prove_attempt_prompt(
+                        &auth,
+                        &a.attempt_id,
+                        attempt_effective_state(a),
+                        &a.agent_name,
+                        &self.nudge_text,
+                    )
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::PromptAttempt {
+                            witness,
+                            agent_name: a.agent_name.clone(),
+                        })
+                    });
+                    let interrupt_action = prove_attempt_interrupt(
+                        &auth,
+                        &a.attempt_id,
+                        attempt_effective_state(a),
+                        &a.agent_name,
+                    )
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::InterruptAttempt {
+                            witness,
+                            agent_name: a.agent_name.clone(),
+                        })
+                    });
                     action_row = action_row
                         .push(
                             button(
@@ -469,15 +509,7 @@ impl CockpitApp {
                             )
                             .style(theme::primary_button_style(p))
                             .padding([5, 10])
-                            .on_press_maybe(
-                                perms.can_control_panes.then(|| {
-                                    Message::RequestMutation(PendingMutation::PromptAttempt {
-                                        attempt_id: a.attempt_id.clone(),
-                                        agent_name: a.agent_name.clone(),
-                                        message: nudge,
-                                    })
-                                }),
-                            ),
+                            .on_press_maybe(prompt_action),
                         )
                         .push(
                             button(
@@ -488,14 +520,7 @@ impl CockpitApp {
                             )
                             .style(theme::danger_button_style(p))
                             .padding([5, 10])
-                            .on_press_maybe(
-                                perms.can_control_panes.then(|| {
-                                    Message::RequestMutation(PendingMutation::InterruptAttempt {
-                                        attempt_id: a.attempt_id.clone(),
-                                        agent_name: a.agent_name.clone(),
-                                    })
-                                }),
-                            ),
+                            .on_press_maybe(interrupt_action),
                         );
                 }
 
@@ -556,7 +581,33 @@ impl CockpitApp {
 
             for a in &model.unlinked_attempts {
                 list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
-                let nudge = self.nudge_text.clone();
+                let prompt_action = prove_attempt_prompt(
+                    &auth,
+                    &a.attempt_id,
+                    attempt_effective_state(a),
+                    &a.agent_name,
+                    &self.nudge_text,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::PromptAttempt {
+                        witness,
+                        agent_name: a.agent_name.clone(),
+                    })
+                });
+                let interrupt_action = prove_attempt_interrupt(
+                    &auth,
+                    &a.attempt_id,
+                    attempt_effective_state(a),
+                    &a.agent_name,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::InterruptAttempt {
+                        witness,
+                        agent_name: a.agent_name.clone(),
+                    })
+                });
                 let unlinked_title: Vec<Element<'_, Message>> = vec![
                     text(&a.agent_name)
                         .font(FONT_MONO_BOLD)
@@ -595,13 +646,7 @@ impl CockpitApp {
                     )
                     .style(theme::primary_button_style(p))
                     .padding([5, 10])
-                    .on_press_maybe(perms.can_control_panes.then(|| {
-                        Message::RequestMutation(PendingMutation::PromptAttempt {
-                            attempt_id: a.attempt_id.clone(),
-                            agent_name: a.agent_name.clone(),
-                            message: nudge,
-                        })
-                    })),
+                    .on_press_maybe(prompt_action),
                     button(
                         text("INTERRUPT")
                             .font(FONT_MONO_BOLD)
@@ -610,12 +655,7 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(p))
                     .padding([5, 10])
-                    .on_press_maybe(perms.can_control_panes.then(|| {
-                        Message::RequestMutation(PendingMutation::InterruptAttempt {
-                            attempt_id: a.attempt_id.clone(),
-                            agent_name: a.agent_name.clone(),
-                        })
-                    })),
+                    .on_press_maybe(interrupt_action),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -666,11 +706,92 @@ impl CockpitApp {
             } else {
                 SignalTone::Info
             };
+            let now_ms = client::unix_now_ms();
+            let holder = self.current_pane_control_holder();
             let ctrl_ui = derive_pane_control_ui_at(
                 self.pane_control.as_ref(),
                 self.snapshot.whoami.as_ref(),
-                Some(client::unix_now_ms()),
+                Some(now_ms),
             );
+            let can_toggle_interactive = self.rio_interactive
+                || (auth.is_connected() && auth.permits_action(ApiTokenAction::PaneControl));
+            let can_acquire_ctrl = prove_pane_control_acquire(
+                &auth,
+                &session.machine,
+                &session.pane_id,
+                holder.as_ref(),
+                now_ms,
+                false,
+            )
+            .is_ok();
+            let can_release_ctrl = prove_pane_control_release(
+                &auth,
+                &session.machine,
+                &session.pane_id,
+                holder.as_ref(),
+                now_ms,
+            )
+            .is_ok();
+            let can_takeover_ctrl = prove_pane_control_acquire(
+                &auth,
+                &session.machine,
+                &session.pane_id,
+                holder.as_ref(),
+                now_ms,
+                true,
+            )
+            .is_ok();
+            let can_paste = self.rio_interactive
+                && prove_pane_window_input(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                    PaneInputKind::Paste,
+                    Some("x"),
+                )
+                .is_ok();
+            let can_ctrl_c = prove_pane_window_input(
+                &auth,
+                &session.machine,
+                &session.pane_id,
+                holder.as_ref(),
+                now_ms,
+                PaneInputKind::SendKeys,
+                Some("C-c"),
+            )
+            .is_ok();
+            let can_esc = prove_pane_window_input(
+                &auth,
+                &session.machine,
+                &session.pane_id,
+                holder.as_ref(),
+                now_ms,
+                PaneInputKind::SendKeys,
+                Some("Escape"),
+            )
+            .is_ok();
+            let can_interrupt_pane = prove_pane_window_input(
+                &auth,
+                &session.machine,
+                &session.pane_id,
+                holder.as_ref(),
+                now_ms,
+                PaneInputKind::Interrupt,
+                None,
+            )
+            .is_ok();
+            let can_quick_send = prove_pane_window_input(
+                &auth,
+                &session.machine,
+                &session.pane_id,
+                holder.as_ref(),
+                now_ms,
+                PaneInputKind::SendText,
+                Some(&self.rio_quick_send),
+            )
+            .is_ok();
             let mut rio_left: Vec<Element<'_, Message>> = vec![
                 text(format!(
                     "RIO · {}:{}  {}×{}",
@@ -700,7 +821,7 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(dark_p, self.rio_interactive))
                 .padding([3, 8])
-                .on_press_maybe(perms.can_control_panes.then_some(Message::ToggleRioMode))
+                .on_press_maybe(can_toggle_interactive.then_some(Message::ToggleRioMode))
                 .into(),
             ];
 
@@ -714,7 +835,7 @@ impl CockpitApp {
                     )
                     .style(theme::primary_button_style(dark_p))
                     .padding([3, 8])
-                    .on_press(Message::AcquirePaneControl(false))
+                    .on_press_maybe(can_acquire_ctrl.then_some(Message::AcquirePaneControl(false)))
                     .into(),
                 );
             }
@@ -728,7 +849,7 @@ impl CockpitApp {
                     )
                     .style(theme::sidebar_control_button_style())
                     .padding([3, 8])
-                    .on_press(Message::ReleasePaneControl(false))
+                    .on_press_maybe(can_release_ctrl.then_some(Message::ReleasePaneControl(false)))
                     .into(),
                 );
             }
@@ -742,7 +863,7 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(dark_p))
                     .padding([3, 8])
-                    .on_press(Message::AcquirePaneControl(true))
+                    .on_press_maybe(can_takeover_ctrl.then_some(Message::AcquirePaneControl(true)))
                     .into(),
                 );
             }
@@ -859,8 +980,7 @@ impl CockpitApp {
                 .style(theme::sidebar_control_button_style())
                 .padding([3, 8])
                 .on_press_maybe(
-                    (perms.can_control_panes && self.rio_interactive)
-                        .then_some(Message::RioAction(RioTerminalAction::PasteRequested)),
+                    can_paste.then_some(Message::RioAction(RioTerminalAction::PasteRequested)),
                 )
                 .into(),
                 button(
@@ -871,7 +991,7 @@ impl CockpitApp {
                 )
                 .style(theme::sidebar_control_button_style())
                 .padding([3, 8])
-                .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendCtrlC))
+                .on_press_maybe(can_ctrl_c.then_some(Message::RioSendCtrlC))
                 .into(),
                 button(
                     text("ESC")
@@ -881,7 +1001,7 @@ impl CockpitApp {
                 )
                 .style(theme::sidebar_control_button_style())
                 .padding([3, 8])
-                .on_press_maybe(perms.can_control_panes.then_some(Message::RioSendEsc))
+                .on_press_maybe(can_esc.then_some(Message::RioSendEsc))
                 .into(),
                 button(
                     text("INTERRUPT")
@@ -891,7 +1011,7 @@ impl CockpitApp {
                 )
                 .style(theme::danger_button_style(dark_p))
                 .padding([3, 8])
-                .on_press_maybe(perms.can_control_panes.then_some(Message::RioInterruptPane))
+                .on_press_maybe(can_interrupt_pane.then_some(Message::RioInterruptPane))
                 .into(),
                 button(
                     text("DETACH")
@@ -947,7 +1067,7 @@ impl CockpitApp {
                 .padding([6, 10])
                 .size(12)
                 .width(Length::Fill);
-            let quick_send_input = if perms.can_control_panes {
+            let quick_send_input = if can_quick_send {
                 quick_send_input.on_submit(Message::RioQuickSendSubmit)
             } else {
                 quick_send_input
@@ -962,11 +1082,7 @@ impl CockpitApp {
                 )
                 .style(theme::primary_button_style(dark_p))
                 .padding([6, 12])
-                .on_press_maybe(
-                    perms
-                        .can_control_panes
-                        .then_some(Message::RioQuickSendSubmit),
-                ),
+                .on_press_maybe(can_quick_send.then_some(Message::RioQuickSendSubmit)),
             ]
             .spacing(8)
             .align_y(Alignment::Center);

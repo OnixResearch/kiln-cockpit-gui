@@ -7,14 +7,18 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::core::{
-    CAIRN_PAGE_SIZE, CairnArtifactTab, CairnStageFilter, DEFAULT_CAIRN_ARCHIVE_REASON,
+    ApiTokenAction, CAIRN_PAGE_SIZE, CairnArtifactTab, CairnDagLaunchability, CairnDependInput,
+    CairnPromoteInput, CairnStageFilter, DEFAULT_CAIRN_ARCHIVE_REASON,
     DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS, DEFAULT_CAIRN_PROMOTE_PRIORITY,
     MAX_SLURM_DAG_ROOT_CHIPS, MAX_TOP_CAIRN_REPOS, PROJECTS_PREVIEW_LIMIT, PendingMutation,
-    SLURM_CAIRN_DAG_AGENTS, SLURM_CAIRN_DAG_PARTITIONS, abbreviate_id, classify_cairn_stage_tone,
-    filter_cairn_changes, format_viewing_indicator, project_matches_filter,
+    SLURM_CAIRN_DAG_AGENTS, SLURM_CAIRN_DAG_PARTITIONS, abbreviate_id, cairn_active_graph,
+    cairn_change_tasks_complete, cairn_structural_gates_pass, classify_cairn_stage_tone,
+    evaluate_cairn_dag_launchability, filter_cairn_changes, format_viewing_indicator,
+    project_has_checkout, project_is_dispatchable, project_matches_filter, prove_cairn_archive,
+    prove_cairn_depend, prove_cairn_promote, prove_project_remove,
     slurm_cairn_dag_candidate_changes, slurm_cairn_dag_candidate_repos,
-    slurm_cairn_dag_planned_count, slurm_mutation_allowed, summarize_cairn_repos,
-    summarize_cairn_stages, viewers_for_cairn_change,
+    slurm_cairn_dag_planned_count, summarize_cairn_repos, summarize_cairn_stages,
+    viewers_for_cairn_change,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, panel_header, signal_badge, wrap_row};
@@ -31,7 +35,9 @@ impl CockpitApp {
     }
 
     fn view_cairn_projects_panel(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
+        let auth = self.caller_auth_context();
+        let can_manage_projects =
+            auth.is_connected() && auth.permits_action(ApiTokenAction::ProjectManage);
         let expected_rv = self.current_expected_rv();
         let total_projects = self.snapshot.projects.len();
         let dispatchable_count = self
@@ -91,8 +97,7 @@ impl CockpitApp {
                     ))
                     .padding([5, 11])
                     .on_press_maybe(
-                        perms
-                            .can_manage_projects
+                        (self.project_show_enroll_form || can_manage_projects)
                             .then_some(Message::ToggleProjectEnrollForm),
                     ),
                 ]
@@ -167,8 +172,8 @@ impl CockpitApp {
                         .style(theme::primary_button_style(p))
                         .padding([6, 14])
                         .on_press_maybe(
-                            perms
-                                .can_manage_projects
+                            self.prove_project_enroll_form()
+                                .is_ok()
                                 .then_some(Message::SubmitProjectEnroll),
                         ),
                     ]
@@ -259,6 +264,16 @@ impl CockpitApp {
                 .width(Length::Fill);
 
                 if !is_static {
+                    let remove_action =
+                        prove_project_remove(&auth, &proj.repository, true, is_static)
+                            .ok()
+                            .map(|witness| {
+                                Message::RequestMutation(PendingMutation::RemoveProject {
+                                    witness,
+                                    cancel_queued_work: false,
+                                    expected_rv,
+                                })
+                            });
                     proj_row = proj_row.push(
                         button(
                             text("REMOVE")
@@ -268,13 +283,7 @@ impl CockpitApp {
                         )
                         .style(theme::danger_button_style(p))
                         .padding([4, 9])
-                        .on_press_maybe(perms.can_manage_projects.then(|| {
-                            Message::RequestMutation(PendingMutation::RemoveProject {
-                                repository: proj.repository.clone(),
-                                cancel_queued_work: false,
-                                expected_rv,
-                            })
-                        })),
+                        .on_press_maybe(remove_action),
                     );
                 }
 
@@ -329,7 +338,10 @@ impl CockpitApp {
     }
 
     fn view_cairn_lifecycle_panel(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
+        let auth = self.caller_auth_context();
+        let can_write_cairn =
+            auth.is_connected() && auth.permits_action(ApiTokenAction::CairnWrite);
+        let can_sync_cairns = !self.cairn_sync_inflight && self.prove_sync_all_cairns().is_ok();
         let counts = summarize_cairn_stages(&self.snapshot.cairn_changes);
         let showing_archived = self.cairn_stage_filter == CairnStageFilter::Archived;
         let scope_changes: Vec<_> = self
@@ -411,10 +423,7 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([5, 10])
-            .on_press_maybe(
-                (perms.can_mutate_work && !self.cairn_sync_inflight)
-                    .then_some(Message::SyncAllCairns),
-            )
+            .on_press_maybe(can_sync_cairns.then_some(Message::SyncAllCairns))
             .into(),
             button(
                 text(if self.slurm_cairn_dag_open {
@@ -443,8 +452,7 @@ impl CockpitApp {
             .style(theme::action_button_style(p, !self.cairn_show_create_form))
             .padding([5, 11])
             .on_press_maybe(
-                perms
-                    .can_write_cairn
+                (self.cairn_show_create_form || can_write_cairn)
                     .then_some(Message::ToggleCairnCreateForm),
             )
             .into(),
@@ -571,7 +579,9 @@ impl CockpitApp {
                         .style(theme::primary_button_style(p))
                         .padding([6, 14])
                         .on_press_maybe(
-                            perms.can_write_cairn.then_some(Message::SubmitCairnCreate),
+                            self.prove_cairn_create_form()
+                                .is_ok()
+                                .then_some(Message::SubmitCairnCreate),
                         ),
                 ]
                 .spacing(8)
@@ -645,7 +655,6 @@ impl CockpitApp {
                     .padding(16),
                 );
         } else {
-            let can_launch_slurm = slurm_mutation_allowed(perms);
             for change in &visible_changes {
                 let is_inspected = self
                     .cairn_inspected
@@ -785,6 +794,13 @@ impl CockpitApp {
                     );
                 }
 
+                let can_validate = self
+                    .prove_cairn_validate_target(
+                        &change.repository,
+                        &change.change_id,
+                        Some(change.archived),
+                    )
+                    .is_ok();
                 let mut card_actions: Vec<Element<'_, Message>> = vec![
                     button(
                         text(if is_inspected { "CLOSE" } else { "INSPECT" })
@@ -808,68 +824,128 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press(Message::ValidateCairnNow(
-                        change.repository.clone(),
-                        change.change_id.clone(),
-                    ))
+                    .on_press_maybe(can_validate.then(|| {
+                        Message::ValidateCairnNow(
+                            change.repository.clone(),
+                            change.change_id.clone(),
+                        )
+                    }))
                     .into(),
                 ];
 
                 if !change.archived {
-                    card_actions.push(
-                        button(
-                            text("LAUNCH ON SLURM")
-                                .font(FONT_MONO_BOLD)
-                                .size(10)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .style(theme::primary_button_style(p))
-                        .padding([5, 10])
-                        .on_press_maybe(can_launch_slurm.then(|| {
-                            Message::RunSlurmCairnDagForChange {
+                    let tasks_complete = cairn_change_tasks_complete(change);
+                    let has_checkout =
+                        project_has_checkout(&self.snapshot.projects, &change.repository);
+                    let is_dispatchable =
+                        project_is_dispatchable(&self.snapshot.projects, &change.repository);
+                    let verdict = evaluate_cairn_dag_launchability(
+                        &self.snapshot.cairn_changes,
+                        &change.repository,
+                        Some(&change.change_id),
+                    );
+                    if verdict.is_launchable() {
+                        let can_launch_card = !self.slurm_cairn_dag_inflight
+                            && self
+                                .prove_slurm_cairn_dag_launch_for(
+                                    &change.repository,
+                                    Some(&change.change_id),
+                                )
+                                .is_ok();
+                        card_actions.push(
+                            button(
+                                text("LAUNCH ON SLURM")
+                                    .font(FONT_MONO_BOLD)
+                                    .size(10)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::primary_button_style(p))
+                            .padding([5, 10])
+                            .on_press_maybe(can_launch_card.then(|| {
+                                Message::RunSlurmCairnDagForChange {
+                                    repository: change.repository.clone(),
+                                    change_id: change.change_id.clone(),
+                                    dry_run: false,
+                                }
+                            }))
+                            .into(),
+                        );
+                        card_actions.push(
+                            button(
+                                text("SLURM DAG")
+                                    .font(FONT_MONO_BOLD)
+                                    .size(10)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::secondary_button_style(p))
+                            .padding([5, 9])
+                            .on_press(Message::PrepareSlurmCairnDag {
                                 repository: change.repository.clone(),
                                 change_id: change.change_id.clone(),
-                                dry_run: false,
-                            }
-                        }))
-                        .into(),
-                    );
-                    card_actions.push(
-                        button(
-                            text("SLURM DAG")
-                                .font(FONT_MONO_BOLD)
-                                .size(10)
-                                .wrapping(text::Wrapping::None),
+                            })
+                            .into(),
+                        );
+                    } else {
+                        let tone = match verdict {
+                            CairnDagLaunchability::AllTasksCompleted { .. } => SignalTone::Success,
+                            CairnDagLaunchability::DependencyCycle => SignalTone::Danger,
+                            _ => SignalTone::Warning,
+                        };
+                        card_actions.push(signal_badge(p, tone, verdict.badge_label().to_owned()));
+                    }
+                    if !tasks_complete {
+                        let validation_passed =
+                            cairn_structural_gates_pass(change, &self.snapshot.cairn_changes);
+                        let promote_action = prove_cairn_promote(
+                            &auth,
+                            &CairnPromoteInput {
+                                repository: &change.repository,
+                                change_id: &change.change_id,
+                                project_has_checkout: has_checkout,
+                                is_dispatchable,
+                                archived: change.archived,
+                                validation_passed,
+                                task_done: change.task_done,
+                                task_total: change.task_total,
+                                priority: u16::from(DEFAULT_CAIRN_PROMOTE_PRIORITY),
+                                budget_attempts: DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
+                            },
                         )
-                        .style(theme::secondary_button_style(p))
-                        .padding([5, 9])
-                        .on_press(Message::PrepareSlurmCairnDag {
-                            repository: change.repository.clone(),
-                            change_id: change.change_id.clone(),
-                        })
-                        .into(),
-                    );
-                    card_actions.push(
-                        button(
-                            text("PROMOTE")
-                                .font(FONT_MONO_BOLD)
-                                .size(10)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .style(theme::secondary_button_style(p))
-                        .padding([5, 9])
-                        .on_press_maybe(perms.can_write_cairn.then(|| {
+                        .ok()
+                        .map(|witness| {
                             Message::RequestMutation(PendingMutation::CairnPromote {
-                                repository: change.repository.clone(),
-                                change_id: change.change_id.clone(),
-                                priority: DEFAULT_CAIRN_PROMOTE_PRIORITY,
+                                witness,
                                 interactive: true,
                                 permitted_paths: Vec::new(),
-                                budget_attempts: DEFAULT_CAIRN_PROMOTE_BUDGET_ATTEMPTS,
                             })
-                        }))
-                        .into(),
-                    );
+                        });
+                        card_actions.push(
+                            button(
+                                text("PROMOTE")
+                                    .font(FONT_MONO_BOLD)
+                                    .size(10)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::secondary_button_style(p))
+                            .padding([5, 9])
+                            .on_press_maybe(promote_action)
+                            .into(),
+                        );
+                    }
+                    let archive_action = prove_cairn_archive(
+                        &auth,
+                        &change.repository,
+                        &change.change_id,
+                        has_checkout,
+                        change.archived,
+                    )
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::CairnArchive {
+                            witness,
+                            reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
+                        })
+                    });
                     card_actions.push(
                         button(
                             text("ARCHIVE")
@@ -877,15 +953,15 @@ impl CockpitApp {
                                 .size(10)
                                 .wrapping(text::Wrapping::None),
                         )
-                        .style(theme::danger_button_style(p))
+                        .style(move |t, s| {
+                            if tasks_complete {
+                                theme::primary_button_style(p)(t, s)
+                            } else {
+                                theme::danger_button_style(p)(t, s)
+                            }
+                        })
                         .padding([5, 9])
-                        .on_press_maybe(perms.can_write_cairn.then(|| {
-                            Message::RequestMutation(PendingMutation::CairnArchive {
-                                repository: change.repository.clone(),
-                                change_id: change.change_id.clone(),
-                                reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
-                            })
-                        }))
+                        .on_press_maybe(archive_action)
                         .into(),
                     );
                 }
@@ -1079,15 +1155,21 @@ impl CockpitApp {
     }
 
     fn slurm_partition_choices(&self) -> Vec<String> {
+        if let Some(slurm) = &self.snapshot.slurm_status
+            && !slurm.allowed_partitions.is_empty()
+        {
+            return slurm.allowed_partitions.clone();
+        }
         let mut partitions: Vec<String> = SLURM_CAIRN_DAG_PARTITIONS
             .iter()
             .map(|part| (*part).to_owned())
             .collect();
         if let Some(slurm) = &self.snapshot.slurm_status {
             for part in &slurm.partitions {
-                if !partitions
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&part.name))
+                if !part.state.eq_ignore_ascii_case("down")
+                    && !partitions
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&part.name))
                 {
                     partitions.push(part.name.clone());
                 }
@@ -1097,8 +1179,6 @@ impl CockpitApp {
     }
 
     fn view_slurm_cairn_dag_panel(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
-        let can_launch = slurm_mutation_allowed(perms) && !self.slurm_cairn_dag_inflight;
         let form = &self.slurm_cairn_dag_form;
         let candidate_repos =
             slurm_cairn_dag_candidate_repos(&self.snapshot.projects, &self.snapshot.cairn_changes);
@@ -1240,6 +1320,127 @@ impl CockpitApp {
             );
         }
 
+        let selected_repo = form.repository.trim();
+        let selected_root = form
+            .root_change_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let slurm_unavailable = self.snapshot.slurm_status.is_none();
+        let slurm_disabled = self
+            .snapshot
+            .slurm_status
+            .as_ref()
+            .is_some_and(|s| !s.enabled || !s.configured);
+        let slurm_at_capacity = self
+            .snapshot
+            .slurm_status
+            .as_ref()
+            .is_some_and(|s| s.max_in_flight > 0 && s.active_jobs >= s.max_in_flight);
+        let verdict = evaluate_cairn_dag_launchability(
+            &self.snapshot.cairn_changes,
+            selected_repo,
+            selected_root,
+        );
+        let changes_loaded = !self.snapshot.cairn_changes.is_empty();
+        let can_dry_run = !self.slurm_cairn_dag_inflight
+            && self
+                .prove_slurm_cairn_dag_plan_for(selected_repo, selected_root)
+                .is_ok();
+        let can_live_launch = !self.slurm_cairn_dag_inflight
+            && self
+                .prove_slurm_cairn_dag_launch_for(selected_repo, selected_root)
+                .is_ok();
+
+        let mut footer_items: Vec<Element<'_, Message>> = vec![
+            text("CPUS:")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None)
+                .into(),
+            text_input("4", &form.cpus)
+                .style(theme::input_style(p))
+                .on_input(Message::SlurmCairnDagCpusChanged)
+                .padding([5, 8])
+                .size(11)
+                .width(Length::Fixed(56.0))
+                .into(),
+        ];
+        if slurm_unavailable {
+            footer_items.push(signal_badge(
+                p,
+                SignalTone::Warning,
+                "SLURM UNAVAILABLE".to_owned(),
+            ));
+        } else if slurm_disabled {
+            footer_items.push(signal_badge(
+                p,
+                SignalTone::Warning,
+                "SLURM DISABLED".to_owned(),
+            ));
+        } else if slurm_at_capacity {
+            footer_items.push(signal_badge(
+                p,
+                SignalTone::Warning,
+                "SLURM AT CAPACITY".to_owned(),
+            ));
+        } else if changes_loaded && !selected_repo.is_empty() {
+            match verdict {
+                CairnDagLaunchability::Launchable {
+                    launchable_nodes, ..
+                } => {
+                    footer_items.push(signal_badge(
+                        p,
+                        SignalTone::Info,
+                        format!("{launchable_nodes} LAUNCHABLE"),
+                    ));
+                }
+                CairnDagLaunchability::DependencyCycle => {
+                    footer_items.push(signal_badge(
+                        p,
+                        SignalTone::Danger,
+                        verdict.badge_label().to_owned(),
+                    ));
+                }
+                _ => {
+                    footer_items.push(signal_badge(
+                        p,
+                        SignalTone::Warning,
+                        format!("0 LAUNCHABLE ({})", verdict.badge_label()),
+                    ));
+                }
+            }
+        }
+        footer_items.push(
+            button(
+                text(if self.slurm_cairn_dag_inflight {
+                    "PREVIEWING…"
+                } else {
+                    "PREVIEW DAG (DRY RUN)"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 11])
+            .on_press_maybe(can_dry_run.then_some(Message::RunSlurmCairnDag { dry_run: true }))
+            .into(),
+        );
+        footer_items.push(
+            button(
+                text("LAUNCH ON SLURM")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([5, 12])
+            .on_press_maybe(can_live_launch.then_some(Message::RunSlurmCairnDag { dry_run: false }))
+            .into(),
+        );
+
         let root_input_val = form.root_change_id.as_deref().unwrap_or("");
         let mut panel_col = column![
             row![
@@ -1286,47 +1487,7 @@ impl CockpitApp {
             wrap_row(repo_items).spacing(6.0).line_spacing(6.0),
             wrap_row(root_items).spacing(6.0).line_spacing(6.0),
             wrap_row(config_items).spacing(6.0).line_spacing(6.0),
-            row![
-                text("CPUS:")
-                    .font(FONT_MONO_BOLD)
-                    .size(10)
-                    .color(p.muted_foreground)
-                    .wrapping(text::Wrapping::None),
-                text_input("4", &form.cpus)
-                    .style(theme::input_style(p))
-                    .on_input(Message::SlurmCairnDagCpusChanged)
-                    .padding([5, 8])
-                    .size(11)
-                    .width(Length::Fixed(56.0)),
-                horizontal_space(),
-                button(
-                    text(if self.slurm_cairn_dag_inflight {
-                        "PREVIEWING…"
-                    } else {
-                        "PREVIEW DAG (DRY RUN)"
-                    })
-                    .font(FONT_MONO_BOLD)
-                    .size(10)
-                    .wrapping(text::Wrapping::None),
-                )
-                .style(theme::secondary_button_style(p))
-                .padding([5, 11])
-                .on_press_maybe(can_launch.then_some(Message::RunSlurmCairnDag { dry_run: true })),
-                button(
-                    text("LAUNCH ON SLURM")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .wrapping(text::Wrapping::None),
-                )
-                .style(theme::primary_button_style(p))
-                .padding([5, 12])
-                .on_press_maybe(
-                    can_launch.then_some(Message::RunSlurmCairnDag { dry_run: false }),
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+            wrap_row(footer_items).spacing(8.0).line_spacing(6.0),
         ]
         .spacing(8);
 
@@ -1398,7 +1559,8 @@ impl CockpitApp {
                 .into();
         };
 
-        let perms = self.caller_permissions();
+        let auth = self.caller_auth_context();
+        let has_checkout = project_has_checkout(&self.snapshot.projects, &detail.repository);
         let stage_tone = classify_cairn_stage_tone(&detail.stage, detail.archived);
         let stage_label = if detail.archived {
             "ARCHIVED".to_owned()
@@ -1466,7 +1628,9 @@ impl CockpitApp {
             .style(theme::primary_button_style(p))
             .padding([5, 12])
             .on_press_maybe(
-                (!detail.archived && perms.can_write_cairn).then_some(Message::SaveCairnArtifact),
+                self.prove_cairn_artifact_save()
+                    .is_ok()
+                    .then_some(Message::SaveCairnArtifact),
             ),
             button(
                 text("CLOSE")
@@ -1580,7 +1744,26 @@ impl CockpitApp {
                     .into(),
             );
         } else {
+            let mut active_graph =
+                cairn_active_graph(&self.snapshot.cairn_changes, &detail.repository);
+            if !detail.archived {
+                active_graph.insert(detail.change_id.clone(), detail.depends_on.clone());
+            }
             for dep in &detail.depends_on {
+                let remove_dep_action = prove_cairn_depend(
+                    &auth,
+                    &CairnDependInput {
+                        repository: &detail.repository,
+                        change_id: &detail.change_id,
+                        dependency: dep,
+                        add: false,
+                        project_has_checkout: has_checkout,
+                        archived: detail.archived,
+                        active_graph: &active_graph,
+                    },
+                )
+                .ok()
+                .map(|witness| Message::RequestMutation(PendingMutation::CairnDepend { witness }));
                 dep_items.push(
                     container(
                         row![
@@ -1597,16 +1780,7 @@ impl CockpitApp {
                             )
                             .style(theme::ghost_button_style(p))
                             .padding([1, 5])
-                            .on_press_maybe(
-                                perms.can_write_cairn.then(|| {
-                                    Message::RequestMutation(PendingMutation::CairnDepend {
-                                        repository: detail.repository.clone(),
-                                        change_id: detail.change_id.clone(),
-                                        dependency: dep.clone(),
-                                        action: "remove".to_owned(),
-                                    })
-                                })
-                            ),
+                            .on_press_maybe(remove_dep_action),
                         ]
                         .spacing(4)
                         .align_y(Alignment::Center),
@@ -1617,6 +1791,7 @@ impl CockpitApp {
                 );
             }
         }
+        let can_add_dep = self.prove_cairn_add_dependency().is_ok();
         let deps_row = column![
             wrap_row(dep_items).spacing(6.0).line_spacing(4.0),
             row![
@@ -1634,7 +1809,7 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 10])
-                .on_press_maybe(perms.can_write_cairn.then_some(Message::AddCairnDependency)),
+                .on_press_maybe(can_add_dep.then_some(Message::AddCairnDependency)),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -1644,6 +1819,13 @@ impl CockpitApp {
         .width(Length::Fill);
 
         // Live Gate Validation box.
+        let can_validate_gates = self
+            .prove_cairn_validate_target(
+                &detail.repository,
+                &detail.change_id,
+                Some(detail.archived),
+            )
+            .is_ok();
         let mut validation_col = column![
             row![
                 text("GATE VALIDATION")
@@ -1654,10 +1836,12 @@ impl CockpitApp {
                 button(text("VALIDATE GATES").font(FONT_MONO_BOLD).size(10))
                     .style(theme::secondary_button_style(p))
                     .padding([5, 11])
-                    .on_press(Message::ValidateCairnNow(
-                        detail.repository.clone(),
-                        detail.change_id.clone(),
-                    )),
+                    .on_press_maybe(can_validate_gates.then(|| {
+                        Message::ValidateCairnNow(
+                            detail.repository.clone(),
+                            detail.change_id.clone(),
+                        )
+                    })),
             ]
             .align_y(Alignment::Center),
         ]
@@ -1716,6 +1900,21 @@ impl CockpitApp {
 
         // Promote controls + Archive button.
         let pform = &self.cairn_promote_form;
+        let can_promote_inspector = self.prove_cairn_promote_inspector().is_ok();
+        let archive_inspector_action = prove_cairn_archive(
+            &auth,
+            &detail.repository,
+            &detail.change_id,
+            has_checkout,
+            detail.archived,
+        )
+        .ok()
+        .map(|witness| {
+            Message::RequestMutation(PendingMutation::CairnArchive {
+                witness,
+                reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
+            })
+        });
         let promote_row = column![
             row![
                 text("PRIORITY")
@@ -1776,10 +1975,7 @@ impl CockpitApp {
                 )
                 .style(theme::primary_button_style(p))
                 .padding([5, 12])
-                .on_press_maybe(
-                    (!detail.archived && perms.can_write_cairn)
-                        .then_some(Message::SubmitCairnPromote),
-                )
+                .on_press_maybe(can_promote_inspector.then_some(Message::SubmitCairnPromote))
                 .into(),
                 button(
                     text("ARCHIVE CHANGE")
@@ -1789,13 +1985,7 @@ impl CockpitApp {
                 )
                 .style(theme::danger_button_style(p))
                 .padding([5, 11])
-                .on_press_maybe((!detail.archived && perms.can_write_cairn).then(|| {
-                    Message::RequestMutation(PendingMutation::CairnArchive {
-                        repository: detail.repository.clone(),
-                        change_id: detail.change_id.clone(),
-                        reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
-                    })
-                }))
+                .on_press_maybe(archive_inspector_action)
                 .into(),
             ])
             .spacing(8.0)
@@ -1806,8 +1996,16 @@ impl CockpitApp {
 
         // Direct 1-click Slurm Coding Agent Launch panel for this exact Cairn change.
         let slurm_form = &self.slurm_cairn_dag_form;
-        let can_launch_slurm =
-            !detail.archived && slurm_mutation_allowed(perms) && !self.slurm_cairn_dag_inflight;
+        let can_preview_slurm = !detail.archived
+            && !self.slurm_cairn_dag_inflight
+            && self
+                .prove_slurm_cairn_dag_plan_for(&detail.repository, Some(&detail.change_id))
+                .is_ok();
+        let can_launch_slurm = !detail.archived
+            && !self.slurm_cairn_dag_inflight
+            && self
+                .prove_slurm_cairn_dag_launch_for(&detail.repository, Some(&detail.change_id))
+                .is_ok();
         let mut launch_opts: Vec<Element<'_, Message>> = vec![
             text("AGENT:")
                 .font(FONT_MONO_BOLD)
@@ -1899,7 +2097,7 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 11])
-                .on_press_maybe(can_launch_slurm.then(|| {
+                .on_press_maybe(can_preview_slurm.then(|| {
                     Message::RunSlurmCairnDagForChange {
                         repository: detail.repository.clone(),
                         change_id: detail.change_id.clone(),

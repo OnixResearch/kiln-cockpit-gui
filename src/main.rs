@@ -40,33 +40,43 @@ use crate::client::{
 use crate::core::{
     AutoscaleDecisionView, AutoscaleProviderKind, CLAIM_RENEW_MINUTES, COCKPIT_MODULES,
     CairnArtifactTab, CairnChangeDetailView, CairnChangeSummaryView, CairnCreateForm,
-    CairnPromoteForm, CairnStageFilter, CairnValidationResultView, CallerPermissions,
-    CockpitModuleConfig, CockpitSnapshot, CockpitTab, ComputeScaleInput, ConflictBanner,
-    DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID,
-    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL,
-    DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DeltaApplyOutcome, FetchOutcome, GaugeAnimator,
-    HC_ALL_CONNECTION_ID, HcConnectionRegisterForm, HerdrPaneMeta, LivePolicyView,
-    MergeQueueFilter, MergeTrainEnqueueForm, PaneRow, PendingMutation, ProjectEnrollForm,
-    RemediationPreview, SAMPLE_EGGLOG_WORKFLOW, SlurmCairnDagForm, SlurmJobDetailView,
-    SlurmJobFilter, SlurmLogStream, SlurmSubmitForm, TARGET_FRAME_SECS, WindowKeyOrText,
-    WorkAdmitForm, WorkQueueSubView, WorkSortMode, WorkStatusFilter, abbreviate_id,
-    active_attempt_count, active_claim_sessions, api_prefix, apply_watch_batch,
-    build_compute_scale_payload, build_hc_connection_register_request,
-    build_hc_connection_remove_request, build_presence_heartbeat_request,
-    build_projects_sync_cairns_request, build_renew_session_request,
-    build_slurm_cairn_dag_launch_request, build_slurm_submit_request, check_freshness,
-    compute_provider_wire_str, default_compute_scale_provider, effective_hc_connections,
-    find_hc_connection_profile, format_endpoint_label, format_hc_connection_header_badge,
-    format_merge_queue_sidebar_badge, format_plain_snapshot, format_projects_sync_cairns_notice,
-    format_slurm_cairn_dag_launch_notice, format_slurm_job_log_text, format_whoami_badge,
+    CairnDependInput, CairnPromoteForm, CairnStageFilter, CairnValidationResultView,
+    CallerAuthContext, CockpitModuleConfig, CockpitSnapshot, CockpitTab, ComputeScaleInput,
+    ConflictBanner, DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS,
+    DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_FORCE_CLEAR_REASON,
+    DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DeltaApplyOutcome, FetchOutcome,
+    GaugeAnimator, HC_ALL_CONNECTION_ID, HcConnectionRegisterForm, HerdrPaneMeta, LivePolicyView,
+    MAX_USER_HC_CONNECTIONS, MergeQueueFilter, MergeTrainEnqueueForm, PaneControlHolder,
+    PaneInputKind, PaneRow, PendingMutation, ProjectEnrollForm, RemediationPreview,
+    SAMPLE_EGGLOG_WORKFLOW, SlurmCairnDagForm, SlurmCairnDagInput, SlurmJobDetailView,
+    SlurmJobFilter, SlurmLogStream, SlurmSubmitForm, SlurmSubmitInput, TARGET_FRAME_SECS,
+    VerifiedCairnValidate, VerifiedEgglogRemoteProof, VerifiedProjectsSyncCairns,
+    VerifiedSlurmCairnDagLaunch, VerifiedSlurmCairnDagPlan, WindowKeyOrText, WorkAdmitForm,
+    WorkQueueSubView, WorkSortMode, WorkStatusFilter, abbreviate_id, active_attempt_count,
+    active_claim_sessions, apply_watch_batch, build_compute_scale_payload,
+    build_hc_connection_register_request, build_hc_connection_remove_request,
+    build_presence_heartbeat_request, build_renew_session_request,
+    build_slurm_cairn_dag_launch_request, build_slurm_submit_request, cairn_active_graph,
+    cairn_detail_structural_gates_pass, cairn_launch_candidates, check_freshness,
+    compute_provider_wire_str, default_compute_scale_provider, derive_hc_connection_id_from_label,
+    effective_hc_connections, find_hc_connection_profile, format_endpoint_label,
+    format_hc_connection_header_badge, format_merge_queue_sidebar_badge, format_plain_snapshot,
+    format_projects_sync_cairns_notice, format_slurm_cairn_dag_launch_notice,
+    format_slurm_job_log_text, format_whoami_badge, is_removable_hc_connection,
     map_vt_bytes_to_window_op, merge_active_and_archived_cairn_changes, module_spec,
-    normalize_attempt_prompt, normalize_force_clear_reason, normalize_merge_train_dequeue_reason,
-    pane_meta_key, parse_cli_args, project_merge_queue_rows, resolve_active_hc_connection,
-    resolve_actor_label, resolve_launch_modules, resolve_module_config_path,
-    should_auto_renew_pane_control, slurm_cairn_dag_candidate_repos, slurm_mutation_allowed,
-    summarize_cairn_stages, tab_label, validate_cairn_create_form, validate_cairn_promote_inputs,
-    validate_merge_train_enqueue_form, validate_project_enroll_form, validate_slurm_job_id,
-    validate_work_admit_form, verify_egglog_offline,
+    normalize_merge_train_dequeue_reason, pane_meta_key, parse_cli_args, project_has_checkout,
+    project_merge_queue_rows, prove_cairn_artifact_update, prove_cairn_depend,
+    prove_cairn_validate, prove_dispatch_toggle, prove_egglog_remote_proof,
+    prove_hc_connection_register, prove_hc_connection_remove, prove_merge_train_dequeue,
+    prove_merge_train_reorder, prove_pane_control_acquire, prove_pane_control_release,
+    prove_pane_window_input, prove_projects_sync_cairns, prove_session_renew,
+    prove_slurm_cairn_dag_launch, prove_slurm_cairn_dag_plan, prove_slurm_submit,
+    resolve_active_hc_connection, resolve_actor_label, resolve_launch_modules,
+    resolve_module_config_path, should_auto_renew_pane_control, slurm_cairn_dag_candidate_repos,
+    slurm_readiness_from_status, snapshot_is_connected, summarize_cairn_stages, tab_label,
+    validate_cairn_create_form, validate_cairn_promote_inputs, validate_merge_train_enqueue_form,
+    validate_project_enroll_form, validate_slurm_job_id, validate_work_admit_form,
+    verify_egglog_offline,
 };
 use crate::graph_editor::{
     CairnProjectSummary, EdgeId, EditorDomain, EditorNodeKind, ExportFormat, GraphEditorState,
@@ -695,6 +705,25 @@ impl CockpitApp {
         }
         self.last_watch_rv = snap.head_rv;
         self.gauges.set_targets(&snap.machines);
+        if let Some(slurm) = &snap.slurm_status
+            && !slurm.allowed_partitions.is_empty()
+            && !slurm
+                .allowed_partitions
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(self.slurm_cairn_dag_form.partition.trim()))
+            && let Some(preferred) = slurm
+                .default_partition
+                .as_deref()
+                .filter(|dp| {
+                    slurm
+                        .allowed_partitions
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(dp))
+                })
+                .or_else(|| slurm.allowed_partitions.first().map(String::as_str))
+        {
+            self.slurm_cairn_dag_form.partition = preferred.to_owned();
+        }
         self.snapshot = snap;
     }
 
@@ -763,12 +792,477 @@ impl CockpitApp {
         self.refresh_panes_for_active_connection()
     }
 
-    pub(crate) fn caller_permissions(&self) -> CallerPermissions {
-        CallerPermissions::from_whoami(self.snapshot.whoami.as_ref())
+    pub(crate) fn caller_auth_context(&self) -> CallerAuthContext<'_> {
+        CallerAuthContext::from_whoami(
+            self.snapshot.whoami.as_ref(),
+            snapshot_is_connected(&self.snapshot),
+        )
+    }
+
+    pub(crate) fn current_pane_control_holder(&self) -> Option<PaneControlHolder<'_>> {
+        let state = self.pane_control.as_ref()?;
+        let holder = state
+            .controller
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let expires_ms = state.expires_ms.unwrap_or(u64::MAX);
+        Some(PaneControlHolder { holder, expires_ms })
     }
 
     pub(crate) fn active_actor_label(&self) -> Option<String> {
         resolve_actor_label(self.snapshot.whoami.as_ref())
+    }
+
+    pub(crate) fn prove_renew_session(
+        &self,
+        explicit_session: Option<&str>,
+    ) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        let session_candidate = explicit_session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                let trimmed = self.claim_renew_session_input.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .or_else(|| {
+                active_claim_sessions(&self.snapshot.claims, &self.snapshot.claim_meta)
+                    .into_iter()
+                    .next()
+                    .map(|(sess, _)| sess)
+            })
+            .unwrap_or_default();
+        let witness = prove_session_renew(&auth, &session_candidate).map_err(|b| b.reason())?;
+        let req = build_renew_session_request(
+            &witness.as_inner().session,
+            None,
+            Some(CLAIM_RENEW_MINUTES),
+        )?;
+        Ok(PendingMutation::RenewSession {
+            witness,
+            tool: req.tool,
+            lease_minutes: req.lease_minutes,
+        })
+    }
+
+    pub(crate) fn prove_slurm_submit_form(&self) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        let readiness = slurm_readiness_from_status(self.snapshot.slurm_status.as_ref());
+        let mut form = self.slurm_submit_form.clone();
+        if form.partition.trim().is_empty()
+            && let Some(default_part) = self
+                .snapshot
+                .slurm_status
+                .as_ref()
+                .and_then(|s| s.default_partition.as_deref())
+        {
+            form.partition = default_part.to_owned();
+        }
+        let req = build_slurm_submit_request(&form, self.current_expected_rv())?;
+        let witness = prove_slurm_submit(
+            &auth,
+            readiness.as_ref(),
+            &SlurmSubmitInput {
+                partition: Some(&req.partition),
+                cpus: req.cpus,
+                gpus: req.gpus,
+                memory_mb: req.memory_mb,
+                time_limit_minutes: req.time_limit_minutes,
+                command: &req.command,
+                job_label: req.job_label.as_deref(),
+            },
+        )
+        .map_err(|b| b.reason())?;
+        Ok(PendingMutation::SubmitSlurmJob {
+            witness,
+            expected_rv: self.current_expected_rv(),
+        })
+    }
+
+    pub(crate) fn prove_hc_register_form(&self) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        let request = build_hc_connection_register_request(
+            &self.hc_register_form,
+            self.current_hc_expected_rv(),
+        )?;
+        let derived_id = derive_hc_connection_id_from_label(&request.label);
+        let host_target = self
+            .hc_register_form
+            .machine
+            .trim()
+            .chars()
+            .next()
+            .map(|_| self.hc_register_form.machine.trim())
+            .or_else(|| {
+                let s = self.hc_register_form.herdr_machine.trim();
+                (!s.is_empty()).then_some(s)
+            })
+            .or_else(|| {
+                let s = self.hc_register_form.socket_path.trim();
+                (!s.is_empty()).then_some(s)
+            })
+            .or_else(|| (!auth.machine.trim().is_empty()).then_some(auth.machine))
+            .unwrap_or("local");
+        let static_ids: Vec<&str> = self
+            .snapshot
+            .hc_connections
+            .iter()
+            .filter(|c| !c.source.eq_ignore_ascii_case("dynamic"))
+            .map(|c| c.id.as_str())
+            .collect();
+        let dynamic_count = self
+            .snapshot
+            .hc_connections
+            .iter()
+            .filter(|c| c.source.eq_ignore_ascii_case("dynamic"))
+            .count();
+        let witness = prove_hc_connection_register(
+            &auth,
+            &derived_id,
+            host_target,
+            &static_ids,
+            dynamic_count >= MAX_USER_HC_CONNECTIONS,
+        )
+        .map_err(|b| b.reason())?;
+        Ok(PendingMutation::RegisterHcConnection { witness, request })
+    }
+
+    pub(crate) fn prove_hc_remove(&self, id: &str, label: &str) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        let connections = effective_hc_connections(&self.snapshot.hc_connections);
+        let profile = find_hc_connection_profile(id, &connections);
+        let is_dynamic = profile.is_some_and(is_removable_hc_connection);
+        let owner = profile.map_or("", |p| p.owner.as_str());
+        let witness =
+            prove_hc_connection_remove(&auth, id, is_dynamic, owner).map_err(|b| b.reason())?;
+        let request = build_hc_connection_remove_request(
+            &witness.as_inner().connection_id,
+            self.current_hc_expected_rv(),
+        )?;
+        Ok(PendingMutation::RemoveHcConnection {
+            witness,
+            request,
+            label: label.to_owned(),
+        })
+    }
+
+    pub(crate) fn prove_work_admit_form(&self) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        validate_work_admit_form(&auth, &self.snapshot.projects, &self.work_admit_form)
+    }
+
+    pub(crate) fn prove_project_enroll_form(&self) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        validate_project_enroll_form(&auth, &self.project_enroll_form, self.current_expected_rv())
+    }
+
+    pub(crate) fn prove_cairn_create_form(&self) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        validate_cairn_create_form(
+            &auth,
+            &self.snapshot.projects,
+            &self.snapshot.cairn_changes,
+            &self.cairn_create_form,
+        )
+    }
+
+    pub(crate) fn prove_cairn_artifact_save(&self) -> Result<PendingMutation, String> {
+        let Some((repo, change_id, inspected_archived)) = &self.cairn_inspected else {
+            return Err("No Cairn change is currently open in the inspector.".to_owned());
+        };
+        let auth = self.caller_auth_context();
+        let archived =
+            *inspected_archived || self.cairn_detail.as_ref().is_some_and(|d| d.archived);
+        let has_checkout = project_has_checkout(&self.snapshot.projects, repo);
+        let content = self.cairn_artifact_editor.text();
+        let witness = prove_cairn_artifact_update(
+            &auth,
+            repo,
+            change_id,
+            has_checkout,
+            archived,
+            self.cairn_artifact_tab.as_wire_str(),
+            &content,
+        )
+        .map_err(|b| b.reason())?;
+        let expected_blake3 = self
+            .cairn_detail
+            .as_ref()
+            .and_then(|d| d.artifact_blake3(self.cairn_artifact_tab));
+        Ok(PendingMutation::CairnUpdateArtifact {
+            witness,
+            expected_blake3,
+        })
+    }
+
+    pub(crate) fn prove_cairn_add_dependency(&self) -> Result<PendingMutation, String> {
+        let Some((repo, change_id, inspected_archived)) = &self.cairn_inspected else {
+            return Err("No Cairn change is currently open in the inspector.".to_owned());
+        };
+        let auth = self.caller_auth_context();
+        let archived =
+            *inspected_archived || self.cairn_detail.as_ref().is_some_and(|d| d.archived);
+        let has_checkout = project_has_checkout(&self.snapshot.projects, repo);
+        let mut active_graph = cairn_active_graph(&self.snapshot.cairn_changes, repo);
+        if let Some(detail) = &self.cairn_detail
+            && !detail.archived
+            && detail.repository.eq_ignore_ascii_case(repo)
+        {
+            active_graph.insert(detail.change_id.clone(), detail.depends_on.clone());
+        }
+        let witness = prove_cairn_depend(
+            &auth,
+            &CairnDependInput {
+                repository: repo,
+                change_id,
+                dependency: &self.cairn_depend_input,
+                add: true,
+                project_has_checkout: has_checkout,
+                archived,
+                active_graph: &active_graph,
+            },
+        )
+        .map_err(|b| b.reason())?;
+        Ok(PendingMutation::CairnDepend { witness })
+    }
+
+    pub(crate) fn prove_cairn_validate_target(
+        &self,
+        repository: &str,
+        change_id: &str,
+        archived_hint: Option<bool>,
+    ) -> Result<VerifiedCairnValidate, String> {
+        let auth = self.caller_auth_context();
+        let archived = archived_hint.unwrap_or_else(|| {
+            self.cairn_detail
+                .as_ref()
+                .filter(|d| {
+                    d.repository.eq_ignore_ascii_case(repository) && d.change_id == change_id
+                })
+                .map(|d| d.archived || d.stage.eq_ignore_ascii_case("archived"))
+                .or_else(|| {
+                    self.snapshot
+                        .cairn_changes
+                        .iter()
+                        .find(|c| {
+                            c.repository.eq_ignore_ascii_case(repository)
+                                && c.change_id == change_id
+                        })
+                        .map(|c| c.archived || c.stage.eq_ignore_ascii_case("archived"))
+                })
+                .unwrap_or(false)
+        });
+        let has_checkout = project_has_checkout(&self.snapshot.projects, repository);
+        prove_cairn_validate(&auth, repository, change_id, has_checkout, archived)
+            .map_err(|b| b.reason())
+    }
+
+    pub(crate) fn prove_cairn_promote_inspector(&self) -> Result<PendingMutation, String> {
+        let Some((repo, change_id, inspected_archived)) = &self.cairn_inspected else {
+            return Err("No Cairn change is currently open in the inspector.".to_owned());
+        };
+        let auth = self.caller_auth_context();
+        let summary = self
+            .snapshot
+            .cairn_changes
+            .iter()
+            .find(|c| c.repository.eq_ignore_ascii_case(repo) && c.change_id == *change_id);
+        let archived = *inspected_archived
+            || self.cairn_detail.as_ref().is_some_and(|d| d.archived)
+            || summary.is_some_and(|s| s.archived);
+        let (validation_passed, task_done, task_total) = if let Some(detail) = &self.cairn_detail {
+            let passed = cairn_detail_structural_gates_pass(
+                detail,
+                self.cairn_validation.as_ref(),
+                &self.snapshot.cairn_changes,
+            );
+            let total = u32::try_from(detail.task_items.len()).unwrap_or(u32::MAX);
+            let done = u32::try_from(detail.task_items.iter().filter(|t| t.done).count())
+                .unwrap_or(u32::MAX);
+            if total > 0 {
+                (passed, done, total)
+            } else if let Some(s) = summary {
+                (passed, s.task_done, s.task_total)
+            } else {
+                (passed, 0, 0)
+            }
+        } else if let Some(s) = summary {
+            (
+                crate::core::cairn_structural_gates_pass(s, &self.snapshot.cairn_changes),
+                s.task_done,
+                s.task_total,
+            )
+        } else {
+            (false, 0, 0)
+        };
+        validate_cairn_promote_inputs(
+            &auth,
+            &self.snapshot.projects,
+            repo,
+            change_id,
+            archived,
+            validation_passed,
+            task_done,
+            task_total,
+            &self.cairn_promote_form.priority,
+            self.cairn_promote_form.interactive,
+            &self.cairn_promote_form.permitted_paths,
+            &self.cairn_promote_form.budget_attempts,
+        )
+    }
+
+    pub(crate) fn prove_sync_all_cairns(&self) -> Result<VerifiedProjectsSyncCairns, String> {
+        let auth = self.caller_auth_context();
+        prove_projects_sync_cairns(&auth, self.snapshot.projects.len(), None)
+            .map_err(|b| b.reason())
+    }
+
+    pub(crate) fn prove_slurm_cairn_dag_plan_for(
+        &self,
+        repository: &str,
+        root_change_id: Option<&str>,
+    ) -> Result<VerifiedSlurmCairnDagPlan, String> {
+        let mut form = self.slurm_cairn_dag_form.clone();
+        form.repository = repository.to_owned();
+        form.root_change_id = root_change_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        form.dry_run = true;
+        let req = build_slurm_cairn_dag_launch_request(&form)?;
+        let auth = self.caller_auth_context();
+        let candidates = cairn_launch_candidates(&self.snapshot.cairn_changes);
+        let readiness = slurm_readiness_from_status(self.snapshot.slurm_status.as_ref());
+        let has_checkout = project_has_checkout(&self.snapshot.projects, &req.repository);
+        prove_slurm_cairn_dag_plan(
+            &auth,
+            &SlurmCairnDagInput {
+                candidates: &candidates,
+                repository: &req.repository,
+                root_change_id: req.root_change_id.as_deref(),
+                project_has_checkout: has_checkout,
+                agent_kind: req.agent_kind.as_deref(),
+                partition: req.partition.as_deref(),
+                cpus: req.cpus,
+                memory_mb: req.memory_mb,
+                time_limit_minutes: req.time_limit_minutes,
+                slurm: readiness.as_ref(),
+            },
+        )
+        .map_err(|b| b.reason())
+    }
+
+    pub(crate) fn prove_slurm_cairn_dag_launch_for(
+        &self,
+        repository: &str,
+        root_change_id: Option<&str>,
+    ) -> Result<VerifiedSlurmCairnDagLaunch, String> {
+        let mut form = self.slurm_cairn_dag_form.clone();
+        form.repository = repository.to_owned();
+        form.root_change_id = root_change_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        form.dry_run = false;
+        let req = build_slurm_cairn_dag_launch_request(&form)?;
+        let auth = self.caller_auth_context();
+        let candidates = cairn_launch_candidates(&self.snapshot.cairn_changes);
+        let readiness = slurm_readiness_from_status(self.snapshot.slurm_status.as_ref());
+        let has_checkout = project_has_checkout(&self.snapshot.projects, &req.repository);
+        prove_slurm_cairn_dag_launch(
+            &auth,
+            &SlurmCairnDagInput {
+                candidates: &candidates,
+                repository: &req.repository,
+                root_change_id: req.root_change_id.as_deref(),
+                project_has_checkout: has_checkout,
+                agent_kind: req.agent_kind.as_deref(),
+                partition: req.partition.as_deref(),
+                cpus: req.cpus,
+                memory_mb: req.memory_mb,
+                time_limit_minutes: req.time_limit_minutes,
+                slurm: readiness.as_ref(),
+            },
+        )
+        .map_err(|b| b.reason())
+    }
+
+    pub(crate) fn prove_merge_train_enqueue_form(&self) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        let actor = self.active_actor_label();
+        validate_merge_train_enqueue_form(
+            &auth,
+            self.snapshot.merge_train.as_ref(),
+            &self.mq_enqueue_form,
+            actor.as_deref(),
+            client::unix_now_ms(),
+        )
+    }
+
+    pub(crate) fn prove_merge_train_reorder_input(
+        &self,
+        pr_number: u64,
+    ) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        let actor = self.active_actor_label().unwrap_or_default();
+        let new_pos = self
+            .mq_reorder_pos_input
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Enter a valid positive queue position.".to_owned())?;
+        let Some(mt) = &self.snapshot.merge_train else {
+            return Err("Merge train status is unavailable.".to_owned());
+        };
+        let queue_len = mt.queue.len();
+        let current_pos = mt
+            .queue
+            .iter()
+            .position(|entry| entry.pr_number == pr_number)
+            .map(|idx| idx + 1);
+        let witness =
+            prove_merge_train_reorder(&auth, &actor, pr_number, current_pos, new_pos, queue_len)
+                .map_err(|b| b.reason())?;
+        Ok(PendingMutation::MergeTrainReorder { witness })
+    }
+
+    pub(crate) fn prove_merge_train_eject(
+        &self,
+        pr_number: u64,
+    ) -> Result<PendingMutation, String> {
+        let auth = self.caller_auth_context();
+        let actor = self.active_actor_label().unwrap_or_default();
+        let reason = normalize_merge_train_dequeue_reason(&self.mq_eject_reason)?;
+        let witness =
+            prove_merge_train_dequeue(&auth, &actor, pr_number).map_err(|b| b.reason())?;
+        let (cancels_in_flight, active_batch_id) = self
+            .snapshot
+            .merge_train
+            .as_ref()
+            .and_then(|mt| {
+                project_merge_queue_rows(mt)
+                    .into_iter()
+                    .find(|r| r.entry.pr_number == pr_number)
+            })
+            .map_or((false, None), |row| {
+                (row.will_unwind_on_eject, row.batch_id)
+            });
+        Ok(PendingMutation::MergeTrainDequeue {
+            witness,
+            reason,
+            cancels_in_flight,
+            active_batch_id,
+        })
+    }
+
+    pub(crate) fn prove_egglog_remote_action(&self) -> Result<VerifiedEgglogRemoteProof, String> {
+        let payload = self
+            .egglog_editor
+            .as_ref()
+            .map(text_editor::Content::text)
+            .unwrap_or_default();
+        prove_egglog_remote_proof(&self.url, &payload, self.egglog_inflight).map_err(|b| b.reason())
     }
 
     fn presence_heartbeat_task(&self) -> Task<Message> {
@@ -905,17 +1399,20 @@ impl CockpitApp {
                         self.snapshot.whoami.as_ref(),
                         now_ms,
                         self.pane_control_renew_inflight,
+                    ) && let Ok(witness) = prove_pane_control_acquire(
+                        &self.caller_auth_context(),
+                        &session.machine,
+                        &session.pane_id,
+                        self.current_pane_control_holder().as_ref(),
+                        now_ms,
+                        false,
                     ) {
                         self.pane_control_renew_inflight = true;
                         let url = self.url.clone();
-                        let machine = session.machine.clone();
-                        let pane_id = session.pane_id.clone();
-                        let map_machine = machine.clone();
-                        let map_pane = pane_id.clone();
+                        let map_machine = session.machine.clone();
+                        let map_pane = session.pane_id.clone();
                         tasks.push(off_thread_task(
-                            move || {
-                                client::acquire_pane_control(&url, &machine, &pane_id, None, false)
-                            },
+                            move || client::acquire_pane_control(&url, &witness, None),
                             move |res| {
                                 Message::PaneControlAutoRenewed(
                                     ep_gen,
@@ -1396,34 +1893,8 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RequestMutation(mutation) => {
-                if matches!(
-                    mutation,
-                    PendingMutation::MergeTrainPause { .. }
-                        | PendingMutation::MergeTrainDequeue { .. }
-                        | PendingMutation::MergeTrainFlush { .. }
-                        | PendingMutation::MergeTrainReorder { .. }
-                        | PendingMutation::MergeTrainEnqueue { .. }
-                ) && !self.caller_permissions().can_mutate_work
-                {
-                    self.notice = Some(
-                        "Read-only token: merge train mutations require operator role.".to_owned(),
-                    );
-                    return Task::none();
-                }
                 if let PendingMutation::MergeTrainDequeue { reason, .. } = &mutation
                     && let Err(err) = normalize_merge_train_dequeue_reason(reason)
-                {
-                    self.notice = Some(err);
-                    return Task::none();
-                }
-                if let PendingMutation::ForceClearFinalizer { reason, .. } = &mutation
-                    && let Err(err) = normalize_force_clear_reason(reason)
-                {
-                    self.notice = Some(err);
-                    return Task::none();
-                }
-                if let PendingMutation::PromptAttempt { message, .. } = &mutation
-                    && let Err(err) = normalize_attempt_prompt(message)
                 {
                     self.notice = Some(err);
                     return Task::none();
@@ -1646,31 +2117,12 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RequestRenewSession(explicit_session) => {
-                let session_candidate = explicit_session
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        let trimmed = self.claim_renew_session_input.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                    })
-                    .or_else(|| {
-                        active_claim_sessions(&self.snapshot.claims, &self.snapshot.claim_meta)
-                            .into_iter()
-                            .next()
-                            .map(|(sess, _)| sess)
-                    })
-                    .unwrap_or_default();
-                match build_renew_session_request(
-                    &session_candidate,
-                    None,
-                    Some(CLAIM_RENEW_MINUTES),
-                ) {
-                    Ok(req) => {
-                        self.claim_renew_session_input = req.session.clone();
-                        self.update(Message::RequestMutation(PendingMutation::RenewSession {
-                            session: req.session,
-                            tool: req.tool,
-                            lease_minutes: req.lease_minutes,
-                        }))
+                match self.prove_renew_session(explicit_session.as_deref()) {
+                    Ok(mutation) => {
+                        if let PendingMutation::RenewSession { witness, .. } = &mutation {
+                            self.claim_renew_session_input = witness.as_inner().session.clone();
+                        }
+                        self.update(Message::RequestMutation(mutation))
                     }
                     Err(err) => {
                         self.notice = Some(err);
@@ -1702,36 +2154,13 @@ impl CockpitApp {
                 self.slurm_submit_form.command = value;
                 Task::none()
             }
-            Message::SubmitSlurmJobForm => {
-                let perms = self.caller_permissions();
-                if !slurm_mutation_allowed(perms) {
-                    self.notice =
-                        Some("Insufficient role permission to submit Slurm jobs.".to_owned());
-                    return Task::none();
+            Message::SubmitSlurmJobForm => match self.prove_slurm_submit_form() {
+                Ok(mutation) => self.update(Message::RequestMutation(mutation)),
+                Err(err) => {
+                    self.notice = Some(err);
+                    Task::none()
                 }
-                let Some(slurm) = self.snapshot.slurm_status.as_ref().filter(|s| s.enabled) else {
-                    self.notice =
-                        Some("Slurm is unconfigured or disabled on this coordinator.".to_owned());
-                    return Task::none();
-                };
-                let mut form = self.slurm_submit_form.clone();
-                if form.partition.trim().is_empty()
-                    && let Some(default_part) = slurm.default_partition.as_deref()
-                {
-                    form.partition = default_part.to_owned();
-                }
-                match build_slurm_submit_request(&form, self.current_expected_rv()) {
-                    Ok(request) => {
-                        self.update(Message::RequestMutation(PendingMutation::SubmitSlurmJob {
-                            request,
-                        }))
-                    }
-                    Err(err) => {
-                        self.notice = Some(err);
-                        Task::none()
-                    }
-                }
-            }
+            },
             Message::SetWorkSubView(sub) => {
                 self.work_sub_view = sub;
                 if sub == WorkQueueSubView::LiveSlurm {
@@ -1933,18 +2362,9 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SubmitHcRegister => {
-                let perms = self.caller_permissions();
-                if !perms.can_control_panes {
-                    self.notice =
-                        Some("Insufficient role permission to register hc connections.".to_owned());
-                    return Task::none();
-                }
-                match build_hc_connection_register_request(
-                    &self.hc_register_form,
-                    self.current_hc_expected_rv(),
-                ) {
-                    Ok(request) => {
-                        self.pending = Some(PendingMutation::RegisterHcConnection { request });
+                match self.prove_hc_register_form() {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
                         self.notice = None;
                     }
                     Err(err) => {
@@ -1954,15 +2374,9 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RequestRemoveHcConnection(id, label) => {
-                let perms = self.caller_permissions();
-                if !perms.can_control_panes {
-                    self.notice =
-                        Some("Insufficient role permission to remove hc connections.".to_owned());
-                    return Task::none();
-                }
-                match build_hc_connection_remove_request(&id, self.current_hc_expected_rv()) {
-                    Ok(request) => {
-                        self.pending = Some(PendingMutation::RemoveHcConnection { request, label });
+                match self.prove_hc_remove(&id, &label) {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
                         self.notice = None;
                     }
                     Err(err) => {
@@ -2066,39 +2480,63 @@ impl CockpitApp {
                 Task::none()
             }
             Message::AcquirePaneControl(force) => {
-                let perms = self.caller_permissions();
-                if !perms.can_control_panes || (force && !perms.is_admin) {
-                    self.notice = Some("Insufficient role permission for pane control.".to_owned());
-                    return Task::none();
-                }
                 let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
+                let auth = self.caller_auth_context();
+                let holder = self.current_pane_control_holder();
+                let now_ms = client::unix_now_ms();
+                let witness = match prove_pane_control_acquire(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                    force,
+                ) {
+                    Ok(w) => w,
+                    Err(block) => {
+                        self.notice = Some(block.reason());
+                        return Task::none();
+                    }
+                };
                 let url = self.url.clone();
-                let machine = session.machine.clone();
-                let pane_id = session.pane_id.clone();
                 let ep_gen = self.endpoint_gen;
                 off_thread_task(
-                    move || client::acquire_pane_control(&url, &machine, &pane_id, None, force),
+                    move || client::acquire_pane_control(&url, &witness, None),
                     move |res| Message::PaneControlMutated(ep_gen, res),
                 )
             }
             Message::ReleasePaneControl(force) => {
-                let perms = self.caller_permissions();
-                if !perms.can_control_panes || (force && !perms.is_admin) {
-                    self.notice =
-                        Some("Insufficient role permission to release pane control.".to_owned());
-                    return Task::none();
-                }
                 let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
+                let auth = self.caller_auth_context();
+                if force && !auth.is_admin() {
+                    self.notice = Some(
+                        "Insufficient role permission to force-release pane control.".to_owned(),
+                    );
+                    return Task::none();
+                }
+                let holder = self.current_pane_control_holder();
+                let now_ms = client::unix_now_ms();
+                let witness = match prove_pane_control_release(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                ) {
+                    Ok(w) => w,
+                    Err(block) => {
+                        self.notice = Some(block.reason());
+                        return Task::none();
+                    }
+                };
                 let url = self.url.clone();
-                let machine = session.machine.clone();
-                let pane_id = session.pane_id.clone();
                 let ep_gen = self.endpoint_gen;
                 off_thread_task(
-                    move || client::release_pane_control(&url, &machine, &pane_id, force),
+                    move || client::release_pane_control(&url, &witness, force),
                     move |res| Message::PaneControlMutated(ep_gen, res),
                 )
             }
@@ -2265,51 +2703,118 @@ impl CockpitApp {
                     }
                 }
                 RioTerminalAction::PasteRequested => {
-                    if !self.caller_permissions().can_control_panes || !self.rio_interactive {
+                    if !self.rio_interactive {
+                        return Task::none();
+                    }
+                    let Some(session) = &self.rio_session else {
+                        return Task::none();
+                    };
+                    let auth = self.caller_auth_context();
+                    let holder = self.current_pane_control_holder();
+                    let now_ms = client::unix_now_ms();
+                    if let Err(block) = prove_pane_window_input(
+                        &auth,
+                        &session.machine,
+                        &session.pane_id,
+                        holder.as_ref(),
+                        now_ms,
+                        PaneInputKind::Paste,
+                        Some("x"),
+                    ) {
+                        self.notice = Some(block.reason());
                         return Task::none();
                     }
                     clipboard::read().map(Message::RioClipboardLoaded)
                 }
                 RioTerminalAction::KeyInput(bytes) => {
-                    if !self.caller_permissions().can_control_panes {
-                        return Task::none();
-                    }
-                    let Some(session) = &mut self.rio_session else {
-                        return Task::none();
-                    };
                     if !self.rio_interactive {
                         return Task::none();
                     }
-                    self.rio_cursor_blink_ticks = 0;
-                    if session.display_offset > 0 {
-                        session.scroll_to_bottom();
-                    }
-                    if session.transport == HcTransportKind::LivePty {
-                        if let Err(err) = session.write_pty_bytes(&bytes) {
-                            self.notice = Some(err);
-                        }
+                    let Some(session) = &self.rio_session else {
                         return Task::none();
+                    };
+                    let auth = self.caller_auth_context();
+                    let holder = self.current_pane_control_holder();
+                    let now_ms = client::unix_now_ms();
+                    let machine = session.machine.clone();
+                    let pane_id = session.pane_id.clone();
+                    let conn = session.connection_id.clone();
+                    let is_live_pty = session.transport == HcTransportKind::LivePty;
+                    let op = map_vt_bytes_to_window_op(&bytes);
+                    let witness_result = match &op {
+                        Some(WindowKeyOrText::Interrupt) => prove_pane_window_input(
+                            &auth,
+                            &machine,
+                            &pane_id,
+                            holder.as_ref(),
+                            now_ms,
+                            PaneInputKind::Interrupt,
+                            None,
+                        ),
+                        Some(WindowKeyOrText::Keys(keys)) => {
+                            let joined = keys.join(" ");
+                            prove_pane_window_input(
+                                &auth,
+                                &machine,
+                                &pane_id,
+                                holder.as_ref(),
+                                now_ms,
+                                PaneInputKind::SendKeys,
+                                Some(&joined),
+                            )
+                        }
+                        Some(WindowKeyOrText::SendText(text)) => prove_pane_window_input(
+                            &auth,
+                            &machine,
+                            &pane_id,
+                            holder.as_ref(),
+                            now_ms,
+                            PaneInputKind::SendText,
+                            Some(text),
+                        ),
+                        None if is_live_pty => prove_pane_window_input(
+                            &auth,
+                            &machine,
+                            &pane_id,
+                            holder.as_ref(),
+                            now_ms,
+                            PaneInputKind::Interrupt,
+                            None,
+                        ),
+                        None => return Task::none(),
+                    };
+                    let witness = match witness_result {
+                        Ok(w) => w,
+                        Err(block) => {
+                            self.notice = Some(block.reason());
+                            return Task::none();
+                        }
+                    };
+                    self.rio_cursor_blink_ticks = 0;
+                    if let Some(session_mut) = &mut self.rio_session {
+                        if session_mut.display_offset > 0 {
+                            session_mut.scroll_to_bottom();
+                        }
+                        if is_live_pty {
+                            if let Err(err) = session_mut.write_pty_bytes(&bytes) {
+                                self.notice = Some(err);
+                            }
+                            return Task::none();
+                        }
                     }
                     // CoordinatorStream / HTTP snapshot fallback interactive key forwarding.
                     let url = self.url.clone();
                     let ep_gen = self.endpoint_gen;
-                    let machine = session.machine.clone();
-                    let pane_id = session.pane_id.clone();
-                    let conn = session.connection_id.clone();
-                    let mutation = match map_vt_bytes_to_window_op(&bytes) {
+                    let mutation = match op {
                         Some(WindowKeyOrText::Interrupt) => {
-                            PendingMutation::InterruptWindow { machine, pane_id }
+                            PendingMutation::InterruptWindow { witness }
                         }
-                        Some(WindowKeyOrText::Keys(keys)) => PendingMutation::SendWindowKeys {
-                            machine,
-                            pane_id,
-                            keys,
-                        },
-                        Some(WindowKeyOrText::SendText(text)) => PendingMutation::SendWindowText {
-                            machine,
-                            pane_id,
-                            text,
-                        },
+                        Some(WindowKeyOrText::Keys(keys)) => {
+                            PendingMutation::SendWindowKeys { witness, keys }
+                        }
+                        Some(WindowKeyOrText::SendText(_)) => {
+                            PendingMutation::SendWindowText { witness }
+                        }
                         None => return Task::none(),
                     };
                     off_thread_task(
@@ -2325,7 +2830,11 @@ impl CockpitApp {
                 self.rio_selection_text.clone(),
             ))),
             Message::ToggleRioMode => {
-                if !self.rio_interactive && !self.caller_permissions().can_control_panes {
+                if !self.rio_interactive
+                    && !self
+                        .caller_auth_context()
+                        .permits_action(crate::core::ApiTokenAction::PaneControl)
+                {
                     self.notice = Some(
                         "Read-only token: interactive terminal control requires operator role."
                             .to_owned(),
@@ -2346,39 +2855,48 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RioQuickSendSubmit => {
-                if !self.caller_permissions().can_control_panes {
-                    self.notice = Some(
-                        "Read-only token: sending terminal input requires operator role."
-                            .to_owned(),
-                    );
-                    return Task::none();
-                }
-                let text_to_send = self.rio_quick_send.clone();
-                if text_to_send.trim().is_empty() {
-                    return Task::none();
-                }
-                let Some(session) = &mut self.rio_session else {
+                let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
-                if session.transport == HcTransportKind::LivePty && session.interactive {
-                    let mut payload = text_to_send.into_bytes();
-                    payload.push(b'\r');
-                    match session.write_pty_bytes(&payload) {
-                        Ok(()) => {
-                            self.rio_quick_send.clear();
+                let auth = self.caller_auth_context();
+                let holder = self.current_pane_control_holder();
+                let now_ms = client::unix_now_ms();
+                let text_to_send = self.rio_quick_send.clone();
+                let with_newline = format!("{text_to_send}\n");
+                let witness = match prove_pane_window_input(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                    PaneInputKind::SendText,
+                    Some(&with_newline),
+                ) {
+                    Ok(w) => w,
+                    Err(block) => {
+                        self.notice = Some(block.reason());
+                        return Task::none();
+                    }
+                };
+                let is_live_pty =
+                    session.transport == HcTransportKind::LivePty && session.interactive;
+                let conn = session.connection_id.clone();
+                if is_live_pty {
+                    if let Some(session_mut) = &mut self.rio_session {
+                        let mut payload = text_to_send.into_bytes();
+                        payload.push(b'\r');
+                        match session_mut.write_pty_bytes(&payload) {
+                            Ok(()) => {
+                                self.rio_quick_send.clear();
+                            }
+                            Err(err) => self.notice = Some(err),
                         }
-                        Err(err) => self.notice = Some(err),
                     }
                     return Task::none();
                 }
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
-                let conn = session.connection_id.clone();
-                let mutation = PendingMutation::SendWindowText {
-                    machine: session.machine.clone(),
-                    pane_id: session.pane_id.clone(),
-                    text: format!("{text_to_send}\n"),
-                };
+                let mutation = PendingMutation::SendWindowText { witness };
                 self.rio_quick_send.clear();
                 off_thread_task(
                     move || {
@@ -2389,26 +2907,42 @@ impl CockpitApp {
                 )
             }
             Message::RioSendCtrlC => {
-                if !self.caller_permissions().can_control_panes {
-                    self.notice =
-                        Some("Read-only token: sending Ctrl+C requires operator role.".to_owned());
-                    return Task::none();
-                }
-                let Some(session) = &mut self.rio_session else {
+                let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
-                if session.transport == HcTransportKind::LivePty && session.interactive {
-                    if let Err(err) = session.write_pty_bytes(b"\x03") {
+                let auth = self.caller_auth_context();
+                let holder = self.current_pane_control_holder();
+                let now_ms = client::unix_now_ms();
+                let witness = match prove_pane_window_input(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                    PaneInputKind::SendKeys,
+                    Some("C-c"),
+                ) {
+                    Ok(w) => w,
+                    Err(block) => {
+                        self.notice = Some(block.reason());
+                        return Task::none();
+                    }
+                };
+                let is_live_pty =
+                    session.transport == HcTransportKind::LivePty && session.interactive;
+                let conn = session.connection_id.clone();
+                if is_live_pty {
+                    if let Some(session_mut) = &mut self.rio_session
+                        && let Err(err) = session_mut.write_pty_bytes(b"\x03")
+                    {
                         self.notice = Some(err);
                     }
                     return Task::none();
                 }
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
-                let conn = session.connection_id.clone();
                 let mutation = PendingMutation::SendWindowKeys {
-                    machine: session.machine.clone(),
-                    pane_id: session.pane_id.clone(),
+                    witness,
                     keys: vec!["C-c".to_owned()],
                 };
                 off_thread_task(
@@ -2420,26 +2954,42 @@ impl CockpitApp {
                 )
             }
             Message::RioSendEsc => {
-                if !self.caller_permissions().can_control_panes {
-                    self.notice =
-                        Some("Read-only token: sending Esc requires operator role.".to_owned());
-                    return Task::none();
-                }
-                let Some(session) = &mut self.rio_session else {
+                let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
-                if session.transport == HcTransportKind::LivePty && session.interactive {
-                    if let Err(err) = session.write_pty_bytes(b"\x1b") {
+                let auth = self.caller_auth_context();
+                let holder = self.current_pane_control_holder();
+                let now_ms = client::unix_now_ms();
+                let witness = match prove_pane_window_input(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                    PaneInputKind::SendKeys,
+                    Some("Escape"),
+                ) {
+                    Ok(w) => w,
+                    Err(block) => {
+                        self.notice = Some(block.reason());
+                        return Task::none();
+                    }
+                };
+                let is_live_pty =
+                    session.transport == HcTransportKind::LivePty && session.interactive;
+                let conn = session.connection_id.clone();
+                if is_live_pty {
+                    if let Some(session_mut) = &mut self.rio_session
+                        && let Err(err) = session_mut.write_pty_bytes(b"\x1b")
+                    {
                         self.notice = Some(err);
                     }
                     return Task::none();
                 }
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
-                let conn = session.connection_id.clone();
                 let mutation = PendingMutation::SendWindowKeys {
-                    machine: session.machine.clone(),
-                    pane_id: session.pane_id.clone(),
+                    witness,
                     keys: vec!["Escape".to_owned()],
                 };
                 off_thread_task(
@@ -2451,22 +3001,31 @@ impl CockpitApp {
                 )
             }
             Message::RioInterruptPane => {
-                if !self.caller_permissions().can_control_panes {
-                    self.notice = Some(
-                        "Read-only token: interrupting a pane requires operator role.".to_owned(),
-                    );
-                    return Task::none();
-                }
                 let Some(session) = &self.rio_session else {
                     return Task::none();
+                };
+                let auth = self.caller_auth_context();
+                let holder = self.current_pane_control_holder();
+                let now_ms = client::unix_now_ms();
+                let witness = match prove_pane_window_input(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                    PaneInputKind::Interrupt,
+                    None,
+                ) {
+                    Ok(w) => w,
+                    Err(block) => {
+                        self.notice = Some(block.reason());
+                        return Task::none();
+                    }
                 };
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
                 let conn = session.connection_id.clone();
-                let mutation = PendingMutation::InterruptWindow {
-                    machine: session.machine.clone(),
-                    pane_id: session.pane_id.clone(),
-                };
+                let mutation = PendingMutation::InterruptWindow { witness };
                 off_thread_task(
                     move || {
                         client::execute_mutation_for_connection(&url, &mutation, &conn)
@@ -2476,32 +3035,46 @@ impl CockpitApp {
                 )
             }
             Message::RioClipboardLoaded(opt_text) => {
-                if !self.caller_permissions().can_control_panes {
+                if !self.rio_interactive {
                     return Task::none();
                 }
                 let Some(pasted) = opt_text.filter(|s| !s.is_empty()) else {
                     return Task::none();
                 };
-                let Some(session) = &mut self.rio_session else {
+                let Some(session) = &self.rio_session else {
                     return Task::none();
                 };
-                if !self.rio_interactive {
-                    return Task::none();
-                }
-                if session.transport == HcTransportKind::LivePty {
-                    if let Err(err) = session.write_pty_bytes(pasted.as_bytes()) {
+                let auth = self.caller_auth_context();
+                let holder = self.current_pane_control_holder();
+                let now_ms = client::unix_now_ms();
+                let witness = match prove_pane_window_input(
+                    &auth,
+                    &session.machine,
+                    &session.pane_id,
+                    holder.as_ref(),
+                    now_ms,
+                    PaneInputKind::Paste,
+                    Some(&pasted),
+                ) {
+                    Ok(w) => w,
+                    Err(block) => {
+                        self.notice = Some(block.reason());
+                        return Task::none();
+                    }
+                };
+                let is_live_pty = session.transport == HcTransportKind::LivePty;
+                let conn = session.connection_id.clone();
+                if is_live_pty {
+                    if let Some(session_mut) = &mut self.rio_session
+                        && let Err(err) = session_mut.write_pty_bytes(pasted.as_bytes())
+                    {
                         self.notice = Some(err);
                     }
                     return Task::none();
                 }
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
-                let conn = session.connection_id.clone();
-                let mutation = PendingMutation::SendWindowText {
-                    machine: session.machine.clone(),
-                    pane_id: session.pane_id.clone(),
-                    text: pasted,
-                };
+                let mutation = PendingMutation::SendWindowText { witness };
                 off_thread_task(
                     move || {
                         client::execute_mutation_for_connection(&url, &mutation, &conn)
@@ -2684,7 +3257,7 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SubmitWorkAdmit => {
-                match validate_work_admit_form(&self.work_admit_form) {
+                match self.prove_work_admit_form() {
                     Ok(mutation) => {
                         self.pending = Some(mutation);
                         self.notice = None;
@@ -2743,11 +3316,8 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SubmitProjectEnroll => {
-                match validate_project_enroll_form(&self.project_enroll_form) {
-                    Ok(mut mutation) => {
-                        if let PendingMutation::EnrollProject { expected_rv, .. } = &mut mutation {
-                            *expected_rv = self.current_expected_rv();
-                        }
+                match self.prove_project_enroll_form() {
+                    Ok(mutation) => {
                         self.pending = Some(mutation);
                         self.notice = None;
                     }
@@ -2863,7 +3433,7 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SubmitCairnCreate => {
-                match validate_cairn_create_form(&self.cairn_create_form) {
+                match self.prove_cairn_create_form() {
                     Ok(mutation) => {
                         self.pending = Some(mutation);
                         self.notice = None;
@@ -2981,25 +3551,15 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SaveCairnArtifact => {
-                let Some((repo, change_id, _)) = &self.cairn_inspected else {
-                    return Task::none();
-                };
-                let content = self.cairn_artifact_editor.text();
-                if content.trim().is_empty() {
-                    self.notice = Some("Artifact content must not be empty.".to_owned());
-                    return Task::none();
+                match self.prove_cairn_artifact_save() {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
+                        self.notice = None;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                    }
                 }
-                let expected_blake3 = self
-                    .cairn_detail
-                    .as_ref()
-                    .and_then(|d| d.artifact_blake3(self.cairn_artifact_tab));
-                self.pending = Some(PendingMutation::CairnUpdateArtifact {
-                    repository: repo.clone(),
-                    change_id: change_id.clone(),
-                    artifact: self.cairn_artifact_tab.as_wire_str().to_owned(),
-                    content,
-                    expected_blake3,
-                });
                 Task::none()
             }
             Message::CairnDependInputChanged(val) => {
@@ -3007,29 +3567,29 @@ impl CockpitApp {
                 Task::none()
             }
             Message::AddCairnDependency => {
-                let Some((repo, change_id, _)) = &self.cairn_inspected else {
-                    return Task::none();
-                };
-                let dep = self.cairn_depend_input.trim().to_owned();
-                if dep.is_empty() {
-                    self.notice = Some("Enter a dependency change ID first.".to_owned());
-                    return Task::none();
+                match self.prove_cairn_add_dependency() {
+                    Ok(mutation) => {
+                        self.pending = Some(mutation);
+                        self.notice = None;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                    }
                 }
-                self.pending = Some(PendingMutation::CairnDepend {
-                    repository: repo.clone(),
-                    change_id: change_id.clone(),
-                    dependency: dep,
-                    action: "add".to_owned(),
-                });
                 Task::none()
             }
             Message::ValidateCairnNow(repository, change_id) => {
+                let witness = match self.prove_cairn_validate_target(&repository, &change_id, None)
+                {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.notice = Some(err);
+                        return Task::none();
+                    }
+                };
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
-                let mutation = PendingMutation::CairnValidate {
-                    repository,
-                    change_id,
-                };
+                let mutation = PendingMutation::CairnValidate { witness };
                 self.notice = Some("Running Cairn gate validation...".to_owned());
                 off_thread_task(
                     move || {
@@ -3088,17 +3648,7 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SubmitCairnPromote => {
-                let Some((repo, change_id, _)) = &self.cairn_inspected else {
-                    return Task::none();
-                };
-                match validate_cairn_promote_inputs(
-                    repo,
-                    change_id,
-                    &self.cairn_promote_form.priority,
-                    self.cairn_promote_form.interactive,
-                    &self.cairn_promote_form.permitted_paths,
-                    &self.cairn_promote_form.budget_attempts,
-                ) {
+                match self.prove_cairn_promote_inspector() {
                     Ok(mutation) => {
                         self.pending = Some(mutation);
                         self.notice = None;
@@ -3110,29 +3660,22 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SyncAllCairns => {
-                if !self.caller_permissions().can_mutate_work {
-                    self.notice = Some(
-                        "Insufficient role permission to sync enrolled project Cairns.".to_owned(),
-                    );
-                    return Task::none();
-                }
                 if self.cairn_sync_inflight {
                     return Task::none();
                 }
-                self.cairn_sync_inflight = true;
-                self.notice = Some("Syncing Cairn changes across enrolled projects...".to_owned());
-                let url = self.url.clone();
-                let ep_gen = self.endpoint_gen;
-                let request = match build_projects_sync_cairns_request(None, false) {
-                    Ok(req) => req,
+                let witness = match self.prove_sync_all_cairns() {
+                    Ok(w) => w,
                     Err(err) => {
-                        self.cairn_sync_inflight = false;
                         self.notice = Some(err);
                         return Task::none();
                     }
                 };
+                self.cairn_sync_inflight = true;
+                self.notice = Some("Syncing Cairn changes across enrolled projects...".to_owned());
+                let url = self.url.clone();
+                let ep_gen = self.endpoint_gen;
                 off_thread_task(
-                    move || client::sync_project_cairns(&url, &request),
+                    move || client::sync_project_cairns(&url, &witness, false),
                     move |res| Message::CairnsSynced(ep_gen, res),
                 )
             }
@@ -3259,38 +3802,39 @@ impl CockpitApp {
                 self.update(Message::RunSlurmCairnDag { dry_run })
             }
             Message::RunSlurmCairnDag { dry_run } => {
-                let perms = self.caller_permissions();
-                if !slurm_mutation_allowed(perms) {
-                    self.notice = Some(
-                        "Insufficient role permission to launch Slurm Cairn DAG waves.".to_owned(),
-                    );
-                    return Task::none();
-                }
                 self.slurm_cairn_dag_form.dry_run = dry_run;
-                match build_slurm_cairn_dag_launch_request(&self.slurm_cairn_dag_form) {
-                    Ok(request) => {
-                        if dry_run {
-                            if self.slurm_cairn_dag_inflight {
-                                return Task::none();
-                            }
+                let repo = self.slurm_cairn_dag_form.repository.clone();
+                let root = self.slurm_cairn_dag_form.root_change_id.clone();
+                if dry_run {
+                    if self.slurm_cairn_dag_inflight {
+                        return Task::none();
+                    }
+                    match self.prove_slurm_cairn_dag_plan_for(&repo, root.as_deref()) {
+                        Ok(witness) => {
                             self.slurm_cairn_dag_inflight = true;
                             self.notice =
                                 Some("Previewing Slurm Cairn DAG wave (dry-run)...".to_owned());
                             let url = self.url.clone();
                             let ep_gen = self.endpoint_gen;
                             off_thread_task(
-                                move || client::launch_slurm_cairn_dag(&url, &request),
+                                move || client::plan_slurm_cairn_dag(&url, &witness),
                                 move |res| Message::SlurmCairnDagLaunched(ep_gen, res),
                             )
-                        } else {
-                            self.update(Message::RequestMutation(
-                                PendingMutation::LaunchSlurmCairnDag { request },
-                            ))
+                        }
+                        Err(err) => {
+                            self.notice = Some(err);
+                            Task::none()
                         }
                     }
-                    Err(err) => {
-                        self.notice = Some(err);
-                        Task::none()
+                } else {
+                    match self.prove_slurm_cairn_dag_launch_for(&repo, root.as_deref()) {
+                        Ok(witness) => self.update(Message::RequestMutation(
+                            PendingMutation::LaunchSlurmCairnDag { witness },
+                        )),
+                        Err(err) => {
+                            self.notice = Some(err);
+                            Task::none()
+                        }
                     }
                 }
             }
@@ -3600,34 +4144,42 @@ impl CockpitApp {
                 Task::none()
             }
             Message::RunEgglogRemote => {
+                if self.egglog_inflight {
+                    return Task::none();
+                }
                 let payload = self
                     .egglog_editor
                     .get_or_insert_with(|| text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW))
                     .text();
-                if payload.trim().is_empty() {
-                    let msg = "Egglog payload is empty — click WORKFLOW SAMPLE or MERGE SAMPLE, or enter proof JSON first.".to_owned();
-                    self.notice = Some(msg.clone());
-                    self.egglog_output = Some(msg);
-                    return Task::none();
-                }
-                if api_prefix(&self.url) == "/v1" {
-                    let msg = format!(
-                        "Remote Egglog proof is REMOTE ONLY (served by kiln-web-service at {DEFAULT_REMOTE_URL}/api/verify/egglog, not local kiln-fleet {}). Click OFFLINE CHECK to verify locally, or click SWITCH -> REMOTE.",
-                        self.url
-                    );
-                    self.notice = Some(msg.clone());
-                    self.egglog_output = Some(msg);
-                    return Task::none();
-                }
-                if self.egglog_inflight {
-                    return Task::none();
-                }
+                let proof = match prove_egglog_remote_proof(
+                    &self.url,
+                    &payload,
+                    self.egglog_inflight,
+                ) {
+                    Ok(p) => p,
+                    Err(block) => {
+                        let msg = if matches!(block, crate::core::ActionBlock::EndpointUnsupported)
+                        {
+                            format!(
+                                "Remote Egglog proof is REMOTE ONLY (served by kiln-web-service at {DEFAULT_REMOTE_URL}/api/verify/egglog, not local kiln-fleet {}). Click OFFLINE CHECK to verify locally, or click SWITCH -> REMOTE.",
+                                self.url
+                            )
+                        } else if payload.trim().is_empty() {
+                            "Egglog payload is empty — click WORKFLOW SAMPLE or MERGE SAMPLE, or enter proof JSON first.".to_owned()
+                        } else {
+                            block.reason()
+                        };
+                        self.notice = Some(msg.clone());
+                        self.egglog_output = Some(msg);
+                        return Task::none();
+                    }
+                };
                 self.egglog_inflight = true;
                 let url = self.url.clone();
                 let ep_gen = self.endpoint_gen;
                 self.notice = Some("Verifying via /api/verify/egglog...".to_owned());
                 off_thread_task(
-                    move || client::verify_egglog(&url, &payload),
+                    move || client::verify_egglog(&url, &proof),
                     move |res| Message::EgglogFinished(ep_gen, res),
                 )
             }
@@ -3757,57 +4309,25 @@ impl CockpitApp {
                 self.mq_enqueue_form.reviewed = !self.mq_enqueue_form.reviewed;
                 Task::none()
             }
-            Message::SubmitMergeQueueEnqueue => {
-                if !self.caller_permissions().can_mutate_work {
-                    self.notice =
-                        Some("Read-only token: enqueue requires operator role.".to_owned());
-                    return Task::none();
+            Message::SubmitMergeQueueEnqueue => match self.prove_merge_train_enqueue_form() {
+                Ok(mutation) => self.update(Message::RequestMutation(mutation)),
+                Err(err) => {
+                    self.notice = Some(err);
+                    Task::none()
                 }
-                match validate_merge_train_enqueue_form(
-                    &self.mq_enqueue_form,
-                    self.active_actor_label(),
-                    client::unix_now_ms(),
-                ) {
-                    Ok(mutation) => self.update(Message::RequestMutation(mutation)),
-                    Err(err) => {
-                        self.notice = Some(err);
-                        Task::none()
-                    }
-                }
-            }
+            },
             Message::MergeQueueReorderPosChanged(val) => {
                 self.mq_reorder_pos_input = val;
                 Task::none()
             }
             Message::SubmitMergeQueueReorder(pr_number) => {
-                if !self.caller_permissions().can_mutate_work {
-                    self.notice =
-                        Some("Read-only token: reorder requires operator role.".to_owned());
-                    return Task::none();
-                }
-                let parsed = self.mq_reorder_pos_input.trim().parse::<usize>();
-                let queue_len = self
-                    .snapshot
-                    .merge_train
-                    .as_ref()
-                    .map_or(0, |mt| mt.queue.len());
-                match parsed {
-                    Ok(pos) if pos >= 1 && (queue_len == 0 || pos <= queue_len) => {
-                        let actor = self.active_actor_label();
+                match self.prove_merge_train_reorder_input(pr_number) {
+                    Ok(mutation) => {
                         self.mq_reorder_pos_input.clear();
-                        self.update(Message::RequestMutation(
-                            PendingMutation::MergeTrainReorder {
-                                pr_number,
-                                new_position: pos,
-                                actor,
-                            },
-                        ))
+                        self.update(Message::RequestMutation(mutation))
                     }
-                    _ => {
-                        self.notice = Some(format!(
-                            "Enter a valid queue position between 1 and {}.",
-                            queue_len.max(1)
-                        ));
+                    Err(err) => {
+                        self.notice = Some(err);
                         Task::none()
                     }
                 }
@@ -3827,39 +4347,13 @@ impl CockpitApp {
                 Task::none()
             }
             Message::SubmitMergeQueueEject(pr_number) => {
-                if !self.caller_permissions().can_mutate_work {
-                    self.notice = Some("Read-only token: eject requires operator role.".to_owned());
-                    return Task::none();
-                }
-                let reason = match normalize_merge_train_dequeue_reason(&self.mq_eject_reason) {
-                    Ok(r) => r,
+                match self.prove_merge_train_eject(pr_number) {
+                    Ok(mutation) => self.update(Message::RequestMutation(mutation)),
                     Err(err) => {
                         self.notice = Some(err);
-                        return Task::none();
+                        Task::none()
                     }
-                };
-                let (cancels_in_flight, active_batch_id) = self
-                    .snapshot
-                    .merge_train
-                    .as_ref()
-                    .and_then(|mt| {
-                        project_merge_queue_rows(mt)
-                            .into_iter()
-                            .find(|r| r.entry.pr_number == pr_number)
-                    })
-                    .map_or((false, None), |row| {
-                        (row.will_unwind_on_eject, row.batch_id)
-                    });
-                let actor = self.active_actor_label();
-                self.update(Message::RequestMutation(
-                    PendingMutation::MergeTrainDequeue {
-                        pr_number,
-                        reason,
-                        actor,
-                        cancels_in_flight,
-                        active_batch_id,
-                    },
-                ))
+                }
             }
         }
     }
@@ -4434,7 +4928,7 @@ impl CockpitApp {
             format!("DISPATCH: {}", self.snapshot.dispatch_state.to_uppercase()),
         );
 
-        let perms = self.caller_permissions();
+        let auth = self.caller_auth_context();
         let dispatch_btn = button(
             text(if is_paused { "RESUME" } else { "PAUSE" })
                 .font(FONT_MONO_BOLD)
@@ -4443,9 +4937,13 @@ impl CockpitApp {
         )
         .style(theme::action_button_style(p, is_paused))
         .padding([6, 12])
-        .on_press_maybe(perms.is_admin.then_some(Message::RequestMutation(
-            PendingMutation::DispatchPause { pause: !is_paused },
-        )));
+        .on_press_maybe(
+            prove_dispatch_toggle(&auth, &self.snapshot.dispatch_state, !is_paused)
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::DispatchPause { witness })
+                }),
+        );
 
         let pending_approvals = self
             .snapshot

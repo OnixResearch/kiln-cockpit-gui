@@ -4,12 +4,44 @@
 //! freshness constants, and Rex OSC 7501 parsing to `kiln-ui-core` while owning
 //! desktop-specific 60 FPS gauge interpolation and offline Egglog verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+pub use kiln_fleet_core::action_witnesses::{
+    ActionBlock, CairnDependInput, CairnPromoteInput, CallerAuthContext, LivePolicyReloadMode,
+    MergeTrainEnqueueInput, PaneControlHolder, PaneInputKind, SlurmCairnDagInput, SlurmReadiness,
+    SlurmSubmitInput, VerifiedAttemptInterrupt, VerifiedAttemptPrompt, VerifiedCairnArchive,
+    VerifiedCairnArtifactUpdate, VerifiedCairnCreate, VerifiedCairnDepend, VerifiedCairnPromote,
+    VerifiedCairnValidate, VerifiedClaimRelease, VerifiedClaimRenew, VerifiedComputeScaleApply,
+    VerifiedDispatchToggle, VerifiedFinalizerForceClear, VerifiedHcConnectionRegister,
+    VerifiedHcConnectionRemove, VerifiedLivePolicyReload, VerifiedMachineDrain,
+    VerifiedMachinePause, VerifiedMachineResume, VerifiedMergeTrainDequeue,
+    VerifiedMergeTrainEnqueue, VerifiedMergeTrainFlush, VerifiedMergeTrainPause,
+    VerifiedMergeTrainReorder, VerifiedMergeTrainResume, VerifiedPaneControlAcquire,
+    VerifiedPaneControlRelease, VerifiedPaneWindowInput, VerifiedPrApprovalDecision,
+    VerifiedProjectEnroll, VerifiedProjectRemove, VerifiedProjectsSyncCairns,
+    VerifiedRemediationApply, VerifiedSessionRenew, VerifiedSlurmCairnDagLaunch,
+    VerifiedSlurmCairnDagPlan, VerifiedSlurmCancel, VerifiedSlurmSubmit, VerifiedTokenRevoke,
+    VerifiedWorkAdmit, VerifiedWorkBudgetReset, VerifiedWorkCancel, VerifiedWorkPromoteFleet,
+    VerifiedWorkReprioritize, prove_attempt_interrupt, prove_attempt_prompt, prove_cairn_archive,
+    prove_cairn_artifact_update, prove_cairn_create, prove_cairn_depend, prove_cairn_promote,
+    prove_cairn_validate, prove_claim_release, prove_claim_renew, prove_compute_scale_apply,
+    prove_dispatch_toggle, prove_finalizer_force_clear, prove_hc_connection_register,
+    prove_hc_connection_remove, prove_live_policy_reload, prove_machine_drain, prove_machine_pause,
+    prove_machine_resume, prove_merge_train_dequeue, prove_merge_train_enqueue,
+    prove_merge_train_flush, prove_merge_train_pause, prove_merge_train_reorder,
+    prove_merge_train_resume, prove_pane_control_acquire, prove_pane_control_release,
+    prove_pane_window_input, prove_pr_approval_decision, prove_project_enroll,
+    prove_project_remove, prove_projects_sync_cairns, prove_remediation_apply, prove_session_renew,
+    prove_slurm_cairn_dag_launch, prove_slurm_cairn_dag_plan, prove_slurm_cancel,
+    prove_slurm_submit, prove_token_revoke, prove_work_admit, prove_work_budget_reset,
+    prove_work_cancel, prove_work_promote_fleet, prove_work_reprioritize,
+    slurm_job_state_is_terminal,
+};
 use kiln_fleet_core::autoscaler::ComputeProviderKind;
+pub use kiln_fleet_core::cairn_dag::{CairnDagLaunchability, CairnLaunchCandidate};
 use kiln_fleet_core::multi_user::DEFAULT_PANE_LEASE_MS;
 use kiln_fleet_core::renewal::{LeaseUrgency, classify_lease_urgency, should_renew_pane_lease};
-use kiln_fleet_core::tokens::TokenRole;
+pub use kiln_fleet_core::tokens::{ApiTokenAction, TokenRole};
 #[cfg(test)]
 use kiln_fleet_core::wire_types::TenantId;
 use kiln_fleet_core::wire_types::{
@@ -1893,60 +1925,382 @@ pub enum DeltaApplyOutcome {
     FullResyncRequired { reason: String },
 }
 
+/// Maximum active entries permitted in a merge train (`kiln_review_core::merge_train::MAX_TRAIN_ENTRIES`).
+pub const MAX_MERGE_TRAIN_ENTRIES: usize = 128;
+/// Maximum dynamic user `hc` connections (`kiln_fleet::config::MAX_USER_HC_CONNECTIONS`).
+pub const MAX_USER_HC_CONNECTIONS: usize = 64;
+/// Maximum byte length for remote Egglog proof payloads (64 KiB).
+pub const MAX_EGGLOG_PAYLOAD_BYTES: usize = 64 * 1_024;
+
+/// Sealed proof-carrying witness for a remote `/api/verify/egglog` proof request.
+///
+/// The inner `payload` is private and constructible only via
+/// [`prove_egglog_remote_proof`], preventing View 08 or `client::verify_egglog`
+/// from firing doomed POSTs against local `/v1` fleet endpoints or empty payloads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedEgglogRemoteProof {
+    payload: String,
+}
+
+impl VerifiedEgglogRemoteProof {
+    /// Borrow the verified Egglog JSON payload.
+    #[must_use]
+    pub fn payload(&self) -> &str {
+        &self.payload
+    }
+}
+
+/// Prove that a remote `/api/verify/egglog` proof request is supported and non-empty.
+pub fn prove_egglog_remote_proof(
+    base_url: &str,
+    payload: &str,
+    inflight: bool,
+) -> Result<VerifiedEgglogRemoteProof, ActionBlock> {
+    if api_prefix(base_url) == "/v1" {
+        return Err(ActionBlock::EndpointUnsupported);
+    }
+    if inflight {
+        return Err(ActionBlock::InvalidInput {
+            field: "egglog",
+            detail: "remote proof request already in flight".to_owned(),
+        });
+    }
+    if payload.trim().is_empty() {
+        return Err(ActionBlock::InvalidInput {
+            field: "payload",
+            detail: "Egglog payload must not be empty".to_owned(),
+        });
+    }
+    if payload.len() > MAX_EGGLOG_PAYLOAD_BYTES {
+        return Err(ActionBlock::InvalidInput {
+            field: "payload",
+            detail: format!("Egglog payload exceeds {MAX_EGGLOG_PAYLOAD_BYTES} bytes"),
+        });
+    }
+    Ok(VerifiedEgglogRemoteProof {
+        payload: payload.to_owned(),
+    })
+}
+
+/// Returns `true` when the snapshot represents a live, reachable fleet connection.
+#[must_use]
+pub fn snapshot_is_connected(snapshot: &CockpitSnapshot) -> bool {
+    snapshot.error.is_none()
+        && !matches!(
+            snapshot.dispatch_state.trim().to_ascii_lowercase().as_str(),
+            "" | "connecting" | "unreachable"
+        )
+}
+
+/// Returns `true` when a machine is degraded (via `drift_state` or active `Degraded` condition).
+#[must_use]
+pub fn machine_is_degraded(machine: &MachineRow) -> bool {
+    machine
+        .drift_state
+        .as_deref()
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("degraded"))
+        || machine.conditions.iter().any(|c| {
+            c.kind.trim().eq_ignore_ascii_case("degraded")
+                && c.status.trim().eq_ignore_ascii_case("true")
+        })
+}
+
+/// Collect currently unavailable (paused, draining, or non-available health) machine names.
+#[must_use]
+pub fn unavailable_machine_names(machines: &[MachineRow]) -> BTreeSet<String> {
+    machines
+        .iter()
+        .filter(|m| {
+            m.pause_reason.is_some()
+                || m.draining
+                || !m.health.trim().eq_ignore_ascii_case("available")
+        })
+        .map(|m| m.name.clone())
+        .collect()
+}
+
+/// Derive a [`SlurmReadiness`] snapshot from optional coordinator `GET /v1/slurm/status`.
+#[must_use]
+pub fn slurm_readiness_from_status(
+    status: Option<&SlurmClusterStatusDto>,
+) -> Option<SlurmReadiness> {
+    let s = status?;
+    let allowed_partitions = if !s.allowed_partitions.is_empty() {
+        s.allowed_partitions.clone()
+    } else if !s.partitions.is_empty() {
+        s.partitions
+            .iter()
+            .filter(|part| {
+                let st = part.state.trim().to_ascii_lowercase();
+                !st.contains("down") && !st.contains("inact")
+            })
+            .map(|part| part.name.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(SlurmReadiness {
+        configured: s.configured,
+        enabled: s.enabled,
+        active_jobs: s.active_jobs,
+        max_in_flight: s.max_in_flight,
+        default_partition: s.default_partition.clone().unwrap_or_default(),
+        allowed_partitions,
+        max_cpus: 0,
+        max_gpus: 0,
+        max_memory_mb: 0,
+        max_time_limit_minutes: 0,
+    })
+}
+
+/// Project `CairnChangeSummaryView` rows into `kiln-fleet-core` [`CairnLaunchCandidate`]s.
+#[must_use]
+pub fn cairn_launch_candidates(
+    changes: &[CairnChangeSummaryView],
+) -> Vec<CairnLaunchCandidate<'_>> {
+    changes
+        .iter()
+        .map(|c| CairnLaunchCandidate {
+            repository: c.repository.as_str(),
+            change_id: c.change_id.as_str(),
+            archived: c.archived || c.stage.eq_ignore_ascii_case("archived"),
+            task_done: c.task_done,
+            task_total: c.task_total,
+            depends_on: c.depends_on.as_slice(),
+        })
+        .collect()
+}
+
+/// Build the active (non-archived) dependency graph for `repository`.
+#[must_use]
+pub fn cairn_active_graph(
+    changes: &[CairnChangeSummaryView],
+    repository: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let repo = repository.trim();
+    let mut graph = BTreeMap::new();
+    for c in changes {
+        if !c.archived
+            && !c.stage.eq_ignore_ascii_case("archived")
+            && c.repository.trim().eq_ignore_ascii_case(repo)
+        {
+            graph.insert(c.change_id.clone(), c.depends_on.clone());
+        }
+    }
+    graph
+}
+
+/// Returns `true` when an enrolled project for `repository` has a non-empty local checkout path.
+#[must_use]
+pub fn project_has_checkout(projects: &[ProjectRecordView], repository: &str) -> bool {
+    let repo = repository.trim();
+    projects.iter().any(|p| {
+        p.repository.trim().eq_ignore_ascii_case(repo)
+            && p.checkout.as_deref().is_some_and(|c| !c.trim().is_empty())
+    })
+}
+
+/// Returns `true` when `repository` is enrolled, enabled, and in `dispatchable` mode.
+#[must_use]
+pub fn project_is_dispatchable(projects: &[ProjectRecordView], repository: &str) -> bool {
+    let repo = repository.trim();
+    projects.iter().any(|p| {
+        p.repository.trim().eq_ignore_ascii_case(repo)
+            && p.enabled
+            && p.mode.trim().eq_ignore_ascii_case("dispatchable")
+    })
+}
+
+/// Check structural Cairn promotion gates on a summary row (proposal, design, tasks,
+/// non-empty task checklist, `ready` stage, no missing active deps, no cycles).
+#[must_use]
+pub fn cairn_structural_gates_pass(
+    change: &CairnChangeSummaryView,
+    all_changes: &[CairnChangeSummaryView],
+) -> bool {
+    if change.archived
+        || change.stage.eq_ignore_ascii_case("archived")
+        || !change.stage.eq_ignore_ascii_case("ready")
+        || !change.has_proposal
+        || !change.has_design
+        || !change.has_tasks
+        || change.task_total == 0
+    {
+        return false;
+    }
+    let graph = cairn_active_graph(all_changes, &change.repository);
+    if change
+        .depends_on
+        .iter()
+        .any(|dep| !graph.contains_key(dep.as_str()))
+    {
+        return false;
+    }
+    !matches!(
+        evaluate_cairn_dag_launchability(all_changes, &change.repository, Some(&change.change_id),),
+        CairnDagLaunchability::DependencyCycle
+    )
+}
+
+/// Check structural Cairn promotion gates on a loaded inspector detail view.
+#[must_use]
+pub fn cairn_detail_structural_gates_pass(
+    detail: &CairnChangeDetailView,
+    validation: Option<&CairnValidationResultView>,
+    all_changes: &[CairnChangeSummaryView],
+) -> bool {
+    if detail.archived || detail.stage.eq_ignore_ascii_case("archived") {
+        return false;
+    }
+    if let Some(val) =
+        validation.filter(|v| v.repository == detail.repository && v.change_id == detail.change_id)
+        && !val.passed
+    {
+        return false;
+    }
+    if !detail.stage.eq_ignore_ascii_case("ready")
+        || detail.proposal.trim().is_empty()
+        || detail.design.trim().is_empty()
+        || detail.tasks.trim().is_empty()
+        || detail.task_items.is_empty()
+    {
+        return false;
+    }
+    let mut graph = cairn_active_graph(all_changes, &detail.repository);
+    graph.insert(detail.change_id.clone(), detail.depends_on.clone());
+    if detail
+        .depends_on
+        .iter()
+        .any(|dep| !graph.contains_key(dep.as_str()))
+    {
+        return false;
+    }
+    !matches!(
+        evaluate_cairn_dag_launchability(all_changes, &detail.repository, Some(&detail.change_id),),
+        CairnDagLaunchability::DependencyCycle
+    )
+}
+
+/// Resolve the effective lifecycle state string for an [`AttemptRow`], preferring
+/// ended or `handoff_received` signals from either `state` or `phase`.
+#[must_use]
+pub fn attempt_effective_state(attempt: &AttemptRow) -> &str {
+    let state = attempt.state.trim();
+    let phase = attempt.phase.trim();
+    let is_terminal = |s: &str| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "succeeded"
+                | "failed"
+                | "cancelled"
+                | "canceled"
+                | "ended"
+                | "terminal"
+                | "expired"
+                | "abandoned"
+        )
+    };
+    if is_terminal(state) {
+        return state;
+    }
+    if is_terminal(phase) {
+        return phase;
+    }
+    if state.eq_ignore_ascii_case("handoff_received") {
+        return state;
+    }
+    if phase.eq_ignore_ascii_case("handoff_received") {
+        return phase;
+    }
+    if !state.is_empty() { state } else { phase }
+}
+
+/// Map a canonical [`kiln_fleet_core::finalizers::FinalizerKey`] to its snake_case
+/// HTTP wire key (`worktree_pruned`, `claim_released`, etc.).
+#[must_use]
+pub const fn finalizer_key_wire_str(
+    key: kiln_fleet_core::finalizers::FinalizerKey,
+) -> &'static str {
+    use kiln_fleet_core::finalizers::FinalizerKey;
+    match key {
+        FinalizerKey::WorktreePruned => "worktree_pruned",
+        FinalizerKey::ClaimReleased => "claim_released",
+        FinalizerKey::HerdrPaneClosed => "herdr_pane_closed",
+        FinalizerKey::GuestStopped => "guest_stopped",
+        FinalizerKey::ArtifactFlushed => "artifact_flushed",
+    }
+}
+
+/// Derive a safe `hc` connection ID slug from a user-provided label.
+#[must_use]
+pub fn derive_hc_connection_id_from_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case(HC_ALL_CONNECTION_ID) {
+        return HC_ALL_CONNECTION_ID.to_owned();
+    }
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch.is_whitespace()) && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PendingMutation {
     DrainMachine {
-        machine: String,
-        draining: bool,
+        witness: VerifiedMachineDrain,
     },
     PauseMachine {
-        machine: String,
-        pause: bool,
+        witness: VerifiedMachinePause,
         reason: String,
     },
+    ResumeMachine {
+        witness: VerifiedMachineResume,
+    },
     DispatchPause {
-        pause: bool,
+        witness: VerifiedDispatchToggle,
     },
     RenewClaim {
-        identity: String,
-        fence: u64,
+        witness: VerifiedClaimRenew,
         scope: String,
     },
     ReleaseClaim {
-        identity: String,
-        fence: u64,
+        witness: VerifiedClaimRelease,
         scope: String,
     },
     ForceClearFinalizer {
-        attempt_id: String,
-        key: String,
-        reason: String,
+        witness: VerifiedFinalizerForceClear,
     },
     PromptAttempt {
-        attempt_id: String,
+        witness: VerifiedAttemptPrompt,
         agent_name: String,
-        message: String,
     },
     InterruptAttempt {
-        attempt_id: String,
+        witness: VerifiedAttemptInterrupt,
         agent_name: String,
     },
     RevokeToken {
-        token_id: String,
+        witness: VerifiedTokenRevoke,
     },
     DecidePrApproval {
-        approval_id: String,
-        expected_candidate_id: String,
-        approve: bool,
-        reason: Option<String>,
+        witness: VerifiedPrApprovalDecision,
     },
     ReloadConfig {
+        witness: VerifiedLivePolicyReload,
         machine_slot: Option<(String, u32)>,
         autonomous_reconcile: Option<bool>,
         auto_remediate: Option<bool>,
         reload_from_disk: bool,
     },
     ApplyRemediation {
+        witness: VerifiedRemediationApply,
         repository: String,
         branch: String,
         revision: String,
@@ -1955,8 +2309,7 @@ pub enum PendingMutation {
         error_summary: String,
     },
     ApplyComputeScale {
-        pool_id: String,
-        provider: String,
+        witness: VerifiedComputeScaleApply,
         min_workers: u32,
         max_workers: u32,
         queue_depth: u32,
@@ -1965,149 +2318,125 @@ pub enum PendingMutation {
         pressure_permille: u16,
     },
     MergeTrainPause {
-        pause: bool,
+        witness: VerifiedMergeTrainPause,
         reason: Option<String>,
-        actor: Option<String>,
+    },
+    MergeTrainResume {
+        witness: VerifiedMergeTrainResume,
     },
     MergeTrainDequeue {
-        pr_number: u64,
+        witness: VerifiedMergeTrainDequeue,
         reason: String,
-        actor: Option<String>,
         cancels_in_flight: bool,
         active_batch_id: Option<String>,
     },
     MergeTrainFlush {
+        witness: VerifiedMergeTrainFlush,
         actor: Option<String>,
     },
     MergeTrainReorder {
-        pr_number: u64,
-        new_position: usize,
-        actor: Option<String>,
+        witness: VerifiedMergeTrainReorder,
     },
     MergeTrainEnqueue {
-        pr_number: u64,
-        repository: String,
-        target_branch: String,
-        head_sha: String,
+        witness: VerifiedMergeTrainEnqueue,
         change_id: Option<String>,
         author: String,
-        reviewed: bool,
         last_green_ms: Option<u64>,
         touched_paths: Vec<String>,
-        actor: Option<String>,
     },
     AdmitWork {
-        repository: String,
-        title: String,
+        witness: VerifiedWorkAdmit,
         requested_outcome: String,
-        priority: u64,
         permitted_paths: Vec<String>,
         interactive: bool,
-        budget_attempts: u32,
     },
     ReprioritizeWork {
-        work_id: String,
+        witness: VerifiedWorkReprioritize,
         title: String,
-        priority: u64,
         expected_rv: Option<u64>,
     },
     ResetWorkBudget {
-        work_id: String,
+        witness: VerifiedWorkBudgetReset,
         title: String,
         add_attempts: u32,
     },
     PromoteWorkFleet {
-        work_id: String,
+        witness: VerifiedWorkPromoteFleet,
         title: String,
         interactive: bool,
     },
     CancelWork {
-        work_id: String,
+        witness: VerifiedWorkCancel,
         title: String,
         reason: String,
     },
     SendWindowText {
-        machine: String,
-        pane_id: String,
-        text: String,
+        witness: VerifiedPaneWindowInput,
     },
     SendWindowKeys {
-        machine: String,
-        pane_id: String,
+        witness: VerifiedPaneWindowInput,
         keys: Vec<String>,
     },
     InterruptWindow {
-        machine: String,
-        pane_id: String,
+        witness: VerifiedPaneWindowInput,
     },
     EnrollProject {
-        repository: String,
-        project: String,
-        checkout: Option<String>,
+        witness: VerifiedProjectEnroll,
         mode: String,
         expected_rv: Option<u64>,
     },
     RemoveProject {
-        repository: String,
+        witness: VerifiedProjectRemove,
         cancel_queued_work: bool,
         expected_rv: Option<u64>,
     },
     CairnCreate {
-        repository: String,
-        change_id: String,
+        witness: VerifiedCairnCreate,
         request: String,
         domain: Option<String>,
     },
     CairnUpdateArtifact {
-        repository: String,
-        change_id: String,
-        artifact: String,
-        content: String,
+        witness: VerifiedCairnArtifactUpdate,
         expected_blake3: Option<String>,
     },
     CairnValidate {
-        repository: String,
-        change_id: String,
+        witness: VerifiedCairnValidate,
     },
     CairnDepend {
-        repository: String,
-        change_id: String,
-        dependency: String,
-        action: String,
+        witness: VerifiedCairnDepend,
     },
     CairnPromote {
-        repository: String,
-        change_id: String,
-        priority: u8,
+        witness: VerifiedCairnPromote,
         interactive: bool,
         permitted_paths: Vec<String>,
-        budget_attempts: u32,
     },
     CairnArchive {
-        repository: String,
-        change_id: String,
+        witness: VerifiedCairnArchive,
         reason: Option<String>,
     },
     RenewSession {
-        session: String,
+        witness: VerifiedSessionRenew,
         tool: Option<String>,
         lease_minutes: Option<u64>,
     },
     SubmitSlurmJob {
-        request: SlurmSubmitRequest,
+        witness: VerifiedSlurmSubmit,
+        expected_rv: Option<u64>,
     },
     LaunchSlurmCairnDag {
-        request: SlurmCairnDagLaunchRequest,
+        witness: VerifiedSlurmCairnDagLaunch,
     },
     CancelSlurmJob {
-        job_id: String,
+        witness: VerifiedSlurmCancel,
         external_ref: String,
         reason: String,
     },
     RegisterHcConnection {
+        witness: VerifiedHcConnectionRegister,
         request: HcConnectionRegisterRequest,
     },
     RemoveHcConnection {
+        witness: VerifiedHcConnectionRemove,
         request: HcConnectionRemoveRequest,
         label: String,
     },
@@ -2117,71 +2446,79 @@ impl PendingMutation {
     #[must_use]
     pub fn summary(&self) -> String {
         match self {
-            Self::DrainMachine { machine, draining } => {
-                if *draining {
-                    format!("DRAIN host '{machine}' (stops new dispatches to it)?")
+            Self::DrainMachine { witness } => {
+                let p = witness.as_inner();
+                if p.draining {
+                    format!("DRAIN host '{}' (stops new dispatches to it)?", p.machine)
                 } else {
-                    format!("UNDRAIN host '{machine}' (re-admits dispatches)?")
+                    format!("UNDRAIN host '{}' (re-admits dispatches)?", p.machine)
                 }
             }
-            Self::PauseMachine {
-                machine, pause, ..
-            } => {
-                if *pause {
-                    format!("PAUSE host '{machine}' (blocks new scheduling; checks FDB quorum)?")
-                } else {
-                    format!("RESUME host '{machine}' (re-admits scheduling if not degraded)?")
-                }
+            Self::PauseMachine { witness, .. } => {
+                let machine = &witness.as_inner().machine;
+                format!("PAUSE host '{machine}' (blocks new scheduling; checks FDB quorum)?")
             }
-            Self::DispatchPause { pause } => {
-                if *pause {
+            Self::ResumeMachine { witness } => {
+                let machine = &witness.as_inner().machine;
+                format!("RESUME host '{machine}' (re-admits scheduling if not degraded)?")
+            }
+            Self::DispatchPause { witness } => {
+                if witness.as_inner().pause {
                     "PAUSE global fleet dispatch?".to_owned()
                 } else {
                     "RESUME global fleet dispatch?".to_owned()
                 }
             }
-            Self::RenewClaim { scope, fence, .. } => {
+            Self::RenewClaim { witness, scope } => {
                 let mins = claim_renew_minutes_for_scope(scope);
-                format!("RENEW claim '{scope}' (fence {fence}) by +{mins}m?")
-            }
-            Self::ReleaseClaim { scope, fence, .. } => {
-                format!("RELEASE claim '{scope}' (fence {fence}) immediately?")
-            }
-            Self::ForceClearFinalizer {
-                attempt_id,
-                key,
-                reason,
-            } => {
                 format!(
-                    "FORCE-CLEAR finalizer '{key}' on attempt '{attempt_id}' (reason: \"{reason}\")?"
+                    "RENEW claim '{scope}' (fence {}) by +{mins}m?",
+                    witness.as_inner().fence
+                )
+            }
+            Self::ReleaseClaim { witness, scope } => {
+                format!(
+                    "RELEASE claim '{scope}' (fence {}) immediately?",
+                    witness.as_inner().fence
+                )
+            }
+            Self::ForceClearFinalizer { witness } => {
+                let p = witness.as_inner();
+                format!(
+                    "FORCE-CLEAR finalizer '{}' on attempt '{}' (reason: \"{}\")?",
+                    finalizer_key_wire_str(p.key),
+                    p.attempt_id,
+                    p.reason
                 )
             }
             Self::PromptAttempt {
+                witness,
                 agent_name,
-                message,
-                ..
             } => {
-                let preview: String = message.chars().take(60).collect();
+                let preview: String = witness.as_inner().text.chars().take(60).collect();
                 format!("SEND PROMPT to '{agent_name}': \"{preview}\"?")
             }
             Self::InterruptAttempt { agent_name, .. } => {
                 format!("INTERRUPT active agent '{agent_name}' (sends Ctrl-C)?")
             }
-            Self::RevokeToken { token_id } => {
-                format!("REVOKE API token '{token_id}' permanently?")
+            Self::RevokeToken { witness } => {
+                format!(
+                    "REVOKE API token '{}' permanently?",
+                    witness.as_inner().token_id
+                )
             }
-            Self::DecidePrApproval {
-                approval_id,
-                expected_candidate_id,
-                approve,
-                ..
-            } => {
-                if *approve {
+            Self::DecidePrApproval { witness } => {
+                let p = witness.as_inner();
+                if p.approve {
                     format!(
-                        "APPROVE PR gate '{approval_id}' (candidate '{expected_candidate_id}')?"
+                        "APPROVE PR gate '{}' (candidate '{}')?",
+                        p.approval_id, p.candidate_id
                     )
                 } else {
-                    format!("REJECT PR gate '{approval_id}' (candidate '{expected_candidate_id}')?")
+                    format!(
+                        "REJECT PR gate '{}' (candidate '{}')?",
+                        p.approval_id, p.candidate_id
+                    )
                 }
             }
             Self::ReloadConfig {
@@ -2189,6 +2526,7 @@ impl PendingMutation {
                 autonomous_reconcile,
                 auto_remediate,
                 reload_from_disk,
+                ..
             } => {
                 let mut parts = Vec::new();
                 if *reload_from_disk {
@@ -2216,6 +2554,7 @@ impl PendingMutation {
                 candidate_id,
                 gate_name,
                 error_summary,
+                ..
             } => {
                 let rev_short: String = revision.chars().take(12).collect();
                 let err_preview: String = error_summary.chars().take(48).collect();
@@ -2224,39 +2563,41 @@ impl PendingMutation {
                 )
             }
             Self::ApplyComputeScale {
-                pool_id,
-                provider,
+                witness,
                 min_workers,
                 max_workers,
                 queue_depth,
                 active_workers,
                 idle_workers,
                 pressure_permille,
-            } => format!(
-                "APPLY COMPUTE SCALE on pool '{pool_id}' ({provider}, bounds {min_workers}..={max_workers}, queue={queue_depth}, active={active_workers}, idle={idle_workers}, pressure={}%)?",
-                (*pressure_permille).min(1_000) / 10,
-            ),
-            Self::MergeTrainPause { pause, reason, .. } => {
-                if *pause {
-                    match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(r) => format!(
-                            "PAUSE merge train (reason: \"{r}\"; stops launching new merge batches)?"
-                        ),
-                        None => {
-                            "PAUSE merge train (stops launching new merge batches)?".to_owned()
-                        }
-                    }
-                } else {
-                    "RESUME merge train (re-enables automatic merge batches)?".to_owned()
+            } => {
+                let p = witness.as_inner();
+                let provider = compute_provider_wire_str(p.provider);
+                format!(
+                    "APPLY COMPUTE SCALE on pool '{}' ({provider}, bounds {min_workers}..={max_workers}, queue={queue_depth}, active={active_workers}, idle={idle_workers}, pressure={}% )?",
+                    p.pool_id,
+                    (*pressure_permille).min(1_000) / 10,
+                )
+                .replace("% )", "%)")
+            }
+            Self::MergeTrainPause { reason, .. } => {
+                match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(r) => format!(
+                        "PAUSE merge train (reason: \"{r}\"; stops launching new merge batches)?"
+                    ),
+                    None => "PAUSE merge train (stops launching new merge batches)?".to_owned(),
                 }
             }
+            Self::MergeTrainResume { .. } => {
+                "RESUME merge train (re-enables automatic merge batches)?".to_owned()
+            }
             Self::MergeTrainDequeue {
-                pr_number,
+                witness,
                 reason,
                 cancels_in_flight,
                 active_batch_id,
-                ..
             } => {
+                let pr_number = witness.as_inner().pr_number;
                 if *cancels_in_flight {
                     let batch_note = active_batch_id
                         .as_deref()
@@ -2272,42 +2613,41 @@ impl PendingMutation {
             Self::MergeTrainFlush { .. } => {
                 "FLUSH merge train now (force-plan next speculative batch without waiting for partial-batch timer)?".to_owned()
             }
-            Self::MergeTrainReorder {
-                pr_number,
-                new_position,
-                ..
-            } => {
-                format!("REORDER PR #{pr_number} to merge queue position #{new_position}?")
-            }
-            Self::MergeTrainEnqueue {
-                pr_number,
-                repository,
-                target_branch,
-                head_sha,
-                ..
-            } => {
-                let short_sha: String = head_sha.chars().take(8).collect();
+            Self::MergeTrainReorder { witness } => {
+                let p = witness.as_inner();
                 format!(
-                    "ENQUEUE PR #{pr_number} ({repository} -> {target_branch} @ {short_sha}) onto merge train?"
+                    "REORDER PR #{} to merge queue position #{}?",
+                    p.pr_number, p.new_position
+                )
+            }
+            Self::MergeTrainEnqueue { witness, .. } => {
+                let p = witness.as_inner();
+                let short_sha: String = p.head_sha.chars().take(8).collect();
+                format!(
+                    "ENQUEUE PR #{} ({} -> {} @ {short_sha}) onto merge train?",
+                    p.pr_number, p.repository, p.target_branch
                 )
             }
             Self::AdmitWork {
-                repository,
-                title,
-                priority,
+                witness,
                 interactive,
-                budget_attempts,
                 ..
             } => {
+                let p = witness.as_inner();
                 let target = if *interactive { "FLEET" } else { "LATTICE" };
                 format!(
-                    "ADMIT WORK '{title}' on '{repository}' (P{priority}, {target}, budget {budget_attempts})?"
+                    "ADMIT WORK '{}' on '{}' (P{}, {target}, budget {})?",
+                    p.title,
+                    p.repository,
+                    p.priority.get(),
+                    p.budget_attempts.get()
                 )
             }
-            Self::ReprioritizeWork {
-                title, priority, ..
-            } => {
-                format!("REPRIORITIZE work '{title}' to P{priority}?")
+            Self::ReprioritizeWork { witness, title, .. } => {
+                format!(
+                    "REPRIORITIZE work '{title}' to P{}?",
+                    witness.as_inner().target_priority.get()
+                )
             }
             Self::ResetWorkBudget {
                 title,
@@ -2328,100 +2668,103 @@ impl PendingMutation {
             Self::CancelWork { title, reason, .. } => {
                 format!("CANCEL work '{title}' (reason: \"{reason}\")?")
             }
-            Self::SendWindowText {
-                machine,
-                pane_id,
-                text,
-            } => {
-                let preview: String = text.chars().take(48).collect();
-                format!("SEND TEXT to {machine}:{pane_id}: \"{preview}\"?")
+            Self::SendWindowText { witness } => {
+                let p = witness.as_inner();
+                let preview: String = p
+                    .text
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(48)
+                    .collect();
+                format!("SEND TEXT to {}:{}: \"{preview}\"?", p.machine, p.pane_id)
             }
-            Self::SendWindowKeys {
-                machine,
-                pane_id,
-                keys,
-            } => {
-                format!("SEND KEYS [{}] to {machine}:{pane_id}?", keys.join(" "))
+            Self::SendWindowKeys { witness, keys } => {
+                let p = witness.as_inner();
+                format!(
+                    "SEND KEYS [{}] to {}:{}?",
+                    keys.join(" "),
+                    p.machine,
+                    p.pane_id
+                )
             }
-            Self::InterruptWindow { machine, pane_id } => {
-                format!("INTERRUPT pane {machine}:{pane_id} (Ctrl-C)?")
+            Self::InterruptWindow { witness } => {
+                let p = witness.as_inner();
+                format!("INTERRUPT pane {}:{} (Ctrl-C)?", p.machine, p.pane_id)
             }
-            Self::EnrollProject {
-                repository,
-                project,
-                mode,
-                ..
-            } => {
-                format!("ENROLL project '{project}' ({repository}, mode={mode})?")
+            Self::EnrollProject { witness, mode, .. } => {
+                let p = witness.as_inner();
+                format!(
+                    "ENROLL project '{}' ({}, mode={mode})?",
+                    p.project, p.repository
+                )
             }
             Self::RemoveProject {
-                repository,
+                witness,
                 cancel_queued_work,
                 ..
             } => {
+                let repo = &witness.as_inner().repository;
                 if *cancel_queued_work {
-                    format!("REMOVE project '{repository}' and cancel its queued work?")
+                    format!("REMOVE project '{repo}' and cancel its queued work?")
                 } else {
-                    format!("REMOVE project '{repository}' from dynamic registry?")
+                    format!("REMOVE project '{repo}' from dynamic registry?")
                 }
             }
-            Self::CairnCreate {
-                repository,
-                change_id,
-                ..
-            } => {
-                format!("CREATE Cairn change '{change_id}' on '{repository}'?")
+            Self::CairnCreate { witness, .. } => {
+                let p = witness.as_inner();
+                format!("CREATE Cairn change '{}' on '{}'?", p.change_id, p.repository)
             }
-            Self::CairnUpdateArtifact {
-                repository,
-                change_id,
-                artifact,
-                ..
-            } => {
-                format!("SAVE Cairn '{artifact}.md' on '{repository}' ({change_id})?")
-            }
-            Self::CairnValidate {
-                repository,
-                change_id,
-            } => {
-                format!("VALIDATE Cairn gates for '{change_id}' on '{repository}'?")
-            }
-            Self::CairnDepend {
-                repository,
-                change_id,
-                dependency,
-                action,
-            } => {
+            Self::CairnUpdateArtifact { witness, .. } => {
+                let p = witness.as_inner();
                 format!(
-                    "{} Cairn dependency '{dependency}' on '{repository}' ({change_id})?",
-                    action.to_uppercase()
+                    "SAVE Cairn '{}.md' on '{}' ({})?",
+                    p.artifact, p.repository, p.change_id
+                )
+            }
+            Self::CairnValidate { witness } => {
+                let p = witness.as_inner();
+                format!(
+                    "VALIDATE Cairn gates for '{}' on '{}'?",
+                    p.change_id, p.repository
+                )
+            }
+            Self::CairnDepend { witness } => {
+                let p = witness.as_inner();
+                let action = if p.add { "ADD" } else { "REMOVE" };
+                format!(
+                    "{action} Cairn dependency '{}' on '{}' ({})?",
+                    p.dependency, p.repository, p.change_id
                 )
             }
             Self::CairnPromote {
-                repository,
-                change_id,
-                priority,
+                witness,
                 interactive,
-                budget_attempts,
                 ..
             } => {
+                let p = witness.as_inner();
                 let target = if *interactive { "FLEET" } else { "LATTICE" };
                 format!(
-                    "PROMOTE Cairn change '{change_id}' on '{repository}' to work queue (P{priority}, {target}, budget {budget_attempts})?"
+                    "PROMOTE Cairn change '{}' on '{}' to work queue (P{}, {target}, budget {})?",
+                    p.change_id,
+                    p.repository,
+                    p.priority.get(),
+                    p.budget_attempts.get()
                 )
             }
-            Self::CairnArchive {
-                repository,
-                change_id,
-                ..
-            } => {
-                format!("ARCHIVE Cairn change '{change_id}' on '{repository}'?")
+            Self::CairnArchive { witness, .. } => {
+                let p = witness.as_inner();
+                format!(
+                    "ARCHIVE Cairn change '{}' on '{}'?",
+                    p.change_id, p.repository
+                )
             }
             Self::RenewSession {
-                session,
+                witness,
                 tool,
                 lease_minutes,
             } => {
+                let session = &witness.as_inner().session;
                 let mins = lease_minutes.unwrap_or(CLAIM_RENEW_MINUTES);
                 match tool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(t) => format!(
@@ -2430,42 +2773,35 @@ impl PendingMutation {
                     None => format!("RENEW all live claims for session '{session}' by +{mins}m?"),
                 }
             }
-            Self::SubmitSlurmJob { request } => {
-                let cmd_preview: String = request.command.join(" ").chars().take(48).collect();
+            Self::SubmitSlurmJob { witness, .. } => {
+                let p = witness.as_inner();
+                let cmd_preview: String = p.command.join(" ").chars().take(48).collect();
                 format!(
                     "SUBMIT SLURM JOB on '{}' ({} CPU, {} MiB, {} GPU, {}m): \"{cmd_preview}\"?",
-                    request.partition,
-                    request.cpus,
-                    request.memory_mb,
-                    request.gpus,
-                    request.time_limit_minutes,
+                    p.partition, p.cpus, p.memory_mb, p.gpus, p.time_limit_minutes,
                 )
             }
-            Self::LaunchSlurmCairnDag { request } => {
-                let root = request.root_change_id.as_deref().unwrap_or("ALL READY");
-                let agent = request
-                    .agent_kind
-                    .as_deref()
-                    .unwrap_or(DEFAULT_SLURM_CAIRN_DAG_AGENT);
-                let partition = request
-                    .partition
-                    .as_deref()
-                    .unwrap_or(DEFAULT_SLURM_CAIRN_DAG_PARTITION);
-                let cpus = request.cpus.unwrap_or(DEFAULT_SLURM_CAIRN_DAG_CPUS);
+            Self::LaunchSlurmCairnDag { witness } => {
+                let p = witness.as_inner();
+                let root = p
+                    .root_change_id
+                    .as_ref()
+                    .map_or("ALL READY", CairnChangeId::as_str);
+                let cpus = p.cpus.unwrap_or(DEFAULT_SLURM_CAIRN_DAG_CPUS);
                 format!(
-                    "LAUNCH SLURM AGENT DAG on '{}' (root={root}, agent={agent}, partition={partition}, {cpus} CPU)?",
-                    request.repository,
+                    "LAUNCH SLURM AGENT DAG on '{}' (root={root}, agent={}, partition={}, {cpus} CPU)?",
+                    p.repository, p.agent_kind, p.partition,
                 )
             }
             Self::CancelSlurmJob {
-                job_id,
+                witness,
                 external_ref,
                 reason,
             } => format!(
                 "CANCEL SLURM JOB {} ({external_ref}, reason: \"{reason}\")?",
-                abbreviate_id(job_id, 12),
+                abbreviate_id(&witness.as_inner().job_id, 12),
             ),
-            Self::RegisterHcConnection { request } => {
+            Self::RegisterHcConnection { request, .. } => {
                 let mut details = Vec::new();
                 if let Some(sock) = request.socket_path.as_deref() {
                     details.push(format!("socket={sock}"));
@@ -2486,10 +2822,15 @@ impl PendingMutation {
                     )
                 }
             }
-            Self::RemoveHcConnection { request, label } => {
+            Self::RemoveHcConnection {
+                witness,
+                label,
+                ..
+            } => {
                 format!(
                     "REMOVE per-user hc connection '{}' ({})?",
-                    label, request.id
+                    label,
+                    witness.as_inner().connection_id
                 )
             }
         }
@@ -4099,9 +4440,13 @@ fn serialize_wire_request<T: Serialize>(request: &T) -> Result<Value, String> {
     serde_json::to_value(request).map_err(|err| format!("serialize wire request: {err}"))
 }
 
-/// Validate the View 3 `+ ADMIT WORK` form and build a [`PendingMutation::AdmitWork`].
-pub fn validate_work_admit_form(form: &WorkAdmitForm) -> Result<PendingMutation, String> {
-    let repository = validate_repo_slug(&form.repository)?.into_inner();
+/// Validate the View 3 `+ ADMIT WORK` form against caller auth and enrolled projects,
+/// minting a sealed [`PendingMutation::AdmitWork`].
+pub fn validate_work_admit_form(
+    auth: &CallerAuthContext<'_>,
+    projects: &[ProjectRecordView],
+    form: &WorkAdmitForm,
+) -> Result<PendingMutation, String> {
     let title = clean_inline_text(&form.title);
     if title.is_empty() {
         return Err("Work title must not be empty.".to_owned());
@@ -4116,7 +4461,7 @@ pub fn validate_work_admit_form(form: &WorkAdmitForm) -> Result<PendingMutation,
     if requested_outcome.is_empty() {
         return Err("Requested outcome / prompt must not be empty.".to_owned());
     }
-    let priority = u64::from(WorkPriority::parse(&form.priority)?.get());
+    let priority = u16::from(WorkPriority::parse(&form.priority)?.get());
     let budget_attempts = AttemptBudget::parse(&form.budget_attempts)?.get();
     let permitted_paths: Vec<String> = form
         .permitted_paths
@@ -4129,14 +4474,21 @@ pub fn validate_work_admit_form(form: &WorkAdmitForm) -> Result<PendingMutation,
             "At most {MAX_WORK_PERMITTED_PATHS} permitted paths are allowed."
         ));
     }
-    Ok(PendingMutation::AdmitWork {
-        repository,
-        title,
-        requested_outcome,
+    let is_enrolled_dispatchable = project_is_dispatchable(projects, &form.repository);
+    let witness = prove_work_admit(
+        auth,
+        &form.repository,
+        is_enrolled_dispatchable,
+        &title,
         priority,
+        budget_attempts,
+    )
+    .map_err(|b| b.reason())?;
+    Ok(PendingMutation::AdmitWork {
+        witness,
+        requested_outcome,
         permitted_paths,
         interactive: form.interactive,
-        budget_attempts,
     })
 }
 
@@ -4165,35 +4517,40 @@ pub fn build_admit_work_request(
     interactive: bool,
     budget_attempts: u32,
 ) -> Result<WorkAdmitRequest, String> {
-    let form = WorkAdmitForm {
-        repository: repository.to_owned(),
-        title: title.to_owned(),
-        requested_outcome: requested_outcome.to_owned(),
-        permitted_paths: permitted_paths.join(", "),
-        priority: priority.to_string(),
-        interactive,
-        budget_attempts: budget_attempts.to_string(),
-    };
-    let PendingMutation::AdmitWork {
-        repository,
-        title,
-        requested_outcome,
-        priority,
-        permitted_paths,
-        interactive,
-        budget_attempts,
-    } = validate_work_admit_form(&form)?
-    else {
-        return Err("unexpected validation result".to_owned());
-    };
+    let repo = validate_repo_slug(repository)?;
+    let title = clean_inline_text(title);
+    if title.is_empty() {
+        return Err("Work title must not be empty.".to_owned());
+    }
+    let requested_outcome = requested_outcome
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if requested_outcome.is_empty() {
+        return Err("Requested outcome / prompt must not be empty.".to_owned());
+    }
+    let prio = parse_work_priority_u64(priority)?;
+    let budget = AttemptBudget::new(budget_attempts)?;
+    let cleaned_paths: Vec<String> = permitted_paths
+        .iter()
+        .map(|s| clean_inline_text(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned_paths.len() > MAX_WORK_PERMITTED_PATHS {
+        return Err(format!(
+            "At most {MAX_WORK_PERMITTED_PATHS} permitted paths are allowed."
+        ));
+    }
     Ok(WorkAdmitRequest {
-        repository: RepoSlug::parse(&repository)?,
+        repository: repo,
         title,
         requested_outcome,
-        priority: parse_work_priority_u64(priority)?,
-        permitted_paths,
+        priority: prio,
+        permitted_paths: cleaned_paths,
         interactive,
-        budget_attempts: AttemptBudget::new(budget_attempts)?,
+        budget_attempts: budget,
         tenant: None,
     })
 }
@@ -4603,10 +4960,13 @@ pub fn build_merge_train_enqueue_payload(
     Ok(Value::Object(obj))
 }
 
-/// Validate the inline `+ ENQUEUE PR` drawer form into a [`PendingMutation::MergeTrainEnqueue`].
+/// Validate the inline `+ ENQUEUE PR` drawer form against caller auth and live merge train
+/// state, minting a sealed [`PendingMutation::MergeTrainEnqueue`].
 pub fn validate_merge_train_enqueue_form(
+    auth: &CallerAuthContext<'_>,
+    mt: Option<&MergeTrainStatusView>,
     form: &MergeTrainEnqueueForm,
-    actor: Option<String>,
+    actor: Option<&str>,
     now_ms: u64,
 ) -> Result<PendingMutation, String> {
     let pr_number = form
@@ -4636,21 +4996,49 @@ pub fn validate_merge_train_enqueue_form(
         form.reviewed,
         last_green_ms,
         &touched_paths,
-        actor.as_deref(),
+        actor,
     )?;
+    let existing_prs: Vec<u64> = mt
+        .map(|status| {
+            let mut prs: Vec<u64> = project_merge_queue_rows(status)
+                .into_iter()
+                .map(|r| r.entry.pr_number)
+                .collect();
+            for &pr in &status.active_batch_prs {
+                if !prs.contains(&pr) {
+                    prs.push(pr);
+                }
+            }
+            prs
+        })
+        .unwrap_or_default();
+    let train_repository = mt.and_then(|s| s.repository.as_deref());
+    let train_target_branch = mt
+        .map(|s| s.target_branch.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let witness = prove_merge_train_enqueue(
+        auth,
+        actor.unwrap_or(""),
+        &MergeTrainEnqueueInput {
+            pr_number,
+            repository: &form.repository,
+            target_branch: &form.target_branch,
+            head_sha: &form.head_sha,
+            reviewed: form.reviewed,
+            train_repository,
+            train_target_branch,
+            existing_pr_numbers: &existing_prs,
+            active_entry_count: existing_prs.len(),
+            max_train_entries: MAX_MERGE_TRAIN_ENTRIES,
+        },
+    )
+    .map_err(|b| b.reason())?;
     Ok(PendingMutation::MergeTrainEnqueue {
-        pr_number,
-        repository: validate_repo_slug(&form.repository)?.into_inner(),
-        target_branch: clean_inline_text(&form.target_branch),
-        head_sha: clean_inline_text(&form.head_sha),
+        witness,
         change_id,
         author: clean_inline_text(&form.author),
-        reviewed: form.reviewed,
         last_green_ms,
         touched_paths,
-        actor: actor
-            .map(|a| clean_inline_text(&a))
-            .filter(|a| !a.is_empty()),
     })
 }
 
@@ -5087,13 +5475,14 @@ pub fn build_force_clear_request(
 }
 
 /// Collect the ordered, deduplicated finalizer keys eligible for operator force-clear
-/// on a non-terminal finalizer row.
+/// on a `terminating` or `finalizer_stuck` finalizer row (rejecting `running` and `terminal`).
 #[must_use]
 pub fn finalizer_clearable_keys(
     fin: &FinalizerRow,
     pending_keys_map: &BTreeMap<String, Vec<String>>,
 ) -> Vec<String> {
-    if fin.phase.eq_ignore_ascii_case("terminal") {
+    let phase = fin.phase.trim().to_ascii_lowercase();
+    if !matches!(phase.as_str(), "terminating" | "finalizer_stuck") {
         return Vec::new();
     }
     let mut keys = Vec::new();
@@ -5628,12 +6017,19 @@ fn parse_claim_row_from_value(value: &Value, fallback_key: &str) -> Option<Claim
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let expires_ms = value.get("expires_ms").and_then(Value::as_u64);
+    let state = value
+        .get("state")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     Some(ClaimRow {
         identity,
         scope,
         holder: format!("{tool}@{host}"),
         fence,
         purpose,
+        expires_ms,
+        state,
     })
 }
 
@@ -8970,29 +9366,35 @@ pub fn build_cairn_detail_subpath(
     ))
 }
 
-/// Validate the View 5 `+ ENROLL PROJECT` form and build [`PendingMutation::EnrollProject`].
-pub fn validate_project_enroll_form(form: &ProjectEnrollForm) -> Result<PendingMutation, String> {
-    let repository = validate_repo_slug(&form.repository)?.into_inner();
+/// Validate the View 6 `+ ENROLL PROJECT` form and mint a sealed [`PendingMutation::EnrollProject`].
+pub fn validate_project_enroll_form(
+    auth: &CallerAuthContext<'_>,
+    form: &ProjectEnrollForm,
+    expected_rv: Option<u64>,
+) -> Result<PendingMutation, String> {
     let project = validate_project_slug(&form.project)?;
     let checkout = validate_project_checkout(Some(&form.checkout))?;
+    let witness = prove_project_enroll(auth, &form.repository, &project, checkout.as_deref())
+        .map_err(|b| b.reason())?;
     let mode = if form.dispatchable {
         project_mode_str(ProjectMode::Dispatchable).to_owned()
     } else {
         project_mode_str(ProjectMode::Observed).to_owned()
     };
     Ok(PendingMutation::EnrollProject {
-        repository,
-        project,
-        checkout,
+        witness,
         mode,
-        expected_rv: None,
+        expected_rv,
     })
 }
 
-/// Validate the View 5 `+ NEW CAIRN CHANGE` form and build [`PendingMutation::CairnCreate`].
-pub fn validate_cairn_create_form(form: &CairnCreateForm) -> Result<PendingMutation, String> {
-    let repository = validate_repo_slug(&form.repository)?.into_inner();
-    let change_id = validate_cairn_change_id(&form.change_id)?.into_inner();
+/// Validate the View 6 `+ NEW CAIRN CHANGE` form and mint a sealed [`PendingMutation::CairnCreate`].
+pub fn validate_cairn_create_form(
+    auth: &CallerAuthContext<'_>,
+    projects: &[ProjectRecordView],
+    existing_changes: &[CairnChangeSummaryView],
+    form: &CairnCreateForm,
+) -> Result<PendingMutation, String> {
     if form
         .request
         .chars()
@@ -9009,6 +9411,32 @@ pub fn validate_cairn_create_form(form: &CairnCreateForm) -> Result<PendingMutat
             "Problem / request exceeds {MAX_CAIRN_REQUEST_BYTES} bytes."
         ));
     }
+    let has_checkout = project_has_checkout(projects, &form.repository);
+    let already_exists = existing_changes.iter().any(|c| {
+        !c.archived
+            && !c.stage.eq_ignore_ascii_case("archived")
+            && c.repository
+                .trim()
+                .eq_ignore_ascii_case(form.repository.trim())
+            && c.change_id == form.change_id.trim()
+    });
+    let title_line: String = request
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(&request)
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
+    let witness = prove_cairn_create(
+        auth,
+        &form.repository,
+        &form.change_id,
+        has_checkout,
+        already_exists,
+        &title_line,
+    )
+    .map_err(|b| b.reason())?;
     let domain = clean_inline_text(&form.domain);
     let domain_opt = if domain.is_empty() {
         None
@@ -9016,25 +9444,29 @@ pub fn validate_cairn_create_form(form: &CairnCreateForm) -> Result<PendingMutat
         Some(domain)
     };
     Ok(PendingMutation::CairnCreate {
-        repository,
-        change_id,
+        witness,
         request,
         domain: domain_opt,
     })
 }
 
-/// Validate View 5 Cairn promote-to-work-queue inputs and build [`PendingMutation::CairnPromote`].
+/// Validate View 6 Cairn promote-to-work-queue inputs and mint a sealed [`PendingMutation::CairnPromote`].
+#[allow(clippy::too_many_arguments)]
 pub fn validate_cairn_promote_inputs(
+    auth: &CallerAuthContext<'_>,
+    projects: &[ProjectRecordView],
     repository: &str,
     change_id: &str,
+    archived: bool,
+    validation_passed: bool,
+    task_done: u32,
+    task_total: u32,
     priority_raw: &str,
     interactive: bool,
     permitted_paths_raw: &str,
     budget_attempts_raw: &str,
 ) -> Result<PendingMutation, String> {
-    let repo = validate_repo_slug(repository)?.into_inner();
-    let cid = validate_cairn_change_id(change_id)?.into_inner();
-    let priority = WorkPriority::parse(priority_raw)?.get();
+    let priority = u16::from(WorkPriority::parse(priority_raw)?.get());
     let budget_attempts = AttemptBudget::parse(budget_attempts_raw)?.get();
     let permitted_paths: Vec<String> = permitted_paths_raw
         .split(',')
@@ -9046,13 +9478,26 @@ pub fn validate_cairn_promote_inputs(
             "At most {MAX_WORK_PERMITTED_PATHS} permitted paths are allowed."
         ));
     }
+    let witness = prove_cairn_promote(
+        auth,
+        &CairnPromoteInput {
+            repository,
+            change_id,
+            project_has_checkout: project_has_checkout(projects, repository),
+            is_dispatchable: project_is_dispatchable(projects, repository),
+            archived,
+            validation_passed,
+            task_done,
+            task_total,
+            priority,
+            budget_attempts,
+        },
+    )
+    .map_err(|b| b.reason())?;
     Ok(PendingMutation::CairnPromote {
-        repository: repo,
-        change_id: cid,
-        priority,
+        witness,
         interactive,
         permitted_paths,
-        budget_attempts,
     })
 }
 
@@ -9142,26 +9587,29 @@ pub fn build_cairn_create_request(
     request: &str,
     domain: Option<&str>,
 ) -> Result<CairnCreateRequest, String> {
-    let form = CairnCreateForm {
-        repository: repository.to_owned(),
-        change_id: change_id.to_owned(),
-        request: request.to_owned(),
-        domain: domain.unwrap_or_default().to_owned(),
-    };
-    let PendingMutation::CairnCreate {
-        repository,
-        change_id,
-        request,
-        domain,
-    } = validate_cairn_create_form(&form)?
-    else {
-        return Err("unexpected validation result".to_owned());
-    };
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    if request
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err("Problem / request contains disallowed control characters.".to_owned());
+    }
+    let cleaned_request = request.trim().to_owned();
+    if cleaned_request.is_empty() {
+        return Err("Problem / request must not be empty.".to_owned());
+    }
+    if cleaned_request.len() > MAX_CAIRN_REQUEST_BYTES {
+        return Err(format!(
+            "Problem / request exceeds {MAX_CAIRN_REQUEST_BYTES} bytes."
+        ));
+    }
+    let cleaned_domain = domain.map(clean_inline_text).filter(|s| !s.is_empty());
     Ok(CairnCreateRequest {
-        repository: RepoSlug::parse(&repository)?,
-        change_id: CairnChangeId::parse(&change_id)?,
-        request,
-        domain,
+        repository: repo,
+        change_id: cid,
+        request: cleaned_request,
+        domain: cleaned_domain,
     })
 }
 
@@ -9286,31 +9734,27 @@ pub fn build_cairn_promote_request(
     permitted_paths: &[String],
     budget_attempts: u32,
 ) -> Result<CairnPromoteRequest, String> {
-    let PendingMutation::CairnPromote {
-        repository,
-        change_id,
-        priority,
-        interactive,
-        permitted_paths,
-        budget_attempts,
-    } = validate_cairn_promote_inputs(
-        repository,
-        change_id,
-        &priority.to_string(),
-        interactive,
-        &permitted_paths.join(", "),
-        &budget_attempts.to_string(),
-    )?
-    else {
-        return Err("unexpected validation result".to_owned());
-    };
+    let repo = validate_repo_slug(repository)?;
+    let cid = validate_cairn_change_id(change_id)?;
+    let prio = WorkPriority::new(priority)?;
+    let budget = AttemptBudget::new(budget_attempts)?;
+    let cleaned_paths: Vec<String> = permitted_paths
+        .iter()
+        .map(|s| clean_inline_text(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned_paths.len() > MAX_WORK_PERMITTED_PATHS {
+        return Err(format!(
+            "At most {MAX_WORK_PERMITTED_PATHS} permitted paths are allowed."
+        ));
+    }
     Ok(CairnPromoteRequest {
-        repository: RepoSlug::parse(&repository)?,
-        change_id: CairnChangeId::parse(&change_id)?,
-        priority: WorkPriority::new(priority)?,
+        repository: repo,
+        change_id: cid,
+        priority: prio,
         interactive,
-        permitted_paths,
-        budget_attempts: AttemptBudget::new(budget_attempts)?,
+        permitted_paths: cleaned_paths,
+        budget_attempts: budget,
     })
 }
 
@@ -11176,6 +11620,7 @@ pub fn format_slurm_max_time(max_time_minutes: Option<u32>) -> String {
 }
 
 /// RBAC gate for Slurm job submission and cancellation (`can_mutate_work || is_admin`).
+#[cfg(test)]
 #[must_use]
 pub const fn slurm_mutation_allowed(perms: CallerPermissions) -> bool {
     perms.can_mutate_work || perms.is_admin
@@ -11403,15 +11848,57 @@ pub fn slurm_cairn_dag_candidate_repos(
     repos
 }
 
-/// Sorted non-archived Cairn change IDs belonging to `repository` for optional DAG root selection.
+/// True when an active Cairn change has a non-empty task checklist with every
+/// task already marked complete (`task_total > 0 && task_done >= task_total`).
+#[must_use]
+pub fn cairn_change_tasks_complete(change: &CairnChangeSummaryView) -> bool {
+    kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(change.task_done, change.task_total)
+}
+
+/// Evaluate live Slurm Cairn DAG launchability by delegating directly to the
+/// single-source-of-truth `kiln_fleet_core::cairn_dag::evaluate_cairn_dag_launchability`.
+#[must_use]
+pub fn evaluate_cairn_dag_launchability(
+    changes: &[CairnChangeSummaryView],
+    repository: &str,
+    root_change_id: Option<&str>,
+) -> CairnDagLaunchability {
+    let candidates = cairn_launch_candidates(changes);
+    kiln_fleet_core::cairn_dag::evaluate_cairn_dag_launchability(
+        &candidates,
+        repository,
+        root_change_id,
+    )
+}
+
+/// Count how many active Cairn nodes in `repository` (optionally rooted at
+/// `root_change_id`) would be submitted by a live Slurm Cairn DAG launch (`0`
+/// if blocked by completion, archive, missing root, or dependency cycle).
+#[must_use]
+pub fn slurm_cairn_dag_launchable_count(
+    changes: &[CairnChangeSummaryView],
+    repository: &str,
+    root_change_id: Option<&str>,
+) -> usize {
+    evaluate_cairn_dag_launchability(changes, repository, root_change_id).launchable_nodes()
+}
+
+/// Sorted non-archived, launchable Cairn change IDs belonging to `repository`
+/// for optional DAG root selection. Excludes standalone changes whose tasks
+/// are already 100% complete so the launcher never offers a doomed root.
 #[must_use]
 pub fn slurm_cairn_dag_candidate_changes(
     changes: &[CairnChangeSummaryView],
     repository: &str,
 ) -> Vec<String> {
+    let repo = repository.trim();
     let mut ids: Vec<String> = changes
         .iter()
-        .filter(|c| !c.archived && c.repository == repository)
+        .filter(|c| {
+            !c.archived
+                && c.repository.eq_ignore_ascii_case(repo)
+                && slurm_cairn_dag_launchable_count(changes, repo, Some(&c.change_id)) > 0
+        })
         .map(|c| c.change_id.clone())
         .collect();
     ids.sort();
@@ -11798,6 +12285,30 @@ pub fn build_hc_connection_remove_request(
 mod tests {
     use super::*;
 
+    fn test_peer_admin_auth() -> CallerAuthContext<'static> {
+        CallerAuthContext {
+            connected: true,
+            role: TokenRole::Admin,
+            is_peer_operator: true,
+            principal: "britton",
+            machine: "britton-desktop",
+            allowed_repos: &[],
+        }
+    }
+
+    fn test_kiln_project() -> ProjectRecordView {
+        ProjectRecordView {
+            repository: "onixresearch/kiln".to_owned(),
+            project: "kiln".to_owned(),
+            checkout: Some("/home/brittonr/git/OnixResearch/kiln".to_owned()),
+            mode: "dispatchable".to_owned(),
+            source: "dynamic".to_owned(),
+            enabled: true,
+            cairn_detected: true,
+            added_at_ms: 0,
+        }
+    }
+
     #[test]
     fn freshness_guard_blocks_stale_and_unobserved_snapshots() {
         assert!(check_freshness(0, 10_000).is_err());
@@ -11968,9 +12479,11 @@ mod tests {
         assert_eq!(fin.stuck_key.as_deref(), Some("worktree_pruned"));
         assert_eq!(fin.last_error.as_deref(), Some("dirty tree"));
 
+        let auth = test_peer_admin_auth();
+        let pause_witness = prove_machine_pause(&auth, "aspen3", &[], &BTreeSet::new())
+            .unwrap_or_else(|_| unreachable!());
         let pause_msg = PendingMutation::PauseMachine {
-            machine: "aspen3".to_owned(),
-            pause: true,
+            witness: pause_witness,
             reason: "maintenance".to_owned(),
         };
         assert!(pause_msg.summary().contains("PAUSE host 'aspen3'"));
@@ -12122,8 +12635,11 @@ mod tests {
         assert!(parse_tokens_json(&serde_json::json!({"tokens": "bad"})).is_empty());
         assert!(parse_tokens_json(&serde_json::json!({"tokens": [{}]})).is_empty());
 
+        let auth = test_peer_admin_auth();
+        let revoke_witness =
+            prove_token_revoke(&auth, "tok_01", false).unwrap_or_else(|_| unreachable!());
         let revoke = PendingMutation::RevokeToken {
-            token_id: "tok_01".to_owned(),
+            witness: revoke_witness,
         };
         assert!(revoke.summary().contains("REVOKE API token 'tok_01'"));
     }
@@ -12194,20 +12710,35 @@ mod tests {
         assert!(parse_approvals_json(&serde_json::json!({})).is_empty());
         assert!(parse_approvals_json(&serde_json::json!({"approvals": null})).is_empty());
 
+        let auth = test_peer_admin_auth();
+        let approve_witness = prove_pr_approval_decision(
+            &auth,
+            "apr_01",
+            Some("onixresearch/kiln"),
+            "cand-abc",
+            true,
+            true,
+            Some("lgtm"),
+        )
+        .unwrap_or_else(|_| unreachable!());
         let approve = PendingMutation::DecidePrApproval {
-            approval_id: "apr_01".to_owned(),
-            expected_candidate_id: "cand-abc".to_owned(),
-            approve: true,
-            reason: Some("lgtm".to_owned()),
+            witness: approve_witness,
         };
         assert!(approve.summary().contains("APPROVE PR gate 'apr_01'"));
         assert!(approve.summary().contains("cand-abc"));
 
+        let reject_witness = prove_pr_approval_decision(
+            &auth,
+            "apr_01",
+            Some("onixresearch/kiln"),
+            "cand-abc",
+            true,
+            false,
+            None,
+        )
+        .unwrap_or_else(|_| unreachable!());
         let reject = PendingMutation::DecidePrApproval {
-            approval_id: "apr_01".to_owned(),
-            expected_candidate_id: "cand-abc".to_owned(),
-            approve: false,
-            reason: None,
+            witness: reject_witness,
         };
         assert!(reject.summary().contains("REJECT PR gate 'apr_01'"));
     }
@@ -12699,7 +13230,10 @@ mod tests {
 
     #[test]
     fn formats_live_sdlc_mutation_summaries_and_scale_payload() {
+        let auth = test_peer_admin_auth();
         let reload_disk = PendingMutation::ReloadConfig {
+            witness: prove_live_policy_reload(&auth, LivePolicyReloadMode::ReloadDisk)
+                .unwrap_or_else(|_| unreachable!()),
             machine_slot: None,
             autonomous_reconcile: None,
             auto_remediate: None,
@@ -12708,6 +13242,8 @@ mod tests {
         assert!(reload_disk.summary().contains("reload from disk"));
 
         let reload_inline = PendingMutation::ReloadConfig {
+            witness: prove_live_policy_reload(&auth, LivePolicyReloadMode::Reconcile)
+                .unwrap_or_else(|_| unreachable!()),
             machine_slot: Some(("aspen3".to_owned(), 6)),
             autonomous_reconcile: Some(true),
             auto_remediate: Some(false),
@@ -12720,6 +13256,8 @@ mod tests {
         assert!(inline_summary.contains("auto_remediate=false"));
 
         let reload_noop = PendingMutation::ReloadConfig {
+            witness: prove_live_policy_reload(&auth, LivePolicyReloadMode::Remediate)
+                .unwrap_or_else(|_| unreachable!()),
             machine_slot: None,
             autonomous_reconcile: None,
             auto_remediate: None,
@@ -12728,6 +13266,8 @@ mod tests {
         assert!(reload_noop.summary().contains("no-op"));
 
         let apply_rem = PendingMutation::ApplyRemediation {
+            witness: prove_remediation_apply(&auth, "onixresearch/kiln:cand-42:cargo-test")
+                .unwrap_or_else(|_| unreachable!()),
             repository: "onixresearch/kiln".to_owned(),
             branch: "main".to_owned(),
             revision: "0123456789abcdef0123456789".to_owned(),
@@ -12742,8 +13282,13 @@ mod tests {
         assert!(rem_summary.contains("cargo-test"));
 
         let apply_scale = PendingMutation::ApplyComputeScale {
-            pool_id: "nix-builders".to_owned(),
-            provider: "micro_vm_pool".to_owned(),
+            witness: prove_compute_scale_apply(
+                &auth,
+                "nix-builders",
+                ComputeProviderKind::MicroVmPool,
+                false,
+            )
+            .unwrap_or_else(|_| unreachable!()),
             min_workers: 1,
             max_workers: 8,
             queue_depth: 6,
@@ -12794,10 +13339,17 @@ mod tests {
             })
         );
 
+        let auth = test_peer_admin_auth();
         let mutation = PendingMutation::ForceClearFinalizer {
-            attempt_id: "att-42".to_owned(),
-            key: "claim_released".to_owned(),
-            reason: "stale fence cleared".to_owned(),
+            witness: prove_finalizer_force_clear(
+                &auth,
+                "att-42",
+                "finalizer_stuck",
+                &["claim_released"],
+                "claim_released",
+                "stale fence cleared",
+            )
+            .unwrap_or_else(|_| unreachable!()),
         };
         let summary = mutation.summary();
         assert!(summary.contains("FORCE-CLEAR"));
@@ -14225,29 +14777,29 @@ mod tests {
         );
 
         // Mutation summaries.
+        let auth = test_peer_admin_auth();
         assert!(
             PendingMutation::MergeTrainPause {
-                pause: true,
+                witness: prove_merge_train_pause(&auth, "alice", false)
+                    .unwrap_or_else(|_| unreachable!()),
                 reason: Some("deploy window".to_owned()),
-                actor: Some("alice".to_owned()),
             }
             .summary()
             .contains("PAUSE")
         );
         assert!(
-            PendingMutation::MergeTrainPause {
-                pause: false,
-                reason: None,
-                actor: Some("alice".to_owned()),
+            PendingMutation::MergeTrainResume {
+                witness: prove_merge_train_resume(&auth, "alice", true)
+                    .unwrap_or_else(|_| unreachable!()),
             }
             .summary()
             .contains("RESUME")
         );
         assert!(
             PendingMutation::MergeTrainDequeue {
-                pr_number: 102,
+                witness: prove_merge_train_dequeue(&auth, "alice", 102)
+                    .unwrap_or_else(|_| unreachable!()),
                 reason: "flaky test".to_owned(),
-                actor: Some("alice".to_owned()),
                 cancels_in_flight: false,
                 active_batch_id: None,
             }
@@ -14255,9 +14807,9 @@ mod tests {
             .contains("PR #102")
         );
         let unwind_summary = PendingMutation::MergeTrainDequeue {
-            pr_number: 101,
+            witness: prove_merge_train_dequeue(&auth, "alice", 101)
+                .unwrap_or_else(|_| unreachable!()),
             reason: "bad migration".to_owned(),
-            actor: Some("alice".to_owned()),
             cancels_in_flight: true,
             active_batch_id: Some("mtb-9f12c0".to_owned()),
         }
@@ -14266,6 +14818,8 @@ mod tests {
         assert!(unwind_summary.contains("PR #101"));
         assert!(
             PendingMutation::MergeTrainFlush {
+                witness: prove_merge_train_flush(&auth, false, false, false, 2, true)
+                    .unwrap_or_else(|_| unreachable!()),
                 actor: Some("alice".to_owned()),
             }
             .summary()
@@ -14273,9 +14827,8 @@ mod tests {
         );
         assert!(
             PendingMutation::MergeTrainReorder {
-                pr_number: 102,
-                new_position: 1,
-                actor: Some("alice".to_owned()),
+                witness: prove_merge_train_reorder(&auth, "alice", 102, Some(2), 1, 3)
+                    .unwrap_or_else(|_| unreachable!()),
             }
             .summary()
             .contains("position #1")
@@ -14465,6 +15018,8 @@ mod tests {
         );
 
         // WorkAdmitForm positive + negative validation.
+        let auth = test_peer_admin_auth();
+        let projects = vec![test_kiln_project()];
         let valid_form = WorkAdmitForm {
             repository: "onixresearch/kiln".to_owned(),
             title: "new-task".to_owned(),
@@ -14474,36 +15029,39 @@ mod tests {
             interactive: true,
             budget_attempts: "3".to_owned(),
         };
-        assert_eq!(
-            validate_work_admit_form(&valid_form),
-            Ok(PendingMutation::AdmitWork {
-                repository: "onixresearch/kiln".to_owned(),
-                title: "new-task".to_owned(),
-                requested_outcome: "Implement feature X".to_owned(),
-                priority: 85,
-                permitted_paths: vec!["crates/kiln-fleet/src".to_owned(), "src/main.rs".to_owned(),],
+        let admitted = validate_work_admit_form(&auth, &projects, &valid_form)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(matches!(
+            admitted,
+            PendingMutation::AdmitWork {
+                ref witness,
+                ref permitted_paths,
                 interactive: true,
-                budget_attempts: 3,
-            })
-        );
+                ..
+            } if witness.as_inner().repository.as_str() == "onixresearch/kiln"
+                && witness.as_inner().title == "new-task"
+                && witness.as_inner().priority.get() == 85
+                && witness.as_inner().budget_attempts.get() == 3
+                && permitted_paths == &vec!["crates/kiln-fleet/src".to_owned(), "src/main.rs".to_owned()]
+        ));
 
         let bad_repo = WorkAdmitForm {
             repository: "noslash".to_owned(),
             ..valid_form.clone()
         };
-        assert!(validate_work_admit_form(&bad_repo).is_err());
+        assert!(validate_work_admit_form(&auth, &projects, &bad_repo).is_err());
 
         let bad_prio = WorkAdmitForm {
             priority: "256".to_owned(),
             ..valid_form.clone()
         };
-        assert!(validate_work_admit_form(&bad_prio).is_err());
+        assert!(validate_work_admit_form(&auth, &projects, &bad_prio).is_err());
 
         let bad_budget = WorkAdmitForm {
             budget_attempts: "0".to_owned(),
             ..valid_form
         };
-        assert!(validate_work_admit_form(&bad_budget).is_err());
+        assert!(validate_work_admit_form(&auth, &projects, &bad_budget).is_err());
     }
 
     #[test]
@@ -14561,24 +15119,29 @@ mod tests {
         assert_eq!(int_body, serde_json::json!({}));
 
         // PendingMutation summaries for all new work & window mutations.
+        let auth = test_peer_admin_auth();
         assert!(
             PendingMutation::AdmitWork {
-                repository: "onixresearch/kiln".to_owned(),
-                title: "fix-bug".to_owned(),
+                witness: prove_work_admit(&auth, "onixresearch/kiln", true, "fix-bug", 90, 3)
+                    .unwrap_or_else(|_| unreachable!()),
                 requested_outcome: "Resolve crash".to_owned(),
-                priority: 90,
                 permitted_paths: vec![],
                 interactive: true,
-                budget_attempts: 3,
             }
             .summary()
             .contains("ADMIT WORK")
         );
         assert!(
             PendingMutation::ReprioritizeWork {
-                work_id: valid_work_id.clone(),
+                witness: prove_work_reprioritize(
+                    &auth,
+                    &valid_work_id,
+                    "onixresearch/kiln",
+                    50,
+                    90,
+                )
+                .unwrap_or_else(|_| unreachable!()),
                 title: "t".to_owned(),
-                priority: 90,
                 expected_rv: None,
             }
             .summary()
@@ -14586,7 +15149,8 @@ mod tests {
         );
         assert!(
             PendingMutation::ResetWorkBudget {
-                work_id: valid_work_id.clone(),
+                witness: prove_work_budget_reset(&auth, &valid_work_id, "onixresearch/kiln", 3, 3)
+                    .unwrap_or_else(|_| unreachable!()),
                 title: "t".to_owned(),
                 add_attempts: 2,
             }
@@ -14595,7 +15159,8 @@ mod tests {
         );
         assert!(
             PendingMutation::PromoteWorkFleet {
-                work_id: valid_work_id.clone(),
+                witness: prove_work_promote_fleet(&auth, &valid_work_id, "onixresearch/kiln")
+                    .unwrap_or_else(|_| unreachable!()),
                 title: "t".to_owned(),
                 interactive: true,
             }
@@ -14604,7 +15169,8 @@ mod tests {
         );
         assert!(
             PendingMutation::CancelWork {
-                work_id: valid_work_id.clone(),
+                witness: prove_work_cancel(&auth, &valid_work_id, "onixresearch/kiln")
+                    .unwrap_or_else(|_| unreachable!()),
                 title: "t".to_owned(),
                 reason: "done".to_owned(),
             }
@@ -14613,17 +15179,32 @@ mod tests {
         );
         assert!(
             PendingMutation::SendWindowText {
-                machine: "aspen3".to_owned(),
-                pane_id: "t2p".to_owned(),
-                text: "ls".to_owned(),
+                witness: prove_pane_window_input(
+                    &auth,
+                    "aspen3",
+                    "t2p",
+                    None,
+                    1_000,
+                    PaneInputKind::SendText,
+                    Some("ls"),
+                )
+                .unwrap_or_else(|_| unreachable!()),
             }
             .summary()
             .contains("SEND TEXT")
         );
         assert!(
             PendingMutation::SendWindowKeys {
-                machine: "aspen3".to_owned(),
-                pane_id: "t2p".to_owned(),
+                witness: prove_pane_window_input(
+                    &auth,
+                    "aspen3",
+                    "t2p",
+                    None,
+                    1_000,
+                    PaneInputKind::SendKeys,
+                    Some("Escape"),
+                )
+                .unwrap_or_else(|_| unreachable!()),
                 keys: vec!["Escape".to_owned()],
             }
             .summary()
@@ -14631,8 +15212,16 @@ mod tests {
         );
         assert!(
             PendingMutation::InterruptWindow {
-                machine: "aspen3".to_owned(),
-                pane_id: "t2p".to_owned(),
+                witness: prove_pane_window_input(
+                    &auth,
+                    "aspen3",
+                    "t2p",
+                    None,
+                    1_000,
+                    PaneInputKind::Interrupt,
+                    None,
+                )
+                .unwrap_or_else(|_| unreachable!()),
             }
             .summary()
             .contains("INTERRUPT")
@@ -14851,12 +15440,18 @@ mod tests {
         assert_eq!(CockpitTab::Editor.next(), CockpitTab::Egglog);
         assert!(CockpitTab::parse("nonexistent").is_err());
 
-        let enroll_ok = validate_project_enroll_form(&ProjectEnrollForm {
-            repository: "onixresearch/kiln".to_owned(),
-            project: "kiln".to_owned(),
-            checkout: "/home/brittonr/git/OnixResearch/kiln".to_owned(),
-            dispatchable: true,
-        })
+        let auth = test_peer_admin_auth();
+        let projects = vec![test_kiln_project()];
+        let enroll_ok = validate_project_enroll_form(
+            &auth,
+            &ProjectEnrollForm {
+                repository: "onixresearch/kiln".to_owned(),
+                project: "kiln".to_owned(),
+                checkout: "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+                dispatchable: true,
+            },
+            None,
+        )
         .unwrap_or_else(|_| unreachable!());
         assert!(enroll_ok.summary().contains("ENROLL"));
 
@@ -14879,12 +15474,17 @@ mod tests {
             Some(true)
         );
 
-        let create_ok = validate_cairn_create_form(&CairnCreateForm {
-            repository: "onixresearch/kiln".to_owned(),
-            change_id: "add-cairn-ui".to_owned(),
-            request: "Build full Cairn management tab".to_owned(),
-            domain: "cockpit".to_owned(),
-        })
+        let create_ok = validate_cairn_create_form(
+            &auth,
+            &projects,
+            &[],
+            &CairnCreateForm {
+                repository: "onixresearch/kiln".to_owned(),
+                change_id: "add-cairn-ui".to_owned(),
+                request: "Build full Cairn management tab".to_owned(),
+                domain: "cockpit".to_owned(),
+            },
+        )
         .unwrap_or_else(|_| unreachable!());
         assert!(create_ok.summary().contains("CREATE Cairn"));
 
@@ -14943,12 +15543,16 @@ mod tests {
 
         // Negative validation cases fail closed.
         assert!(
-            validate_project_enroll_form(&ProjectEnrollForm {
-                repository: "invalid-no-slash".to_owned(),
-                project: "kiln".to_owned(),
-                checkout: String::new(),
-                dispatchable: false,
-            })
+            validate_project_enroll_form(
+                &auth,
+                &ProjectEnrollForm {
+                    repository: "invalid-no-slash".to_owned(),
+                    project: "kiln".to_owned(),
+                    checkout: String::new(),
+                    dispatchable: false,
+                },
+                None,
+            )
             .is_err()
         );
         assert!(
@@ -14959,21 +15563,31 @@ mod tests {
         );
         assert!(build_enroll_project_payload("a/b", "slug", None, "invalid").is_err());
         assert!(
-            validate_cairn_create_form(&CairnCreateForm {
-                repository: "onixresearch/kiln".to_owned(),
-                change_id: "Bad_CamelCase".to_owned(),
-                request: "desc".to_owned(),
-                domain: String::new(),
-            })
+            validate_cairn_create_form(
+                &auth,
+                &projects,
+                &[],
+                &CairnCreateForm {
+                    repository: "onixresearch/kiln".to_owned(),
+                    change_id: "Bad_CamelCase".to_owned(),
+                    request: "desc".to_owned(),
+                    domain: String::new(),
+                },
+            )
             .is_err()
         );
         assert!(
-            validate_cairn_create_form(&CairnCreateForm {
-                repository: "onixresearch/kiln".to_owned(),
-                change_id: "good-id".to_owned(),
-                request: "   ".to_owned(),
-                domain: String::new(),
-            })
+            validate_cairn_create_form(
+                &auth,
+                &projects,
+                &[],
+                &CairnCreateForm {
+                    repository: "onixresearch/kiln".to_owned(),
+                    change_id: "good-id".to_owned(),
+                    request: "   ".to_owned(),
+                    domain: String::new(),
+                },
+            )
             .is_err()
         );
         assert!(build_cairn_artifact_payload("a/b", "good-id", "spec", "# x").is_err());
@@ -15152,7 +15766,25 @@ mod tests {
         assert!(build_reprioritize_work_typed(&work_id, 0).is_err());
         assert!(build_reprioritize_work_typed(&work_id, 256).is_err());
         assert!(build_cairn_promote_request("a/b", "ok-id", 0, true, &[], 2).is_err());
-        assert!(validate_cairn_promote_inputs("a/b", "ok-id", "256", true, "", "2").is_err());
+        let auth = test_peer_admin_auth();
+        let projects = vec![test_kiln_project()];
+        assert!(
+            validate_cairn_promote_inputs(
+                &auth,
+                &projects,
+                "onixresearch/kiln",
+                "ok-id",
+                false,
+                true,
+                0,
+                2,
+                "256",
+                true,
+                "",
+                "2",
+            )
+            .is_err()
+        );
 
         // Out-of-range AttemptBudget (0, 11)
         assert!(build_admit_work_request("a/b", "t", "o", 50, &[], true, 0).is_err());
@@ -16105,6 +16737,8 @@ mod tests {
                 holder: "codex@aspen3".to_owned(),
                 fence: 10,
                 purpose: "edit".to_owned(),
+                expires_ms: Some(now + 1_200_000),
+                state: Some("open".to_owned()),
             },
             ClaimRow {
                 identity: "clm-2".to_owned(),
@@ -16112,6 +16746,8 @@ mod tests {
                 holder: "codex@aspen3".to_owned(),
                 fence: 11,
                 purpose: "edit".to_owned(),
+                expires_ms: Some(now + 1_200_000),
+                state: Some("open".to_owned()),
             },
         ];
         assert_eq!(
@@ -16598,10 +17234,16 @@ mod tests {
             serde_json::from_str::<HcConnectionRegisterRequest>(&encoded).ok(),
             Some(req.clone())
         );
+        let auth = test_peer_admin_auth();
+        let reg_witness = prove_hc_connection_register(&auth, "alice-local", "aspen3", &[], false)
+            .unwrap_or_else(|_| unreachable!());
         assert!(
-            PendingMutation::RegisterHcConnection { request: req }
-                .summary()
-                .contains("alice-local")
+            PendingMutation::RegisterHcConnection {
+                witness: reg_witness,
+                request: req,
+            }
+            .summary()
+            .contains("alice-local")
         );
 
         // Minimal form (label only) is also valid.
@@ -16641,8 +17283,11 @@ mod tests {
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(rem.id.as_str(), "alice-local");
         assert_eq!(rem.expected_rv, Some(88));
+        let rem_witness = prove_hc_connection_remove(&auth, "alice-local", true, "britton")
+            .unwrap_or_else(|_| unreachable!());
         assert!(
             PendingMutation::RemoveHcConnection {
+                witness: rem_witness,
                 request: rem,
                 label: "alice-local".to_owned(),
             }
@@ -17303,20 +17948,29 @@ mod tests {
             reviewed: true,
             touched_paths: "src/lib.rs, Cargo.lock".to_owned(),
         };
+        let auth = test_peer_admin_auth();
+        let mt = MergeTrainStatusView {
+            repository: Some("onixresearch/kiln".to_owned()),
+            target_branch: "dev".to_owned(),
+            ..MergeTrainStatusView::default()
+        };
         // Forbidden main branch rejected.
         assert!(
-            validate_merge_train_enqueue_form(&form, Some("alice".to_owned()), 10_000).is_err()
+            validate_merge_train_enqueue_form(&auth, Some(&mt), &form, Some("alice"), 10_000)
+                .is_err()
         );
         form.target_branch = "dev".to_owned();
-        let ok_mut = validate_merge_train_enqueue_form(&form, Some("alice".to_owned()), 10_000)
-            .unwrap_or_else(|_| unreachable!());
+        let ok_mut =
+            validate_merge_train_enqueue_form(&auth, Some(&mt), &form, Some("alice"), 10_000)
+                .unwrap_or_else(|_| unreachable!());
         assert!(matches!(
             ok_mut,
             PendingMutation::MergeTrainEnqueue {
-                pr_number: 412,
+                ref witness,
                 ref touched_paths,
                 ..
-            } if touched_paths == &vec!["src/lib.rs".to_owned(), "Cargo.lock".to_owned()]
+            } if witness.as_inner().pr_number == 412
+                && touched_paths == &vec!["src/lib.rs".to_owned(), "Cargo.lock".to_owned()]
         ));
     }
 
@@ -17769,9 +18423,20 @@ mod tests {
             claim_renew_minutes_for_scope("onixresearch/kiln system"),
             CLAIM_RENEW_MINUTES
         );
+        let auth = test_peer_admin_auth();
+        let valid_claim_id = "0123456789abcdef".repeat(4);
+        let renew_witness = prove_claim_renew(
+            &auth,
+            &valid_claim_id,
+            4,
+            true,
+            Some(10_000),
+            1_000,
+            Some("britton-desktop"),
+        )
+        .unwrap_or_else(|_| unreachable!());
         let summary = PendingMutation::RenewClaim {
-            identity: "abc123".to_owned(),
-            fence: 4,
+            witness: renew_witness,
             scope: "britton-desktop system".to_owned(),
         }
         .summary();
@@ -18242,5 +18907,120 @@ mod tests {
         );
         assert!(check_freshness(1_000, 1_000 + CONTROL_FRESHNESS_MS + 1).is_err());
         assert_eq!(check_freshness(5_000, 4_000), Ok(0));
+    }
+
+    #[test]
+    fn slurm_cairn_dag_launchable_count_excludes_completed_standalone_changes() {
+        let mk = |repo: &str,
+                  id: &str,
+                  archived: bool,
+                  done: u32,
+                  total: u32,
+                  deps: &[&str]|
+         -> CairnChangeSummaryView {
+            CairnChangeSummaryView {
+                repository: repo.to_owned(),
+                change_id: id.to_owned(),
+                stage: "ready".to_owned(),
+                archived,
+                has_proposal: true,
+                has_design: true,
+                has_tasks: total > 0,
+                task_done: done,
+                task_total: total,
+                depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+                summary: String::new(),
+                updated_ms: 0,
+            }
+        };
+
+        let changes = vec![
+            mk(
+                "onixcomputer/onix-core",
+                "done-standalone",
+                false,
+                60,
+                60,
+                &[],
+            ),
+            mk("onixcomputer/onix-core", "todo-base", false, 2, 5, &[]),
+            mk(
+                "onixcomputer/onix-core",
+                "done-with-todo-dep",
+                false,
+                4,
+                4,
+                &["todo-base"],
+            ),
+            mk("onixcomputer/onix-core", "empty-tasks", false, 0, 0, &[]),
+            mk("onixcomputer/onix-core", "archived-todo", true, 0, 3, &[]),
+            mk("onixresearch/all-done", "only-done", false, 3, 3, &[]),
+        ];
+
+        // Completed standalone change is NOT launchable and excluded from candidates.
+        assert!(changes.first().is_some_and(cairn_change_tasks_complete));
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(
+                &changes,
+                "onixcomputer/onix-core",
+                Some("done-standalone"),
+            ),
+            0
+        );
+
+        // Completed change depending on an incomplete active ancestor IS launchable (1 node).
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(
+                &changes,
+                "onixcomputer/onix-core",
+                Some("done-with-todo-dep"),
+            ),
+            1
+        );
+
+        // Incomplete and zero-task active changes are launchable; archived/missing are 0.
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(&changes, "onixcomputer/onix-core", Some("todo-base"),),
+            1
+        );
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(
+                &changes,
+                "onixcomputer/onix-core",
+                Some("empty-tasks"),
+            ),
+            1
+        );
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(
+                &changes,
+                "onixcomputer/onix-core",
+                Some("archived-todo"),
+            ),
+            0
+        );
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(&changes, "onixcomputer/onix-core", Some("missing")),
+            0
+        );
+
+        // Full-repo counts & candidate roots.
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(&changes, "onixcomputer/onix-core", None),
+            2
+        );
+        assert_eq!(
+            slurm_cairn_dag_launchable_count(&changes, "onixresearch/all-done", None),
+            0
+        );
+        assert_eq!(
+            slurm_cairn_dag_candidate_changes(&changes, "onixcomputer/onix-core"),
+            vec![
+                "done-with-todo-dep".to_owned(),
+                "empty-tasks".to_owned(),
+                "todo-base".to_owned(),
+            ]
+        );
+        assert!(slurm_cairn_dag_candidate_changes(&changes, "onixresearch/all-done").is_empty());
     }
 }

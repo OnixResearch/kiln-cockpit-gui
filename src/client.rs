@@ -8,10 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kiln_fleet_core::wire_types::{
     CallerWhoamiDto, FairnessStatusDto, HcConnectionProfileDto, HcConnectionRegisterRequest,
     HcConnectionRemoveRequest, HcConnectionsListResponse, PaneControlStateDto, PresenceEntryDto,
-    PresenceHeartbeatRequest, ProjectsSyncCairnsRequest, ProjectsSyncCairnsResponse,
-    RenewSessionRequest, RenewSessionResponse, SlurmCairnDagLaunchRequest,
-    SlurmCairnDagLaunchResponse, SlurmCancelRequest, SlurmClusterStatusDto, SlurmJobSummaryDto,
-    SlurmSubmitRequest,
+    PresenceHeartbeatRequest, ProjectsSyncCairnsResponse, RenewSessionResponse,
+    SlurmCairnDagLaunchRequest, SlurmCairnDagLaunchResponse, SlurmClusterStatusDto,
+    SlurmJobSummaryDto, SlurmSubmitRequest,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -22,30 +21,36 @@ use crate::core::{
     DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL,
     DEFAULT_STREAM_HISTORY_LINES, EtagCache, FetchOutcome, HC_ALL_CONNECTION_ID, HerdrPaneMeta,
     LivePolicyView, MergeTrainStatusView, PaneRow, PendingMutation, PrApprovalView,
-    ProjectRecordView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch, WorkItemMeta,
-    WorkQueueSummary, WorkRow, WorkloadIdentityView, abbreviate_id, api_prefix,
-    build_admit_work_request, build_attempt_interrupt_request, build_attempt_prompt_request,
-    build_cairn_archive_request, build_cairn_artifact_request_cas, build_cairn_create_request,
-    build_cairn_depend_request, build_cairn_detail_subpath, build_cairn_promote_request,
-    build_cairn_validate_request, build_cancel_work_typed, build_compute_scale_payload,
-    build_decide_pr_approval_request, build_drain_machine_request,
-    build_enroll_project_request_cas, build_force_clear_request, build_machine_windows_subpath,
-    build_merge_train_dequeue_request, build_merge_train_enqueue_payload,
-    build_merge_train_flush_request, build_merge_train_pause_request,
-    build_merge_train_reorder_payload, build_merge_train_resume_request,
-    build_pane_capture_ansi_subpath_for_connection, build_pane_capture_subpath_for_connection,
-    build_pane_control_acquire_request, build_pane_control_release_request,
-    build_pane_control_subpath, build_pane_stream_subpath_for_connection,
-    build_pause_machine_request, build_promote_work_fleet_typed, build_release_claim_request,
-    build_reload_config_payload, build_remediate_apply_payload, build_remove_project_request_cas,
-    build_renew_claim_request, build_renew_session_request, build_reprioritize_work_typed_cas,
-    build_reset_work_budget_typed, build_resume_machine_request, build_revoke_token_request,
-    build_slurm_cancel_request, build_slurm_job_detail_subpath,
+    ProjectRecordView, ReconcilePlanSummary, RemediationPreview, VerifiedEgglogRemoteProof,
+    VerifiedFinalizerForceClear, VerifiedHcConnectionRegister, VerifiedHcConnectionRemove,
+    VerifiedMachinePause, VerifiedMachineResume, VerifiedMergeTrainEnqueue,
+    VerifiedMergeTrainFlush, VerifiedMergeTrainReorder, VerifiedPaneControlAcquire,
+    VerifiedPaneControlRelease, VerifiedProjectsSyncCairns, VerifiedSessionRenew,
+    VerifiedSlurmCairnDagLaunch, VerifiedSlurmCairnDagPlan, VerifiedSlurmCancel,
+    VerifiedSlurmSubmit, WatchPollBatch, WorkItemMeta, WorkQueueSummary, WorkRow,
+    WorkloadIdentityView, abbreviate_id, api_prefix, build_admit_work_request,
+    build_attempt_interrupt_request, build_attempt_prompt_request, build_cairn_archive_request,
+    build_cairn_artifact_request_cas, build_cairn_create_request, build_cairn_depend_request,
+    build_cairn_detail_subpath, build_cairn_promote_request, build_cairn_validate_request,
+    build_cancel_work_typed, build_compute_scale_payload, build_decide_pr_approval_request,
+    build_drain_machine_request, build_enroll_project_request_cas, build_force_clear_request,
+    build_machine_windows_subpath, build_merge_train_dequeue_request,
+    build_merge_train_enqueue_payload, build_merge_train_flush_request,
+    build_merge_train_pause_request, build_merge_train_reorder_payload,
+    build_merge_train_resume_request, build_pane_capture_ansi_subpath_for_connection,
+    build_pane_capture_subpath_for_connection, build_pane_control_acquire_request,
+    build_pane_control_release_request, build_pane_control_subpath,
+    build_pane_stream_subpath_for_connection, build_pause_machine_request,
+    build_projects_sync_cairns_request, build_promote_work_fleet_typed,
+    build_release_claim_request, build_reload_config_payload, build_remediate_apply_payload,
+    build_remove_project_request_cas, build_renew_claim_request, build_renew_session_request,
+    build_reprioritize_work_typed_cas, build_reset_work_budget_typed, build_resume_machine_request,
+    build_revoke_token_request, build_slurm_cancel_request, build_slurm_job_detail_subpath,
     build_window_interrupt_request_for_connection, build_window_keys_typed_for_connection,
     build_window_send_typed_for_connection, build_windows_list_subpath,
-    check_claim_mutation_outcome, classify_conflict_response, enrich_work_meta_with_fallbacks,
-    extract_origin, format_http_status_error, format_renew_claim_notice,
-    format_renew_session_notice, format_slurm_cairn_dag_launch_notice,
+    check_claim_mutation_outcome, classify_conflict_response, compute_provider_wire_str,
+    enrich_work_meta_with_fallbacks, extract_origin, format_http_status_error,
+    format_renew_claim_notice, format_renew_session_notice, format_slurm_cairn_dag_launch_notice,
     format_transport_error_message, normalize_base_url, pane_meta_key, parse_approvals_json,
     parse_attempts_json, parse_autoscale_decision_json, parse_bulk_windows_json,
     parse_cairn_changes_json, parse_cairn_detail_json, parse_cairn_validation_json,
@@ -420,9 +425,10 @@ fn fetch_hc_connections_global(base_url: &str) -> Option<FetchOutcome<HcConnecti
 }
 
 /// Register a dynamic per-user `hc` connection via `POST {prefix}/hc/connections/register`,
-/// preserving HTTP `409 Conflict` as [`MutationError::Conflict`].
+/// requiring a sealed [`VerifiedHcConnectionRegister`] witness.
 pub fn register_hc_connection(
     base_url: &str,
+    _witness: &VerifiedHcConnectionRegister,
     request: &HcConnectionRegisterRequest,
 ) -> Result<HcConnectionProfileDto, MutationError> {
     let url = endpoint_url(base_url, "/hc/connections/register");
@@ -433,14 +439,18 @@ pub fn register_hc_connection(
 }
 
 /// Remove a dynamic per-user `hc` connection via `POST {prefix}/hc/connections/remove`,
-/// preserving HTTP `409 Conflict` as [`MutationError::Conflict`].
+/// requiring a sealed [`VerifiedHcConnectionRemove`] witness.
 pub fn remove_hc_connection(
     base_url: &str,
+    witness: &VerifiedHcConnectionRemove,
     request: &HcConnectionRemoveRequest,
 ) -> Result<String, MutationError> {
     let url = endpoint_url(base_url, "/hc/connections/remove");
     post_json(agent(), base_url, &url, request)?;
-    Ok(format!("Removed hc connection '{}'.", request.id))
+    Ok(format!(
+        "Removed hc connection '{}'.",
+        witness.as_inner().connection_id
+    ))
 }
 
 /// Decoded fleet terminal windows batch (`panes`, `pane_meta`).
@@ -591,42 +601,50 @@ pub fn fetch_pane_control(
         .ok_or_else(|| format!("decode {url}: unexpected pane control payload"))
 }
 
-/// Acquire (or admin force-takeover) floor control for `(machine, pane_id)`.
+/// Acquire (or admin force-takeover) floor control for a verified `(machine, pane_id)`.
 pub fn acquire_pane_control(
     base_url: &str,
-    machine: &str,
-    pane_id: &str,
+    witness: &VerifiedPaneControlAcquire,
     ttl_ms: Option<u64>,
-    force: bool,
 ) -> Result<PaneControlStateDto, MutationError> {
-    let (subpath, req) = build_pane_control_acquire_request(machine, pane_id, ttl_ms, force)?;
+    let p = witness.as_inner();
+    let (subpath, req) = build_pane_control_acquire_request(
+        p.machine.as_str(),
+        p.pane_id.as_str(),
+        ttl_ms,
+        p.force,
+    )?;
     let url = endpoint_url(base_url, &subpath);
     let val = post_json_value(agent(), base_url, &url, &req)?;
     parse_pane_control_state_json(&val)
         .ok_or_else(|| MutationError::Message(format!("decode {url}: unexpected pane control")))
 }
 
-/// Release floor control for `(machine, pane_id)`.
+/// Release floor control for a verified `(machine, pane_id)`.
 pub fn release_pane_control(
     base_url: &str,
-    machine: &str,
-    pane_id: &str,
+    witness: &VerifiedPaneControlRelease,
     force: bool,
 ) -> Result<PaneControlStateDto, MutationError> {
-    let (subpath, req) = build_pane_control_release_request(machine, pane_id, force)?;
+    let p = witness.as_inner();
+    let (subpath, req) =
+        build_pane_control_release_request(p.machine.as_str(), p.pane_id.as_str(), force)?;
     let url = endpoint_url(base_url, &subpath);
     let val = post_json_value(agent(), base_url, &url, &req)?;
     parse_pane_control_state_json(&val)
         .ok_or_else(|| MutationError::Message(format!("decode {url}: unexpected pane control")))
 }
 
-/// Batch-renew all live claims held by a session via `POST {prefix}/claims/renew-session`.
+/// Batch-renew all live claims held by a verified session via `POST {prefix}/claims/renew-session`.
 pub fn renew_session_claims(
     base_url: &str,
-    request: &RenewSessionRequest,
+    witness: &VerifiedSessionRenew,
+    tool: Option<&str>,
+    lease_minutes: Option<u64>,
 ) -> Result<RenewSessionResponse, MutationError> {
+    let req = build_renew_session_request(&witness.as_inner().session, tool, lease_minutes)?;
     let url = endpoint_url(base_url, "/claims/renew-session");
-    let val = post_json_value(agent(), base_url, &url, request)?;
+    let val = post_json_value(agent(), base_url, &url, &req)?;
     parse_renew_session_response_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected renew-session payload"))
     })
@@ -710,51 +728,112 @@ pub fn fetch_slurm_job_detail(
     }
 }
 
-/// Submit a bounded Slurm batch job via `POST {prefix}/slurm/submit` (handling `409 Conflict`
-/// as [`MutationError::Conflict`]).
+/// Submit a bounded Slurm batch job via `POST {prefix}/slurm/submit` using a sealed
+/// [`VerifiedSlurmSubmit`] witness.
 pub fn submit_slurm_job(
     base_url: &str,
-    request: &SlurmSubmitRequest,
+    witness: &VerifiedSlurmSubmit,
+    expected_rv: Option<u64>,
 ) -> Result<SlurmJobSummaryDto, MutationError> {
+    let p = witness.as_inner();
+    let request = SlurmSubmitRequest {
+        partition: p.partition.clone(),
+        cpus: p.cpus,
+        memory_mb: p.memory_mb,
+        gpus: p.gpus,
+        time_limit_minutes: p.time_limit_minutes,
+        command: p.command.clone(),
+        work_id: None,
+        tenant: None,
+        job_label: p.job_label.clone(),
+        expected_rv,
+        depends_on_job_ids: Vec::new(),
+        working_dir: None,
+        repository: None,
+        change_id: None,
+    };
     let url = endpoint_url(base_url, "/slurm/submit");
-    let val = post_json_value(agent(), base_url, &url, request)?;
+    let val = post_json_value(agent(), base_url, &url, &request)?;
     parse_slurm_job_summary_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected slurm job payload"))
     })
 }
 
-/// Cancel a Slurm batch job via `POST {prefix}/slurm/jobs/{id}/cancel`.
+/// Cancel a non-terminal Slurm batch job via `POST {prefix}/slurm/jobs/{id}/cancel` using a sealed
+/// [`VerifiedSlurmCancel`] witness.
 pub fn cancel_slurm_job(
     base_url: &str,
-    id: &str,
-    request: &SlurmCancelRequest,
+    witness: &VerifiedSlurmCancel,
+    reason: Option<&str>,
 ) -> Result<String, MutationError> {
-    let (subpath, validated_req) = build_slurm_cancel_request(id, request.reason.as_deref())?;
+    let id = witness.as_inner().job_id.as_str();
+    let (subpath, validated_req) = build_slurm_cancel_request(id, reason)?;
     let url = endpoint_url(base_url, &subpath);
     post_json(agent(), base_url, &url, &validated_req)?;
     Ok(format!("Cancelled Slurm job {}.", abbreviate_id(id, 12)))
 }
 
-/// Auto-import Cairn changes across enrolled projects via `POST {prefix}/projects/sync-cairns`.
+/// Auto-import Cairn changes across enrolled projects via `POST {prefix}/projects/sync-cairns`
+/// using a sealed [`VerifiedProjectsSyncCairns`] witness.
 pub fn sync_project_cairns(
     base_url: &str,
-    request: &ProjectsSyncCairnsRequest,
+    witness: &VerifiedProjectsSyncCairns,
+    include_incomplete: bool,
 ) -> Result<ProjectsSyncCairnsResponse, MutationError> {
+    let request = build_projects_sync_cairns_request(
+        witness.as_inner().repository.as_ref().map(|r| r.as_str()),
+        include_incomplete,
+    )?;
     let url = endpoint_url(base_url, "/projects/sync-cairns");
-    let val = post_json_value(agent(), base_url, &url, request)?;
+    let val = post_json_value(agent(), base_url, &url, &request)?;
     parse_projects_sync_cairns_response_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected sync-cairns payload"))
     })
 }
 
-/// Preview (dry-run) or launch a Slurm coding-agent Cairn DAG wave via
-/// `POST {prefix}/slurm/cairn-dag/launch`.
+/// Preview (dry-run) a Slurm coding-agent Cairn DAG wave via `POST {prefix}/slurm/cairn-dag/launch`
+/// using a sealed [`VerifiedSlurmCairnDagPlan`] witness.
+pub fn plan_slurm_cairn_dag(
+    base_url: &str,
+    witness: &VerifiedSlurmCairnDagPlan,
+) -> Result<SlurmCairnDagLaunchResponse, MutationError> {
+    let p = witness.as_inner();
+    let request = SlurmCairnDagLaunchRequest {
+        repository: p.repository.as_str().to_owned(),
+        root_change_id: p.root_change_id.as_ref().map(|c| c.as_str().to_owned()),
+        agent_kind: Some(p.agent_kind.to_owned()),
+        partition: p.partition.clone(),
+        cpus: p.cpus,
+        memory_mb: p.memory_mb,
+        time_limit_minutes: p.time_limit_minutes,
+        dry_run: true,
+    };
+    let url = endpoint_url(base_url, "/slurm/cairn-dag/launch");
+    let val = post_json_value(agent(), base_url, &url, &request)?;
+    parse_slurm_cairn_dag_launch_response_json(&val).ok_or_else(|| {
+        MutationError::Message(format!("decode {url}: unexpected slurm cairn-dag payload"))
+    })
+}
+
+/// Launch a live (`dry_run: false`) Slurm coding-agent Cairn DAG wave via
+/// `POST {prefix}/slurm/cairn-dag/launch` using a sealed [`VerifiedSlurmCairnDagLaunch`] witness.
 pub fn launch_slurm_cairn_dag(
     base_url: &str,
-    request: &SlurmCairnDagLaunchRequest,
+    witness: &VerifiedSlurmCairnDagLaunch,
 ) -> Result<SlurmCairnDagLaunchResponse, MutationError> {
+    let p = witness.as_inner();
+    let request = SlurmCairnDagLaunchRequest {
+        repository: p.repository.as_str().to_owned(),
+        root_change_id: p.root_change_id.as_ref().map(|c| c.as_str().to_owned()),
+        agent_kind: Some(p.agent_kind.to_owned()),
+        partition: Some(p.partition.clone()),
+        cpus: p.cpus,
+        memory_mb: p.memory_mb,
+        time_limit_minutes: p.time_limit_minutes,
+        dry_run: false,
+    };
     let url = endpoint_url(base_url, "/slurm/cairn-dag/launch");
-    let val = post_json_value(agent(), base_url, &url, request)?;
+    let val = post_json_value(agent(), base_url, &url, &request)?;
     parse_slurm_cairn_dag_launch_response_json(&val).ok_or_else(|| {
         MutationError::Message(format!("decode {url}: unexpected slurm cairn-dag payload"))
     })
@@ -1396,88 +1475,98 @@ pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
     Err("SSE frame cap exceeded".to_owned())
 }
 
-pub fn pause_machine(base_url: &str, machine: &str, reason: &str) -> Result<String, MutationError> {
+pub fn pause_machine(
+    base_url: &str,
+    witness: &VerifiedMachinePause,
+    reason: &str,
+) -> Result<String, MutationError> {
+    let machine = witness.as_inner().machine.as_str();
     let (subpath, payload) = build_pause_machine_request(machine, reason)?;
     let url = endpoint_url(base_url, &subpath);
     post_json(agent(), base_url, &url, &payload)?;
-    Ok(format!("Paused host {}.", machine.trim()))
+    Ok(format!("Paused host {machine}."))
 }
 
-pub fn resume_machine(base_url: &str, machine: &str) -> Result<String, MutationError> {
+pub fn resume_machine(
+    base_url: &str,
+    witness: &VerifiedMachineResume,
+) -> Result<String, MutationError> {
+    let machine = witness.as_inner().machine.as_str();
     let (subpath, payload) = build_resume_machine_request(machine)?;
     let url = endpoint_url(base_url, &subpath);
     post_json(agent(), base_url, &url, &payload)?;
-    Ok(format!("Resumed host {}.", machine.trim()))
+    Ok(format!("Resumed host {machine}."))
 }
 
 pub fn force_clear_finalizer(
     base_url: &str,
-    attempt_id: &str,
-    key: &str,
-    reason: &str,
+    witness: &VerifiedFinalizerForceClear,
 ) -> Result<String, MutationError> {
-    let (subpath, payload) = build_force_clear_request(attempt_id, key, reason)?;
+    let p = witness.as_inner();
+    let key = crate::core::finalizer_key_wire_str(p.key);
+    let (subpath, payload) = build_force_clear_request(&p.attempt_id, key, &p.reason)?;
     let url = endpoint_url(base_url, &subpath);
     post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
-        "Force-cleared finalizer '{key}' on attempt {attempt_id}."
+        "Force-cleared finalizer '{key}' on attempt {}.",
+        p.attempt_id
     ))
 }
 
-/// Trigger `POST /v1/merge-train/flush` to force-plan the next speculative batch.
-pub fn flush_merge_train(base_url: &str, actor: Option<&str>) -> Result<String, MutationError> {
+/// Trigger `POST /v1/merge-train/flush` using a sealed [`VerifiedMergeTrainFlush`] witness.
+pub fn flush_merge_train(
+    base_url: &str,
+    _witness: &VerifiedMergeTrainFlush,
+    actor: Option<&str>,
+) -> Result<String, MutationError> {
     let req = build_merge_train_flush_request(actor);
     let url = endpoint_url(base_url, "/merge-train/flush");
     post_json(agent(), base_url, &url, &req)?;
     Ok("Flushed merge train batch.".to_owned())
 }
 
-/// Trigger `POST /v1/merge-train/reorder` to move a queued PR to 1-based `new_position`.
+/// Trigger `POST /v1/merge-train/reorder` using a sealed [`VerifiedMergeTrainReorder`] witness.
 pub fn reorder_merge_train(
     base_url: &str,
-    pr_number: u64,
-    new_position: usize,
-    actor: Option<&str>,
+    witness: &VerifiedMergeTrainReorder,
 ) -> Result<String, MutationError> {
-    let payload = build_merge_train_reorder_payload(pr_number, new_position, actor)?;
+    let p = witness.as_inner();
+    let payload = build_merge_train_reorder_payload(p.pr_number, p.new_position, Some(&p.actor))?;
     let url = endpoint_url(base_url, "/merge-train/reorder");
     post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
-        "Moved PR #{pr_number} to merge queue position #{new_position}."
+        "Moved PR #{} to merge queue position #{}.",
+        p.pr_number, p.new_position
     ))
 }
 
-/// Trigger `POST /v1/merge-train/enqueue` to admit a PR onto the merge train.
-#[allow(clippy::too_many_arguments)]
+/// Trigger `POST /v1/merge-train/enqueue` using a sealed [`VerifiedMergeTrainEnqueue`] witness.
 pub fn enqueue_merge_train(
     base_url: &str,
-    pr_number: u64,
-    repository: &str,
-    target_branch: &str,
-    head_sha: &str,
+    witness: &VerifiedMergeTrainEnqueue,
     change_id: Option<&str>,
     author: &str,
-    reviewed: bool,
     last_green_ms: Option<u64>,
     touched_paths: &[String],
-    actor: Option<&str>,
 ) -> Result<String, MutationError> {
+    let p = witness.as_inner();
     let payload = build_merge_train_enqueue_payload(
-        pr_number,
-        repository,
-        target_branch,
-        head_sha,
+        p.pr_number,
+        p.repository.as_str(),
+        &p.target_branch,
+        &p.head_sha,
         change_id,
         author,
-        reviewed,
+        true,
         last_green_ms,
         touched_paths,
-        actor,
+        Some(&p.actor),
     )?;
     let url = endpoint_url(base_url, "/merge-train/enqueue");
     post_json(agent(), base_url, &url, &payload)?;
     Ok(format!(
-        "Enqueued PR #{pr_number} ({repository} -> {target_branch}) onto merge train."
+        "Enqueued PR #{} ({} -> {}) onto merge train.",
+        p.pr_number, p.repository, p.target_branch
     ))
 }
 
@@ -1515,122 +1604,107 @@ pub fn execute_mutation_for_connection(
     let client = agent();
     let prefix = api_prefix(base);
     let (subpath, payload, label) = match mutation {
-        PendingMutation::DrainMachine { machine, draining } => {
-            let (path, body) = build_drain_machine_request(machine, *draining)?;
+        PendingMutation::DrainMachine { witness } => {
+            let p = witness.as_inner();
+            let (path, body) = build_drain_machine_request(p.machine.as_str(), p.draining)?;
             (
                 path,
                 body,
-                if *draining {
-                    format!("Drained host {}.", machine.trim())
+                if p.draining {
+                    format!("Drained host {}.", p.machine)
                 } else {
-                    format!("Undrained host {}.", machine.trim())
+                    format!("Undrained host {}.", p.machine)
                 },
             )
         }
-        PendingMutation::PauseMachine {
-            machine,
-            pause,
-            reason,
-        } => {
-            let msg = if *pause {
-                pause_machine(base, machine, reason)?
-            } else {
-                resume_machine(base, machine)?
-            };
+        PendingMutation::PauseMachine { witness, reason } => {
+            let msg = pause_machine(base, witness, reason)?;
             return Ok(MutationOutcome::text(msg));
         }
-        PendingMutation::DispatchPause { pause } => (
-            if *pause {
-                "/dispatch/pause".to_owned()
-            } else {
-                "/dispatch/resume".to_owned()
-            },
-            serde_json::json!({ "reason": "kiln-cockpit-gui operator action" }),
-            if *pause {
-                "Fleet dispatch paused.".to_owned()
-            } else {
-                "Fleet dispatch resumed.".to_owned()
-            },
-        ),
-        PendingMutation::RenewClaim {
-            identity,
-            fence,
-            scope,
-        } => {
-            let (path, body, renew_minutes) = build_renew_claim_request(identity, *fence, scope)?;
+        PendingMutation::ResumeMachine { witness } => {
+            let msg = resume_machine(base, witness)?;
+            return Ok(MutationOutcome::text(msg));
+        }
+        PendingMutation::DispatchPause { witness } => {
+            let pause = witness.as_inner().pause;
+            (
+                if pause {
+                    "/dispatch/pause".to_owned()
+                } else {
+                    "/dispatch/resume".to_owned()
+                },
+                serde_json::json!({ "reason": "kiln-cockpit-gui operator action" }),
+                if pause {
+                    "Fleet dispatch paused.".to_owned()
+                } else {
+                    "Fleet dispatch resumed.".to_owned()
+                },
+            )
+        }
+        PendingMutation::RenewClaim { witness, scope } => {
+            let p = witness.as_inner();
+            let (path, body, renew_minutes) =
+                build_renew_claim_request(p.identity.as_str(), p.fence, scope)?;
             let url = format!("{base}{prefix}{path}");
             let val = post_json_value(client, base, &url, &body)?;
             check_claim_mutation_outcome("renewed", &val)?;
             let bumped = parse_renew_claim_bumped_fence(&val);
             return Ok(MutationOutcome::text(format_renew_claim_notice(
                 scope,
-                *fence,
+                p.fence,
                 bumped,
                 renew_minutes,
             )));
         }
-        PendingMutation::ReleaseClaim {
-            identity,
-            fence,
-            scope,
-        } => {
-            let (path, body) = build_release_claim_request(identity, *fence)?;
+        PendingMutation::ReleaseClaim { witness, scope } => {
+            let p = witness.as_inner();
+            let (path, body) = build_release_claim_request(p.identity.as_str(), p.fence)?;
             let url = format!("{base}{prefix}{path}");
             let val = post_json_value(client, base, &url, &body)?;
             check_claim_mutation_outcome("released", &val)?;
             return Ok(MutationOutcome::text(format!("Released claim {scope}.")));
         }
-        PendingMutation::ForceClearFinalizer {
-            attempt_id,
-            key,
-            reason,
-        } => {
-            let msg = force_clear_finalizer(base, attempt_id, key, reason)?;
+        PendingMutation::ForceClearFinalizer { witness } => {
+            let msg = force_clear_finalizer(base, witness)?;
             return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::PromptAttempt {
-            attempt_id,
+            witness,
             agent_name,
-            message,
         } => {
-            let (path, prompt_body) = build_attempt_prompt_request(attempt_id, message)?;
+            let p = witness.as_inner();
+            let (path, prompt_body) = build_attempt_prompt_request(&p.attempt_id, &p.text)?;
             (path, prompt_body, format!("Sent prompt to {agent_name}."))
         }
         PendingMutation::InterruptAttempt {
-            attempt_id,
+            witness,
             agent_name,
         } => {
-            let (path, body) = build_attempt_interrupt_request(attempt_id)?;
+            let (path, body) = build_attempt_interrupt_request(&witness.as_inner().attempt_id)?;
             (path, body, format!("Interrupted agent {agent_name}."))
         }
-        PendingMutation::RevokeToken { token_id } => {
+        PendingMutation::RevokeToken { witness } => {
+            let token_id = &witness.as_inner().token_id;
             let (path, body) = build_revoke_token_request(token_id)?;
-            (
-                path,
-                body,
-                format!("Revoked API token {}.", token_id.trim()),
-            )
+            (path, body, format!("Revoked API token {token_id}."))
         }
-        PendingMutation::DecidePrApproval {
-            approval_id,
-            expected_candidate_id,
-            approve,
-            reason,
-        } => {
+        PendingMutation::DecidePrApproval { witness } => {
+            let p = witness.as_inner();
             let (path, body) = build_decide_pr_approval_request(
-                approval_id,
-                expected_candidate_id,
-                *approve,
-                reason.as_deref(),
+                &p.approval_id,
+                &p.candidate_id,
+                p.approve,
+                p.reason.as_deref(),
             )?;
-            let label = if *approve {
-                format!("Approved PR gate {}.", approval_id.trim())
+            let label = if p.approve {
+                format!("Approved PR gate {}.", p.approval_id)
             } else {
-                format!("Rejected PR gate {}.", approval_id.trim())
+                format!("Rejected PR gate {}.", p.approval_id)
             };
             (path, body, label)
         }
         PendingMutation::ReloadConfig {
+            witness: _,
             machine_slot,
             autonomous_reconcile,
             auto_remediate,
@@ -1661,6 +1735,7 @@ pub fn execute_mutation_for_connection(
             });
         }
         PendingMutation::ApplyRemediation {
+            witness: _,
             repository,
             branch,
             revision,
@@ -1699,8 +1774,7 @@ pub fn execute_mutation_for_connection(
             return Ok(MutationOutcome::text(message));
         }
         PendingMutation::ApplyComputeScale {
-            pool_id,
-            provider,
+            witness,
             min_workers,
             max_workers,
             queue_depth,
@@ -1708,8 +1782,10 @@ pub fn execute_mutation_for_connection(
             idle_workers,
             pressure_permille,
         } => {
+            let p = witness.as_inner();
+            let provider = compute_provider_wire_str(p.provider);
             let input = ComputeScaleInput {
-                pool_id,
+                pool_id: &p.pool_id,
                 provider,
                 min_workers: *min_workers,
                 max_workers: *max_workers,
@@ -1750,7 +1826,8 @@ pub fn execute_mutation_for_connection(
                     dec.action, dec.pool_id, dec.reason
                 ),
                 None => format!(
-                    "Compute scale apply complete on {pool_id} (applied={applied}, +{provisioned}/-{retired})."
+                    "Compute scale apply complete on {} (applied={applied}, +{provisioned}/-{retired}).",
+                    p.pool_id
                 ),
             };
             return Ok(MutationOutcome {
@@ -1758,126 +1835,115 @@ pub fn execute_mutation_for_connection(
                 ..MutationOutcome::text(message)
             });
         }
-        PendingMutation::MergeTrainPause {
-            pause,
-            reason,
-            actor,
-        } => {
-            if *pause {
-                let effective_reason = reason
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or(Some("paused from kiln-cockpit-gui"));
-                let req = build_merge_train_pause_request(actor.as_deref(), effective_reason);
-                let url = format!("{base}{prefix}/merge-train/pause");
-                post_json(client, base, &url, &req)?;
-                return Ok(MutationOutcome::text("Merge train paused.".to_owned()));
-            }
-            let req = build_merge_train_resume_request(actor.as_deref());
+        PendingMutation::MergeTrainPause { witness, reason } => {
+            let effective_reason = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(Some("paused from kiln-cockpit-gui"));
+            let req =
+                build_merge_train_pause_request(Some(&witness.as_inner().actor), effective_reason);
+            let url = format!("{base}{prefix}/merge-train/pause");
+            post_json(client, base, &url, &req)?;
+            return Ok(MutationOutcome::text("Merge train paused.".to_owned()));
+        }
+        PendingMutation::MergeTrainResume { witness } => {
+            let req = build_merge_train_resume_request(Some(&witness.as_inner().actor));
             let url = format!("{base}{prefix}/merge-train/resume");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text("Merge train resumed.".to_owned()));
         }
         PendingMutation::MergeTrainDequeue {
-            pr_number,
-            reason,
-            actor,
-            ..
+            witness, reason, ..
         } => {
+            let p = witness.as_inner();
             let req = build_merge_train_dequeue_request(
-                *pr_number,
-                actor.as_deref(),
+                p.pr_number,
+                Some(&p.actor),
                 Some(reason.as_str()),
             );
             let url = format!("{base}{prefix}/merge-train/dequeue");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Dequeued PR #{pr_number} from merge train."
+                "Dequeued PR #{} from merge train.",
+                p.pr_number
             )));
         }
-        PendingMutation::MergeTrainFlush { actor } => {
-            let msg = flush_merge_train(base, actor.as_deref())?;
+        PendingMutation::MergeTrainFlush { witness, actor } => {
+            let msg = flush_merge_train(base, witness, actor.as_deref())?;
             return Ok(MutationOutcome::text(msg));
         }
-        PendingMutation::MergeTrainReorder {
-            pr_number,
-            new_position,
-            actor,
-        } => {
-            let msg = reorder_merge_train(base, *pr_number, *new_position, actor.as_deref())?;
+        PendingMutation::MergeTrainReorder { witness } => {
+            let msg = reorder_merge_train(base, witness)?;
             return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::MergeTrainEnqueue {
-            pr_number,
-            repository,
-            target_branch,
-            head_sha,
+            witness,
             change_id,
             author,
-            reviewed,
             last_green_ms,
             touched_paths,
-            actor,
         } => {
             let msg = enqueue_merge_train(
                 base,
-                *pr_number,
-                repository,
-                target_branch,
-                head_sha,
+                witness,
                 change_id.as_deref(),
                 author,
-                *reviewed,
                 *last_green_ms,
                 touched_paths,
-                actor.as_deref(),
             )?;
             return Ok(MutationOutcome::text(msg));
         }
         PendingMutation::AdmitWork {
-            repository,
-            title,
+            witness,
             requested_outcome,
-            priority,
             permitted_paths,
             interactive,
-            budget_attempts,
         } => {
+            let p = witness.as_inner();
             let req = build_admit_work_request(
-                repository,
-                title,
+                p.repository.as_str(),
+                &p.title,
                 requested_outcome,
-                *priority,
+                u64::from(p.priority.get()),
                 permitted_paths,
                 *interactive,
-                *budget_attempts,
+                p.budget_attempts.get(),
             )?;
             let url = format!("{base}{prefix}/work/admit");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Admitted work '{title}' on {repository} (P{priority})."
+                "Admitted work '{}' on {} (P{}).",
+                p.title,
+                p.repository,
+                p.priority.get()
             )));
         }
         PendingMutation::ReprioritizeWork {
-            work_id,
+            witness,
             title,
-            priority,
             expected_rv,
         } => {
-            let (path, req) = build_reprioritize_work_typed_cas(work_id, *priority, *expected_rv)?;
+            let p = witness.as_inner();
+            let (path, req) = build_reprioritize_work_typed_cas(
+                p.work_id.as_str(),
+                u64::from(p.target_priority.get()),
+                *expected_rv,
+            )?;
             let url = format!("{base}{prefix}{path}");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Reprioritized '{title}' to P{priority}."
+                "Reprioritized '{title}' to P{}.",
+                p.target_priority.get()
             )));
         }
         PendingMutation::ResetWorkBudget {
-            work_id,
+            witness,
             title,
             add_attempts,
         } => {
-            let (path, req) = build_reset_work_budget_typed(work_id, *add_attempts)?;
+            let (path, req) =
+                build_reset_work_budget_typed(witness.as_inner().work_id.as_str(), *add_attempts)?;
             let url = format!("{base}{prefix}{path}");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
@@ -1885,11 +1951,12 @@ pub fn execute_mutation_for_connection(
             )));
         }
         PendingMutation::PromoteWorkFleet {
-            work_id,
+            witness,
             title,
             interactive,
         } => {
-            let (path, req) = build_promote_work_fleet_typed(work_id, *interactive)?;
+            let (path, req) =
+                build_promote_work_fleet_typed(witness.as_inner().work_id.as_str(), *interactive)?;
             let url = format!("{base}{prefix}{path}");
             post_json(client, base, &url, &req)?;
             let label = if *interactive {
@@ -1900,119 +1967,135 @@ pub fn execute_mutation_for_connection(
             return Ok(MutationOutcome::text(label));
         }
         PendingMutation::CancelWork {
-            work_id,
+            witness,
             title,
             reason,
         } => {
-            let (path, req) = build_cancel_work_typed(work_id, reason)?;
+            let (path, req) = build_cancel_work_typed(witness.as_inner().work_id.as_str(), reason)?;
             let url = format!("{base}{prefix}{path}");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!("Cancelled work '{title}'.")));
         }
-        PendingMutation::SendWindowText {
-            machine,
-            pane_id,
-            text,
-        } => {
-            let (path, req) =
-                build_window_send_typed_for_connection(machine, pane_id, text, connection)?;
+        PendingMutation::SendWindowText { witness } => {
+            let p = witness.as_inner();
+            let text = p.text.as_deref().unwrap_or("");
+            let (path, req) = build_window_send_typed_for_connection(
+                p.machine.as_str(),
+                p.pane_id.as_str(),
+                text,
+                connection,
+            )?;
             let url = format!("{base}{prefix}{path}");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Sent text to {machine}:{pane_id}."
+                "Sent text to {}:{}.",
+                p.machine, p.pane_id
             )));
         }
-        PendingMutation::SendWindowKeys {
-            machine,
-            pane_id,
-            keys,
-        } => {
-            let (path, req) =
-                build_window_keys_typed_for_connection(machine, pane_id, keys, connection)?;
+        PendingMutation::SendWindowKeys { witness, keys } => {
+            let p = witness.as_inner();
+            let (path, req) = build_window_keys_typed_for_connection(
+                p.machine.as_str(),
+                p.pane_id.as_str(),
+                keys,
+                connection,
+            )?;
             let url = format!("{base}{prefix}{path}");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Sent keys [{}] to {machine}:{pane_id}.",
-                keys.join(" ")
+                "Sent keys [{}] to {}:{}.",
+                keys.join(" "),
+                p.machine,
+                p.pane_id
             )));
         }
-        PendingMutation::InterruptWindow { machine, pane_id } => {
-            let (path, body) =
-                build_window_interrupt_request_for_connection(machine, pane_id, connection)?;
-            (path, body, format!("Interrupted {machine}:{pane_id}."))
+        PendingMutation::InterruptWindow { witness } => {
+            let p = witness.as_inner();
+            let (path, body) = build_window_interrupt_request_for_connection(
+                p.machine.as_str(),
+                p.pane_id.as_str(),
+                connection,
+            )?;
+            (
+                path,
+                body,
+                format!("Interrupted {}:{}.", p.machine, p.pane_id),
+            )
         }
         PendingMutation::EnrollProject {
-            repository,
-            project,
-            checkout,
+            witness,
             mode,
             expected_rv,
         } => {
+            let p = witness.as_inner();
             let req = build_enroll_project_request_cas(
-                repository,
-                project,
-                checkout.as_deref(),
+                p.repository.as_str(),
+                &p.project,
+                p.checkout.as_deref(),
                 mode,
                 *expected_rv,
             )?;
             let url = format!("{base}{prefix}/projects/enroll");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Enrolled project '{project}' ({repository}, {mode})."
+                "Enrolled project '{}' ({}, {mode}).",
+                p.project, p.repository
             )));
         }
         PendingMutation::RemoveProject {
-            repository,
+            witness,
             cancel_queued_work,
             expected_rv,
         } => {
-            let req =
-                build_remove_project_request_cas(repository, *cancel_queued_work, *expected_rv)?;
+            let repo = witness.as_inner().repository.as_str();
+            let req = build_remove_project_request_cas(repo, *cancel_queued_work, *expected_rv)?;
             let url = format!("{base}{prefix}/projects/remove");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Removed dynamic project '{repository}'."
+                "Removed dynamic project '{repo}'."
             )));
         }
         PendingMutation::CairnCreate {
-            repository,
-            change_id,
+            witness,
             request,
             domain,
         } => {
-            let req =
-                build_cairn_create_request(repository, change_id, request, domain.as_deref())?;
+            let p = witness.as_inner();
+            let req = build_cairn_create_request(
+                p.repository.as_str(),
+                p.change_id.as_str(),
+                request,
+                domain.as_deref(),
+            )?;
             let url = format!("{base}{prefix}/cairn/create");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Scaffolded Cairn change '{change_id}' on {repository}."
+                "Scaffolded Cairn change '{}' on {}.",
+                p.change_id, p.repository
             )));
         }
         PendingMutation::CairnUpdateArtifact {
-            repository,
-            change_id,
-            artifact,
-            content,
+            witness,
             expected_blake3,
         } => {
+            let p = witness.as_inner();
             let req = build_cairn_artifact_request_cas(
-                repository,
-                change_id,
-                artifact,
-                content,
+                p.repository.as_str(),
+                p.change_id.as_str(),
+                &p.artifact,
+                &p.content,
                 expected_blake3.clone(),
             )?;
             let url = format!("{base}{prefix}/cairn/artifact");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Saved Cairn '{artifact}.md' on {repository} ({change_id})."
+                "Saved Cairn '{}.md' on {} ({}).",
+                p.artifact, p.repository, p.change_id
             )));
         }
-        PendingMutation::CairnValidate {
-            repository,
-            change_id,
-        } => {
-            let req = build_cairn_validate_request(repository, change_id)?;
+        PendingMutation::CairnValidate { witness } => {
+            let p = witness.as_inner();
+            let req = build_cairn_validate_request(p.repository.as_str(), p.change_id.as_str())?;
             let url = format!("{base}{prefix}/cairn/validate");
             let val = post_json_value(client, base, &url, &req)?;
             let validation = parse_cairn_validation_json(&val);
@@ -2027,72 +2110,85 @@ pub fn execute_mutation_for_connection(
                     res.errors.len(),
                     res.warnings.len()
                 ),
-                None => format!("Validated Cairn change '{change_id}' on {repository}."),
+                None => format!(
+                    "Validated Cairn change '{}' on {}.",
+                    p.change_id, p.repository
+                ),
             };
             return Ok(MutationOutcome {
                 cairn_validation: validation,
                 ..MutationOutcome::text(message)
             });
         }
-        PendingMutation::CairnDepend {
-            repository,
-            change_id,
-            dependency,
-            action,
-        } => {
-            let req = build_cairn_depend_request(repository, change_id, dependency, action)?;
+        PendingMutation::CairnDepend { witness } => {
+            let p = witness.as_inner();
+            let action = if p.add { "add" } else { "remove" };
+            let req = build_cairn_depend_request(
+                p.repository.as_str(),
+                p.change_id.as_str(),
+                p.dependency.as_str(),
+                action,
+            )?;
             let url = format!("{base}{prefix}/cairn/depend");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "{} dependency '{dependency}' on {repository} ({change_id}).",
-                if action == "add" { "Added" } else { "Removed" }
+                "{} dependency '{}' on {} ({}).",
+                if p.add { "Added" } else { "Removed" },
+                p.dependency,
+                p.repository,
+                p.change_id
             )));
         }
         PendingMutation::CairnPromote {
-            repository,
-            change_id,
-            priority,
+            witness,
             interactive,
             permitted_paths,
-            budget_attempts,
         } => {
+            let p = witness.as_inner();
             let req = build_cairn_promote_request(
-                repository,
-                change_id,
-                *priority,
+                p.repository.as_str(),
+                p.change_id.as_str(),
+                p.priority.get(),
                 *interactive,
                 permitted_paths,
-                *budget_attempts,
+                p.budget_attempts.get(),
             )?;
             let url = format!("{base}{prefix}/cairn/promote");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Promoted Cairn change '{change_id}' on {repository} to work queue (P{priority})."
+                "Promoted Cairn change '{}' on {} to work queue (P{}).",
+                p.change_id,
+                p.repository,
+                p.priority.get()
             )));
         }
-        PendingMutation::CairnArchive {
-            repository,
-            change_id,
-            reason,
-        } => {
-            let req = build_cairn_archive_request(repository, change_id, reason.as_deref())?;
+        PendingMutation::CairnArchive { witness, reason } => {
+            let p = witness.as_inner();
+            let req = build_cairn_archive_request(
+                p.repository.as_str(),
+                p.change_id.as_str(),
+                reason.as_deref(),
+            )?;
             let url = format!("{base}{prefix}/cairn/archive");
             post_json(client, base, &url, &req)?;
             return Ok(MutationOutcome::text(format!(
-                "Archived Cairn change '{change_id}' on {repository}."
+                "Archived Cairn change '{}' on {}.",
+                p.change_id, p.repository
             )));
         }
         PendingMutation::RenewSession {
-            session,
+            witness,
             tool,
             lease_minutes,
         } => {
-            let req = build_renew_session_request(session, tool.as_deref(), *lease_minutes)?;
-            let resp = renew_session_claims(base, &req)?;
+            let resp = renew_session_claims(base, witness, tool.as_deref(), *lease_minutes)?;
             return Ok(MutationOutcome::text(format_renew_session_notice(&resp)));
         }
-        PendingMutation::SubmitSlurmJob { request } => {
-            let job = submit_slurm_job(base, request)?;
+        PendingMutation::SubmitSlurmJob {
+            witness,
+            expected_rv,
+        } => {
+            let job = submit_slurm_job(base, witness, *expected_rv)?;
             return Ok(MutationOutcome::text(format!(
                 "Submitted Slurm job {} ({}) on {}.",
                 abbreviate_id(&job.correlation_id, 12),
@@ -2100,8 +2196,8 @@ pub fn execute_mutation_for_connection(
                 job.partition,
             )));
         }
-        PendingMutation::LaunchSlurmCairnDag { request } => {
-            let wave = launch_slurm_cairn_dag(base, request)?;
+        PendingMutation::LaunchSlurmCairnDag { witness } => {
+            let wave = launch_slurm_cairn_dag(base, witness)?;
             let message = format_slurm_cairn_dag_launch_notice(&wave);
             return Ok(MutationOutcome {
                 slurm_cairn_dag_wave: Some(wave),
@@ -2109,21 +2205,18 @@ pub fn execute_mutation_for_connection(
             });
         }
         PendingMutation::CancelSlurmJob {
-            job_id,
+            witness,
             external_ref,
             reason,
         } => {
-            let req = SlurmCancelRequest {
-                reason: Some(reason.clone()),
-            };
-            let _ = cancel_slurm_job(base, job_id, &req)?;
+            let _ = cancel_slurm_job(base, witness, Some(reason.as_str()))?;
             return Ok(MutationOutcome::text(format!(
                 "Cancelled Slurm job {} ({external_ref}).",
-                abbreviate_id(job_id, 12),
+                abbreviate_id(&witness.as_inner().job_id, 12),
             )));
         }
-        PendingMutation::RegisterHcConnection { request } => {
-            let profile = register_hc_connection(base, request)?;
+        PendingMutation::RegisterHcConnection { witness, request } => {
+            let profile = register_hc_connection(base, witness, request)?;
             let msg = format!(
                 "Registered hc connection '{}' (@{}).",
                 profile.label, profile.owner
@@ -2133,8 +2226,12 @@ pub fn execute_mutation_for_connection(
                 ..MutationOutcome::text(msg)
             });
         }
-        PendingMutation::RemoveHcConnection { request, label } => {
-            let _ = remove_hc_connection(base, request)?;
+        PendingMutation::RemoveHcConnection {
+            witness,
+            request,
+            label,
+        } => {
+            let _ = remove_hc_connection(base, witness, request)?;
             let msg = format!("Removed hc connection '{label}' ({}).", request.id);
             return Ok(MutationOutcome {
                 removed_hc_connection_id: Some(request.id.as_str().to_owned()),
@@ -2270,9 +2367,9 @@ pub fn capture_pane(
     })
 }
 
-pub fn verify_egglog(base_url: &str, payload_json: &str) -> Result<String, String> {
+pub fn verify_egglog(base_url: &str, proof: &VerifiedEgglogRemoteProof) -> Result<String, String> {
     let parsed: Value =
-        serde_json::from_str(payload_json).map_err(|err| format!("Invalid JSON: {err}"))?;
+        serde_json::from_str(proof.payload()).map_err(|err| format!("Invalid JSON: {err}"))?;
     let client = agent();
     let url = resolve_egglog_url(base_url);
     let origin = extract_origin(&url);
@@ -2353,7 +2450,13 @@ mod tests {
     #[test]
     fn pass2_trailing_slash_normalization_origin_header_and_error_extraction() -> Result<(), String>
     {
+        use crate::core::{
+            CallerAuthContext, prove_claim_renew, prove_machine_pause, prove_work_reprioritize,
+        };
+        use std::collections::BTreeSet;
+
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let auth = CallerAuthContext::peer_operator("britton@desktop", "desktop");
 
         // 1. Trailing slash in base_url must NOT emit `//v1/...` or trailing-slash `Origin`.
         let (base, handle) = spawn_one_shot_http(
@@ -2362,11 +2465,12 @@ mod tests {
             r#"{"outcome":"renewed","claim":{"fence":43}}"#,
         )?;
         let trailing_base = format!("{base}/");
+        let renew_witness = prove_claim_renew(&auth, hex, 42, true, Some(20_000), 10_000, None)
+            .map_err(|b| b.reason())?;
         let outcome = execute_mutation_for_connection(
             &trailing_base,
             &PendingMutation::RenewClaim {
-                identity: hex.to_owned(),
-                fence: 42,
+                witness: renew_witness,
                 scope: "aspen3 .".to_owned(),
             },
             HC_ALL_CONNECTION_ID,
@@ -2397,11 +2501,12 @@ mod tests {
             "",
             r#"{"outcome":{"stale_fence":{"expected":42,"current":44}}}"#,
         )?;
+        let renew_witness2 = prove_claim_renew(&auth, hex, 42, true, Some(20_000), 10_000, None)
+            .map_err(|b| b.reason())?;
         let err = execute_mutation_for_connection(
             &base2,
             &PendingMutation::RenewClaim {
-                identity: hex.to_owned(),
-                fence: 42,
+                witness: renew_witness2,
                 scope: "onixresearch/kiln .".to_owned(),
             },
             HC_ALL_CONNECTION_ID,
@@ -2418,7 +2523,9 @@ mod tests {
             "",
             r#"{"error":"pause reason is required","code":"fleet_body"}"#,
         )?;
-        let err_400 = pause_machine(&base3, "aspen3", "maintenance");
+        let pause_witness =
+            prove_machine_pause(&auth, "aspen3", &[], &BTreeSet::new()).map_err(|b| b.reason())?;
+        let err_400 = pause_machine(&base3, &pause_witness, "maintenance");
         let _ = handle3.join();
         assert!(err_400.is_err());
         if let Err(e) = err_400 {
@@ -2436,12 +2543,13 @@ mod tests {
             "",
             r#"{"code":"fleet_cas_conflict","error":"stale resource version","current_rv":99}"#,
         )?;
+        let reprio_witness = prove_work_reprioritize(&auth, hex, "onixresearch/kiln", 50, 80)
+            .map_err(|b| b.reason())?;
         let err_409 = execute_mutation_for_connection(
             &base4,
             &PendingMutation::ReprioritizeWork {
-                work_id: hex.to_owned(),
+                witness: reprio_witness,
                 title: "fix".to_owned(),
-                priority: 80,
                 expected_rv: Some(90),
             },
             HC_ALL_CONNECTION_ID,

@@ -25,6 +25,7 @@ impl CockpitApp {
             "RUN REMOTE PROOF"
         };
 
+        let can_run_remote = self.prove_egglog_remote_action().is_ok();
         let remote_btn = button(
             text(remote_label)
                 .font(FONT_MONO_BOLD)
@@ -32,7 +33,7 @@ impl CockpitApp {
                 .wrapping(text::Wrapping::None),
         )
         .padding([7, 14])
-        .on_press_maybe((!self.egglog_inflight).then_some(Message::RunEgglogRemote));
+        .on_press_maybe(can_run_remote.then_some(Message::RunEgglogRemote));
         let remote_btn: Element<'_, Message> = if is_local_fleet {
             remote_btn.style(theme::secondary_button_style(p)).into()
         } else {

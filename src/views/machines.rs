@@ -8,12 +8,15 @@ use iced::{Alignment, Element, Length};
 use crate::client;
 use crate::core::{
     COMPUTE_SCALE_PROVIDERS, DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS,
-    DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_SLURM_CANCEL_REASON, MAX_MACHINE_SLOT_CAP, PendingMutation,
-    abbreviate_id, classify_slurm_partition_tone, classify_slurm_phase_tone,
-    compute_provider_label, compute_provider_wire_str, condition_signal_tone,
-    finalizer_clearable_keys, format_condition_badge_label, format_machine_conditions_summary,
-    format_slurm_elapsed_limit, format_slurm_max_time, machine_matches_filter,
-    slurm_mutation_allowed,
+    DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_SLURM_CANCEL_REASON, LivePolicyReloadMode,
+    MAX_MACHINE_SLOT_CAP, PendingMutation, abbreviate_id, classify_slurm_partition_tone,
+    classify_slurm_phase_tone, compute_provider_label, compute_provider_wire_str,
+    condition_signal_tone, finalizer_clearable_keys, format_condition_badge_label,
+    format_machine_conditions_summary, format_slurm_elapsed_limit, format_slurm_max_time,
+    machine_is_degraded, machine_matches_filter, prove_compute_scale_apply,
+    prove_finalizer_force_clear, prove_live_policy_reload, prove_machine_drain,
+    prove_machine_pause, prove_machine_resume, prove_remediation_apply, prove_slurm_cancel,
+    slurm_job_state_is_terminal, slurm_readiness_from_status, unavailable_machine_names,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{FONT_MONO, FONT_MONO_BOLD, meter_block, panel_header, signal_badge, wrap_row};
@@ -30,7 +33,8 @@ impl CockpitApp {
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
         ];
 
-        let perms = self.caller_permissions();
+        let auth = self.caller_auth_context();
+        let unavailable_hosts = unavailable_machine_names(&self.snapshot.machines);
         let mut count = 0usize;
         for m in &self.snapshot.machines {
             if !machine_matches_filter(m, &self.filter) {
@@ -42,6 +46,7 @@ impl CockpitApp {
             count += 1;
 
             let is_paused = m.pause_reason.is_some();
+            let is_degraded = machine_is_degraded(m);
             let (state_label, tone) = if is_paused {
                 ("PAUSED", SignalTone::Warning)
             } else if m.draining {
@@ -92,11 +97,34 @@ impl CockpitApp {
             let slots_configurable = m.health.eq_ignore_ascii_case("available")
                 || m.cap_slots > 0
                 || live_slot_override.is_some();
-            let can_dec = perms.is_admin && slots_configurable && effective_cap > 0;
-            let can_inc =
-                perms.is_admin && slots_configurable && effective_cap < MAX_MACHINE_SLOT_CAP;
             let dec_slots = effective_cap.saturating_sub(1);
             let inc_slots = effective_cap.saturating_add(1).min(MAX_MACHINE_SLOT_CAP);
+            let reload_witness_dec = (slots_configurable && effective_cap > 0)
+                .then(|| prove_live_policy_reload(&auth, LivePolicyReloadMode::Reconcile).ok())
+                .flatten();
+            let reload_witness_inc = (slots_configurable && effective_cap < MAX_MACHINE_SLOT_CAP)
+                .then(|| prove_live_policy_reload(&auth, LivePolicyReloadMode::Reconcile).ok())
+                .flatten();
+
+            let pause_resume_msg = if is_paused {
+                prove_machine_resume(&auth, &m.name, is_degraded)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::ResumeMachine { witness })
+                    })
+            } else {
+                prove_machine_pause(&auth, &m.name, &[], &unavailable_hosts)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::PauseMachine {
+                            witness,
+                            reason: "kiln-cockpit-gui operator pause".to_owned(),
+                        })
+                    })
+            };
+            let drain_msg = prove_machine_drain(&auth, &m.name, !m.draining)
+                .ok()
+                .map(|witness| Message::RequestMutation(PendingMutation::DrainMachine { witness }));
 
             let header = row![
                 wrap_row(identity_items).spacing(8.0).line_spacing(4.0),
@@ -108,13 +136,7 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, is_paused))
                 .padding([5, 11])
-                .on_press_maybe(perms.is_admin.then(|| {
-                    Message::RequestMutation(PendingMutation::PauseMachine {
-                        machine: m.name.clone(),
-                        pause: !is_paused,
-                        reason: "kiln-cockpit-gui operator pause".to_owned(),
-                    })
-                })),
+                .on_press_maybe(pause_resume_msg),
                 button(
                     text(if m.draining { "UNDRAIN" } else { "DRAIN" })
                         .font(FONT_MONO_BOLD)
@@ -123,12 +145,7 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, m.draining))
                 .padding([5, 11])
-                .on_press_maybe(perms.is_admin.then(|| {
-                    Message::RequestMutation(PendingMutation::DrainMachine {
-                        machine: m.name.clone(),
-                        draining: !m.draining,
-                    })
-                })),
+                .on_press_maybe(drain_msg),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -147,8 +164,9 @@ impl CockpitApp {
                 button(text("-1").font(FONT_MONO_BOLD).size(10))
                     .style(theme::secondary_button_style(p))
                     .padding([3, 7])
-                    .on_press_maybe(can_dec.then(|| {
+                    .on_press_maybe(reload_witness_dec.map(|witness| {
                         Message::RequestMutation(PendingMutation::ReloadConfig {
+                            witness,
                             machine_slot: Some((m.name.clone(), dec_slots)),
                             autonomous_reconcile: None,
                             auto_remediate: None,
@@ -158,8 +176,9 @@ impl CockpitApp {
                 button(text("+1").font(FONT_MONO_BOLD).size(10))
                     .style(theme::secondary_button_style(p))
                     .padding([3, 7])
-                    .on_press_maybe(can_inc.then(|| {
+                    .on_press_maybe(reload_witness_inc.map(|witness| {
                         Message::RequestMutation(PendingMutation::ReloadConfig {
+                            witness,
                             machine_slot: Some((m.name.clone(), inc_slots)),
                             autonomous_reconcile: None,
                             auto_remediate: None,
@@ -371,6 +390,7 @@ impl CockpitApp {
 
         let policy_status = wrap_row(policy_items).spacing(8.0).line_spacing(4.0);
 
+        let auth = self.caller_auth_context();
         let policy_actions: Vec<Element<'_, Message>> = vec![
             button(
                 text(if auto_reconcile {
@@ -384,12 +404,19 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(p, auto_reconcile))
             .padding([5, 10])
-            .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
-                machine_slot: None,
-                autonomous_reconcile: Some(!auto_reconcile),
-                auto_remediate: None,
-                reload_from_disk: false,
-            }))
+            .on_press_maybe(
+                prove_live_policy_reload(&auth, LivePolicyReloadMode::Reconcile)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::ReloadConfig {
+                            witness,
+                            machine_slot: None,
+                            autonomous_reconcile: Some(!auto_reconcile),
+                            auto_remediate: None,
+                            reload_from_disk: false,
+                        })
+                    }),
+            )
             .into(),
             button(
                 text(if auto_remediate {
@@ -403,12 +430,19 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(p, auto_remediate))
             .padding([5, 10])
-            .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
-                machine_slot: None,
-                autonomous_reconcile: None,
-                auto_remediate: Some(!auto_remediate),
-                reload_from_disk: false,
-            }))
+            .on_press_maybe(
+                prove_live_policy_reload(&auth, LivePolicyReloadMode::Remediate)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::ReloadConfig {
+                            witness,
+                            machine_slot: None,
+                            autonomous_reconcile: None,
+                            auto_remediate: Some(!auto_remediate),
+                            reload_from_disk: false,
+                        })
+                    }),
+            )
             .into(),
             button(
                 text("RELOAD DISK")
@@ -418,12 +452,19 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([5, 10])
-            .on_press(Message::RequestMutation(PendingMutation::ReloadConfig {
-                machine_slot: None,
-                autonomous_reconcile: None,
-                auto_remediate: None,
-                reload_from_disk: true,
-            }))
+            .on_press_maybe(
+                prove_live_policy_reload(&auth, LivePolicyReloadMode::ReloadDisk)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::ReloadConfig {
+                            witness,
+                            machine_slot: None,
+                            autonomous_reconcile: None,
+                            auto_remediate: None,
+                            reload_from_disk: true,
+                        })
+                    }),
+            )
             .into(),
         ];
 
@@ -522,6 +563,29 @@ impl CockpitApp {
             );
         }
 
+        let slurm_enabled = self
+            .snapshot
+            .slurm_status
+            .as_ref()
+            .is_some_and(|s| s.configured && s.enabled);
+        let scale_apply_msg = prove_compute_scale_apply(
+            &auth,
+            DEFAULT_AUTOSCALE_POOL_ID,
+            self.compute_scale_provider,
+            slurm_enabled,
+        )
+        .ok()
+        .map(|witness| {
+            Message::RequestMutation(PendingMutation::ApplyComputeScale {
+                witness,
+                min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
+                max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
+                queue_depth,
+                active_workers,
+                idle_workers,
+                pressure_permille,
+            })
+        });
         let scale_actions = wrap_row(vec![
             button(
                 text("SCALE PLAN")
@@ -541,18 +605,7 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([5, 10])
-            .on_press(Message::RequestMutation(
-                PendingMutation::ApplyComputeScale {
-                    pool_id: DEFAULT_AUTOSCALE_POOL_ID.to_owned(),
-                    provider: selected_provider_wire.to_owned(),
-                    min_workers: DEFAULT_AUTOSCALE_MIN_WORKERS,
-                    max_workers: DEFAULT_AUTOSCALE_MAX_WORKERS,
-                    queue_depth,
-                    active_workers,
-                    idle_workers,
-                    pressure_permille,
-                },
-            ))
+            .on_press_maybe(scale_apply_msg)
             .into(),
         ])
         .spacing(8.0)
@@ -571,10 +624,10 @@ impl CockpitApp {
     }
 
     fn view_slurm_cluster_panel(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
-        let can_mutate = slurm_mutation_allowed(perms);
+        let auth = self.caller_auth_context();
         let slurm_opt = self.snapshot.slurm_status.as_ref();
-        let slurm_enabled = slurm_opt.is_some_and(|s| s.enabled);
+        let slurm_readiness = slurm_readiness_from_status(slurm_opt);
+        let slurm_enabled = slurm_opt.is_some_and(|s| s.configured && s.enabled);
 
         let mut panel = column![
             panel_header(
@@ -744,6 +797,27 @@ impl CockpitApp {
                 ])
                 .spacing(6.0)
                 .line_spacing(4.0);
+                let cancel_state = if slurm_job_state_is_terminal(&job.phase) {
+                    job.phase.as_str()
+                } else if !job.state.trim().is_empty() {
+                    job.state.as_str()
+                } else {
+                    job.phase.as_str()
+                };
+                let cancel_msg = prove_slurm_cancel(
+                    &auth,
+                    slurm_readiness.as_ref(),
+                    &job.correlation_id,
+                    cancel_state,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::CancelSlurmJob {
+                        witness,
+                        external_ref: job.external_ref.clone(),
+                        reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
+                    })
+                });
                 let action_strip = wrap_row(vec![
                     button(
                         text("TAIL LOG")
@@ -763,13 +837,7 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(p))
                     .padding([4, 9])
-                    .on_press_maybe((can_mutate && slurm_enabled).then(|| {
-                        Message::RequestMutation(PendingMutation::CancelSlurmJob {
-                            job_id: job.correlation_id.clone(),
-                            external_ref: job.external_ref.clone(),
-                            reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
-                        })
-                    }))
+                    .on_press_maybe(cancel_msg)
                     .into(),
                 ])
                 .spacing(6.0)
@@ -811,13 +879,15 @@ impl CockpitApp {
         let part_placeholder = slurm_opt
             .and_then(|s| s.default_partition.as_deref())
             .unwrap_or("partition");
-        let submit_enabled = slurm_enabled && can_mutate;
+        let submit_proof = self.prove_slurm_submit_form();
+        let submit_enabled = submit_proof.is_ok();
         let submit_hint = if !slurm_enabled {
-            Some("Slurm is unconfigured or disabled on coordinator — batch submission unavailable.")
-        } else if !can_mutate {
-            Some("Read-only role — operator (can_mutate_work) or admin required to submit jobs.")
+            Some(
+                "Slurm is unconfigured or disabled on coordinator — batch submission unavailable."
+                    .to_owned(),
+            )
         } else {
-            None
+            submit_proof.err()
         };
 
         let mut submit_col = column![
@@ -1138,6 +1208,20 @@ impl CockpitApp {
             || "cockpit operator remediation trigger".to_owned(),
             |preview| preview.reason.clone(),
         );
+        let auth = self.caller_auth_context();
+        let apply_remediation_msg = prove_remediation_apply(&auth, "onixresearch/kiln")
+            .ok()
+            .map(|witness| {
+                Message::RequestMutation(PendingMutation::ApplyRemediation {
+                    witness,
+                    repository: "onixresearch/kiln".to_owned(),
+                    branch: "main".to_owned(),
+                    revision: "HEAD".to_owned(),
+                    candidate_id: "cockpit-live-remediate".to_owned(),
+                    gate_name: "cargo-test".to_owned(),
+                    error_summary: remediation_error_summary,
+                })
+            });
         let remediation_actions = wrap_row(vec![
             button(
                 text("PREVIEW")
@@ -1157,16 +1241,7 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([5, 10])
-            .on_press(Message::RequestMutation(
-                PendingMutation::ApplyRemediation {
-                    repository: "onixresearch/kiln".to_owned(),
-                    branch: "main".to_owned(),
-                    revision: "HEAD".to_owned(),
-                    candidate_id: "cockpit-live-remediate".to_owned(),
-                    gate_name: "cargo-test".to_owned(),
-                    error_summary: remediation_error_summary,
-                },
-            ))
+            .on_press_maybe(apply_remediation_msg)
             .into(),
         ])
         .spacing(8.0)
@@ -1277,10 +1352,25 @@ impl CockpitApp {
                 let clearable =
                     finalizer_clearable_keys(fin, &self.snapshot.finalizer_pending_keys);
                 if !clearable.is_empty() {
+                    let auth = self.caller_auth_context();
+                    let pending_refs: Vec<&str> = clearable.iter().map(String::as_str).collect();
                     let mut action_items: Vec<Element<'_, Message>> =
                         Vec::with_capacity(clearable.len());
-                    for key in clearable {
-                        let reason = self.finalizer_reason.clone();
+                    for key in &clearable {
+                        let clear_msg = prove_finalizer_force_clear(
+                            &auth,
+                            &fin.attempt,
+                            &fin.phase,
+                            &pending_refs,
+                            key,
+                            &self.finalizer_reason,
+                        )
+                        .ok()
+                        .map(|witness| {
+                            Message::RequestMutation(PendingMutation::ForceClearFinalizer {
+                                witness,
+                            })
+                        });
                         action_items.push(
                             button(
                                 text(format!("FORCE CLEAR {key}"))
@@ -1290,13 +1380,7 @@ impl CockpitApp {
                             )
                             .style(theme::danger_button_style(p))
                             .padding([4, 9])
-                            .on_press(Message::RequestMutation(
-                                PendingMutation::ForceClearFinalizer {
-                                    attempt_id: fin.attempt.clone(),
-                                    key,
-                                    reason,
-                                },
-                            ))
+                            .on_press_maybe(clear_msg)
                             .into(),
                         );
                     }

@@ -7,14 +7,16 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::core::{
-    CockpitTab, DEFAULT_SLURM_CANCEL_REASON, DEFAULT_WORK_CANCEL_REASON, MAX_TOP_WORK_REPOS,
-    MAX_WORK_PRIORITY, PendingMutation, SlurmJobFilter, SlurmLogStream, WORK_PAGE_SIZE,
-    WorkQueueSubView, WorkQueueSummary, WorkStatusFilter, abbreviate_id,
+    ApiTokenAction, CockpitTab, DEFAULT_SLURM_CANCEL_REASON, DEFAULT_WORK_CANCEL_REASON,
+    MAX_TOP_WORK_REPOS, MAX_WORK_PRIORITY, PendingMutation, SlurmJobFilter, SlurmLogStream,
+    WORK_PAGE_SIZE, WorkQueueSubView, WorkQueueSummary, WorkStatusFilter, abbreviate_id,
     classify_slurm_partition_tone, classify_slurm_phase_tone, classify_work_badge,
     count_slurm_active_jobs, extract_cairn_change_id_from_work, filter_and_sort_work_scoped,
     format_slurm_elapsed_limit, format_slurm_job_log_text, format_slurm_max_time,
     format_work_secondary_meta, matches_filter, merge_train_in_flight_count,
-    slurm_job_matches_filter, slurm_mutation_allowed, summarize_fairness_strip,
+    prove_pr_approval_decision, prove_slurm_cancel, prove_work_budget_reset, prove_work_cancel,
+    prove_work_promote_fleet, prove_work_reprioritize, slurm_job_matches_filter,
+    slurm_job_state_is_terminal, slurm_readiness_from_status, summarize_fairness_strip,
     summarize_work_queue, summarize_work_repos, work_matches_mine, work_meta_key,
 };
 use crate::theme::{self, EDITOR_FG, KilnPalette, SignalTone};
@@ -162,7 +164,9 @@ impl CockpitApp {
     }
 
     pub(crate) fn view_work(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
+        let auth = self.caller_auth_context();
+        let can_mutate_any_work =
+            auth.is_connected() && auth.permits_action(ApiTokenAction::WorkMutate);
         let expected_rv = self.current_expected_rv();
         let subview_bar = self.view_work_subview_bar(p, self.snapshot.work.len());
         if self.work_sub_view == WorkQueueSubView::LiveSlurm {
@@ -302,11 +306,7 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(p, !self.work_show_admit_form))
             .padding([5, 11])
-            .on_press_maybe(
-                perms
-                    .can_mutate_work
-                    .then_some(Message::ToggleWorkAdmitForm),
-            )
+            .on_press_maybe(can_mutate_any_work.then_some(Message::ToggleWorkAdmitForm))
             .into(),
         );
 
@@ -533,7 +533,11 @@ impl CockpitApp {
                         )
                         .style(theme::primary_button_style(p))
                         .padding([6, 14])
-                        .on_press_maybe(perms.can_mutate_work.then_some(Message::SubmitWorkAdmit),),
+                        .on_press_maybe(
+                            self.prove_work_admit_form()
+                                .ok()
+                                .map(|_| Message::SubmitWorkAdmit),
+                        ),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -650,7 +654,20 @@ impl CockpitApp {
             ];
 
             if has_id {
+                let current_prio_u8 = u8::try_from(w.priority).unwrap_or(u8::MAX);
+                let attempt_count =
+                    meta.map_or(w.attempt_count, |m| m.attempt_count.max(w.attempt_count));
+                let budget_attempts = meta.and_then(|m| m.budget_attempts).unwrap_or(0);
                 if status == "LAT" {
+                    let promote_msg = prove_work_promote_fleet(&auth, &work_id, &w.repository)
+                        .ok()
+                        .map(|witness| {
+                            Message::RequestMutation(PendingMutation::PromoteWorkFleet {
+                                witness,
+                                title: w.title.clone(),
+                                interactive: true,
+                            })
+                        });
                     quick_actions.push(
                         button(
                             text("-> FLEET")
@@ -660,16 +677,25 @@ impl CockpitApp {
                         )
                         .style(theme::secondary_button_style(p))
                         .padding([4, 7])
-                        .on_press_maybe(perms.can_mutate_work.then(|| {
-                            Message::RequestMutation(PendingMutation::PromoteWorkFleet {
-                                work_id: work_id.clone(),
-                                title: w.title.clone(),
-                                interactive: true,
-                            })
-                        }))
+                        .on_press_maybe(promote_msg)
                         .into(),
                     );
                 } else if status == "EXH" {
+                    let retry_msg = prove_work_budget_reset(
+                        &auth,
+                        &work_id,
+                        &w.repository,
+                        attempt_count,
+                        budget_attempts,
+                    )
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                            witness,
+                            title: w.title.clone(),
+                            add_attempts: 2,
+                        })
+                    });
                     quick_actions.push(
                         button(
                             text("+2 RETRY")
@@ -679,17 +705,26 @@ impl CockpitApp {
                         )
                         .style(theme::secondary_button_style(p))
                         .padding([4, 7])
-                        .on_press_maybe(perms.can_mutate_work.then(|| {
-                            Message::RequestMutation(PendingMutation::ResetWorkBudget {
-                                work_id: work_id.clone(),
-                                title: w.title.clone(),
-                                add_attempts: 2,
-                            })
-                        }))
+                        .on_press_maybe(retry_msg)
                         .into(),
                     );
                 }
                 if w.priority < 90 {
+                    let boost_msg = prove_work_reprioritize(
+                        &auth,
+                        &work_id,
+                        &w.repository,
+                        current_prio_u8,
+                        90,
+                    )
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                            witness,
+                            title: w.title.clone(),
+                            expected_rv,
+                        })
+                    });
                     quick_actions.push(
                         button(
                             text("BOOST")
@@ -699,17 +734,20 @@ impl CockpitApp {
                         )
                         .style(theme::secondary_button_style(p))
                         .padding([4, 7])
-                        .on_press_maybe(perms.can_mutate_work.then(|| {
-                            Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                                work_id: work_id.clone(),
-                                title: w.title.clone(),
-                                priority: 90,
-                                expected_rv,
-                            })
-                        }))
+                        .on_press_maybe(boost_msg)
                         .into(),
                     );
                 }
+                let cancel_msg =
+                    prove_work_cancel(&auth, &work_id, &w.repository)
+                        .ok()
+                        .map(|witness| {
+                            Message::RequestMutation(PendingMutation::CancelWork {
+                                witness,
+                                title: w.title.clone(),
+                                reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                            })
+                        });
                 quick_actions.push(
                     button(
                         text("CANCEL")
@@ -719,13 +757,7 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(p))
                     .padding([4, 7])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::CancelWork {
-                            work_id: work_id.clone(),
-                            title: w.title.clone(),
-                            reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
-                        })
-                    }))
+                    .on_press_maybe(cancel_msg)
                     .into(),
                 );
             }
@@ -926,13 +958,21 @@ impl CockpitApp {
         }
 
         if !work_id.is_empty() || cairn_change_id.is_some() {
-            let perms = self.caller_permissions();
+            let auth = self.caller_auth_context();
             let expected_rv = self.current_expected_rv();
-            let p_minus_10 = w.priority.saturating_sub(10).max(1);
-            let p_plus_10 = w.priority.saturating_add(10).min(MAX_WORK_PRIORITY);
+            let current_prio_u8 = u8::try_from(w.priority).unwrap_or(u8::MAX);
+            let p_minus_10 = u16::try_from(w.priority.saturating_sub(10).max(1)).unwrap_or(1);
+            let p_plus_10 =
+                u16::try_from(w.priority.saturating_add(10).min(MAX_WORK_PRIORITY)).unwrap_or(255);
             let next_interactive = !w.interactive;
+            let attempt_count =
+                meta.map_or(w.attempt_count, |m| m.attempt_count.max(w.attempt_count));
+            let budget_attempts = meta.and_then(|m| m.budget_attempts).unwrap_or(0);
             let mut left_controls: Vec<Element<'_, Message>> = Vec::new();
             if let Some(cid) = &cairn_change_id {
+                let can_launch_cairn_slurm = self
+                    .prove_slurm_cairn_dag_launch_for(&w.repository, Some(cid))
+                    .is_ok();
                 left_controls.push(
                     button(
                         text("LAUNCH ON SLURM")
@@ -942,7 +982,7 @@ impl CockpitApp {
                     )
                     .style(theme::primary_button_style(p))
                     .padding([5, 10])
-                    .on_press_maybe(slurm_mutation_allowed(perms).then(|| {
+                    .on_press_maybe(can_launch_cairn_slurm.then(|| {
                         Message::RunSlurmCairnDagForChange {
                             repository: w.repository.clone(),
                             change_id: cid.clone(),
@@ -967,6 +1007,73 @@ impl CockpitApp {
                 }
             }
             if !work_id.is_empty() {
+                let p_minus_msg = prove_work_reprioritize(
+                    &auth,
+                    work_id,
+                    &w.repository,
+                    current_prio_u8,
+                    p_minus_10,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                        witness,
+                        title: w.title.clone(),
+                        expected_rv,
+                    })
+                });
+                let p_plus_msg = prove_work_reprioritize(
+                    &auth,
+                    work_id,
+                    &w.repository,
+                    current_prio_u8,
+                    p_plus_10,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                        witness,
+                        title: w.title.clone(),
+                        expected_rv,
+                    })
+                });
+                let boost_p90_msg = (w.priority < 90)
+                    .then(|| {
+                        prove_work_reprioritize(&auth, work_id, &w.repository, current_prio_u8, 90)
+                            .ok()
+                            .map(|witness| {
+                                Message::RequestMutation(PendingMutation::ReprioritizeWork {
+                                    witness,
+                                    title: w.title.clone(),
+                                    expected_rv,
+                                })
+                            })
+                    })
+                    .flatten();
+                let retry_msg = prove_work_budget_reset(
+                    &auth,
+                    work_id,
+                    &w.repository,
+                    attempt_count,
+                    budget_attempts,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::ResetWorkBudget {
+                        witness,
+                        title: w.title.clone(),
+                        add_attempts: 2,
+                    })
+                });
+                let promote_msg = prove_work_promote_fleet(&auth, work_id, &w.repository)
+                    .ok()
+                    .map(|witness| {
+                        Message::RequestMutation(PendingMutation::PromoteWorkFleet {
+                            witness,
+                            title: w.title.clone(),
+                            interactive: next_interactive,
+                        })
+                    });
                 left_controls.extend([
                     button(
                         text("P-10")
@@ -976,14 +1083,7 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            priority: p_minus_10,
-                            expected_rv,
-                        })
-                    }))
+                    .on_press_maybe(p_minus_msg)
                     .into(),
                     button(
                         text("P+10")
@@ -993,14 +1093,7 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            priority: p_plus_10,
-                            expected_rv,
-                        })
-                    }))
+                    .on_press_maybe(p_plus_msg)
                     .into(),
                     button(
                         text("BOOST P90")
@@ -1010,14 +1103,7 @@ impl CockpitApp {
                     )
                     .style(theme::primary_button_style(p))
                     .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ReprioritizeWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            priority: 90,
-                            expected_rv,
-                        })
-                    }))
+                    .on_press_maybe(boost_p90_msg)
                     .into(),
                     button(
                         text("+2 RETRY")
@@ -1027,13 +1113,7 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::ResetWorkBudget {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            add_attempts: 2,
-                        })
-                    }))
+                    .on_press_maybe(retry_msg)
                     .into(),
                     button(
                         text(if next_interactive {
@@ -1047,13 +1127,7 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([5, 9])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::PromoteWorkFleet {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            interactive: next_interactive,
-                        })
-                    }))
+                    .on_press_maybe(promote_msg)
                     .into(),
                 ]);
             }
@@ -1063,6 +1137,16 @@ impl CockpitApp {
                 .align_y(Alignment::Center)
                 .width(Length::Fill);
             if !work_id.is_empty() {
+                let cancel_msg =
+                    prove_work_cancel(&auth, work_id, &w.repository)
+                        .ok()
+                        .map(|witness| {
+                            Message::RequestMutation(PendingMutation::CancelWork {
+                                witness,
+                                title: w.title.clone(),
+                                reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
+                            })
+                        });
                 controls = controls.push(
                     button(
                         text("CANCEL WORK")
@@ -1072,13 +1156,7 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(p))
                     .padding([5, 10])
-                    .on_press_maybe(perms.can_mutate_work.then(|| {
-                        Message::RequestMutation(PendingMutation::CancelWork {
-                            work_id: work_id.to_owned(),
-                            title: w.title.clone(),
-                            reason: DEFAULT_WORK_CANCEL_REASON.to_owned(),
-                        })
-                    })),
+                    .on_press_maybe(cancel_msg),
                 );
             }
             drawer = drawer.push(Space::with_height(4)).push(controls);
@@ -1193,6 +1271,33 @@ impl CockpitApp {
             .align_y(Alignment::Center);
 
             if is_pending {
+                let auth = self.caller_auth_context();
+                let approve_msg = prove_pr_approval_decision(
+                    &auth,
+                    &appr.approval_id,
+                    Some(&appr.repository),
+                    &appr.candidate_id,
+                    is_pending,
+                    true,
+                    Some("approved via kiln-cockpit-gui"),
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::DecidePrApproval { witness })
+                });
+                let reject_msg = prove_pr_approval_decision(
+                    &auth,
+                    &appr.approval_id,
+                    Some(&appr.repository),
+                    &appr.candidate_id,
+                    is_pending,
+                    false,
+                    Some("rejected via kiln-cockpit-gui"),
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::DecidePrApproval { witness })
+                });
                 appr_row = appr_row
                     .push(
                         button(
@@ -1203,14 +1308,7 @@ impl CockpitApp {
                         )
                         .style(theme::primary_button_style(p))
                         .padding([5, 10])
-                        .on_press(Message::RequestMutation(
-                            PendingMutation::DecidePrApproval {
-                                approval_id: appr.approval_id.clone(),
-                                expected_candidate_id: appr.candidate_id.clone(),
-                                approve: true,
-                                reason: Some("approved via kiln-cockpit-gui".to_owned()),
-                            },
-                        )),
+                        .on_press_maybe(approve_msg),
                     )
                     .push(
                         button(
@@ -1221,14 +1319,7 @@ impl CockpitApp {
                         )
                         .style(theme::danger_button_style(p))
                         .padding([5, 10])
-                        .on_press(Message::RequestMutation(
-                            PendingMutation::DecidePrApproval {
-                                approval_id: appr.approval_id.clone(),
-                                expected_candidate_id: appr.candidate_id.clone(),
-                                approve: false,
-                                reason: Some("rejected via kiln-cockpit-gui".to_owned()),
-                            },
-                        )),
+                        .on_press_maybe(reject_msg),
                     );
             }
 
@@ -1254,10 +1345,17 @@ impl CockpitApp {
     }
 
     fn view_live_slurm_panel(&self, p: KilnPalette) -> Element<'_, Message> {
-        let perms = self.caller_permissions();
-        let can_mutate = slurm_mutation_allowed(perms);
+        let auth = self.caller_auth_context();
+        let can_trigger_build =
+            auth.is_connected() && auth.permits_action(ApiTokenAction::TriggerBuild);
+        let slurm_readiness = slurm_readiness_from_status(self.snapshot.slurm_status.as_ref());
 
-        let Some(slurm) = self.snapshot.slurm_status.as_ref().filter(|s| s.enabled) else {
+        let Some(slurm) = self
+            .snapshot
+            .slurm_status
+            .as_ref()
+            .filter(|s| s.configured && s.enabled)
+        else {
             return container(column![
                 panel_header(p, "LIVE SLURM CLUSTER MONITOR", "UNCONFIGURED / DISABLED"),
                 horizontal_rule(1).style(theme::hairline_rule_style(p)),
@@ -1330,7 +1428,7 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(p, self.slurm_work_submit_open))
             .padding([5, 10])
-            .on_press_maybe(can_mutate.then_some(Message::ToggleSlurmWorkSubmitForm))
+            .on_press_maybe(can_trigger_build.then_some(Message::ToggleSlurmWorkSubmitForm))
             .into(),
         ];
         if self.modules.is_enabled(CockpitTab::Cairn) {
@@ -1510,14 +1608,20 @@ impl CockpitApp {
             .spacing(8.0)
             .line_spacing(6.0);
 
+            let submit_ready = self.prove_slurm_submit_form().is_ok();
+            let cmd_input = text_input("Batch command (e.g. hostname && date)", &f.command)
+                .style(theme::input_style(p))
+                .on_input(Message::SlurmCommandChanged)
+                .padding([6, 10])
+                .size(11)
+                .width(Length::Fill);
+            let cmd_input = if submit_ready {
+                cmd_input.on_submit(Message::SubmitSlurmJobForm)
+            } else {
+                cmd_input
+            };
             let cmd_row = row![
-                text_input("Batch command (e.g. hostname && date)", &f.command)
-                    .style(theme::input_style(p))
-                    .on_input(Message::SlurmCommandChanged)
-                    .on_submit(Message::SubmitSlurmJobForm)
-                    .padding([6, 10])
-                    .size(11)
-                    .width(Length::Fill),
+                cmd_input,
                 button(
                     text("SUBMIT JOB")
                         .font(FONT_MONO_BOLD)
@@ -1526,7 +1630,7 @@ impl CockpitApp {
                 )
                 .style(theme::primary_button_style(p))
                 .padding([6, 12])
-                .on_press_maybe(can_mutate.then_some(Message::SubmitSlurmJobForm)),
+                .on_press_maybe(submit_ready.then_some(Message::SubmitSlurmJobForm)),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -1649,7 +1753,27 @@ impl CockpitApp {
                     .exit_code
                     .map_or_else(String::new, |rc| format!(" · exit {rc}"));
                 let job_id_str = job.external_ref.clone();
-                let is_terminal = slurm_job_matches_filter(job, SlurmJobFilter::Terminal, "");
+                let cancel_state = if slurm_job_state_is_terminal(&job.phase) {
+                    job.phase.as_str()
+                } else if !job.state.trim().is_empty() {
+                    job.state.as_str()
+                } else {
+                    job.phase.as_str()
+                };
+                let cancel_msg = prove_slurm_cancel(
+                    &auth,
+                    slurm_readiness.as_ref(),
+                    &job.correlation_id,
+                    cancel_state,
+                )
+                .ok()
+                .map(|witness| {
+                    Message::RequestMutation(PendingMutation::CancelSlurmJob {
+                        witness,
+                        external_ref: job_id_str.clone(),
+                        reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
+                    })
+                });
 
                 let row_inner = column![
                     row![
@@ -1661,7 +1785,7 @@ impl CockpitApp {
                         )
                         .style(theme::action_button_style(p, is_selected))
                         .padding([3, 8])
-                        .on_press(Message::SelectSlurmJob(job_id_str.clone())),
+                        .on_press(Message::SelectSlurmJob(job_id_str)),
                         text(abbreviate_id(&job.name, 36))
                             .font(FONT_SANS_SEMI)
                             .size(12)
@@ -1677,13 +1801,7 @@ impl CockpitApp {
                         )
                         .style(theme::danger_button_style(p))
                         .padding([3, 8])
-                        .on_press_maybe((can_mutate && !is_terminal).then(|| {
-                            Message::RequestMutation(PendingMutation::CancelSlurmJob {
-                                job_id: job.correlation_id.clone(),
-                                external_ref: job_id_str,
-                                reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
-                            })
-                        })),
+                        .on_press_maybe(cancel_msg),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center)
