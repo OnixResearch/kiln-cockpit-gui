@@ -1537,6 +1537,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "iced",
+ "iced_tiny_skia",
  "kiln-fleet-core",
  "kiln-rio-terminal",
  "kiln-ui-core",
@@ -1544,6 +1545,7 @@ dependencies = [
  "rat-nodegraph",
  "serde",
  "serde_json",
+ "tiny-skia",
  "ureq",
 ]
 

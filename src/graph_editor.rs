@@ -751,6 +751,7 @@ impl GraphEditorState {
 
         let cfg = ed.layout_config();
         auto_layout(&mut ed.graph, &cfg);
+        ed.fit_to_viewport(960.0, 540.0);
         ed.sync_interaction();
         ed.select_node(build, false);
         ed.last_status =
@@ -848,6 +849,7 @@ impl GraphEditorState {
 
         let cfg = ed.layout_config();
         auto_layout(&mut ed.graph, &cfg);
+        ed.fit_to_viewport(960.0, 540.0);
         ed.sync_interaction();
         ed.select_node(proposal, false);
         ed.last_status = Some("Loaded Cairn package starter DAG (8 nodes, traceable).".to_owned());

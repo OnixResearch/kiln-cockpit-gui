@@ -11,11 +11,9 @@ use std::collections::BTreeMap;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
-use iced::widget::canvas::{
-    self, Canvas, Event as CanvasEvent, Frame, Geometry, Path, Stroke, Text,
-};
+use iced::widget::canvas::{self, Event as CanvasEvent, Frame, Path, Stroke, Text};
 use iced::widget::{button, column, container, horizontal_rule, row, scrollable, text, text_input};
-use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Size};
 use rat_nodegraph::layout::LayoutDirection;
 use rat_nodegraph::model::{NodeId, PortDirection, PortId};
 
@@ -26,8 +24,8 @@ use crate::graph_editor::{
 };
 use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
 use crate::views::{
-    AdaptiveSplitRatio, FONT_MONO, FONT_MONO_BOLD, FONT_SANS_BOLD, adaptive_split, panel_header,
-    signal_badge, wrap_row,
+    AdaptiveSplitRatio, ClippedCanvasProgram, FONT_MONO, FONT_MONO_BOLD, FONT_SANS_BOLD,
+    adaptive_split, clipped_canvas, panel_header, signal_badge, wrap_row,
 };
 use crate::{CockpitApp, Message};
 
@@ -53,7 +51,7 @@ struct GraphCanvasProgram<'a> {
     node_severity: BTreeMap<NodeId, DiagnosticSeverity>,
 }
 
-impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
+impl ClippedCanvasProgram<Message> for GraphCanvasProgram<'_> {
     type State = EditorCanvasState;
 
     fn update(
@@ -227,15 +225,13 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
         }
     }
 
-    fn draw(
+    fn draw_frame(
         &self,
         state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
+        frame: &mut Frame,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
+    ) {
         let p = self.palette;
 
         // 1. Blueprint canvas fill + grid.
@@ -245,7 +241,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
             theme::hex(0xF5F5F2)
         };
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), canvas_bg);
-        draw_blueprint_grid(&mut frame, bounds.size(), self.editor, p);
+        draw_blueprint_grid(frame, bounds.size(), self.editor, p);
 
         // 2. Directed Bezier edges with port-type coloring & directional arrowheads.
         let selected_edge = self.editor.selected_edge();
@@ -285,7 +281,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
             };
             let stroke_w = if is_selected { 3.0 } else { 2.0 };
             draw_bezier_edge(
-                &mut frame,
+                frame,
                 Point::new(sx, sy),
                 Point::new(tx, ty),
                 edge_color,
@@ -303,7 +299,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
             let (sx, sy) = self.editor.world_to_screen(sx_w, sy_w);
             let (cx, cy) = self.editor.world_to_screen(cx_w, cy_w);
             draw_bezier_edge(
-                &mut frame,
+                frame,
                 Point::new(sx, sy),
                 Point::new(cx, cy),
                 BRAND_RED,
@@ -386,7 +382,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
             };
 
             // Badge & Title text.
-            if self.editor.zoom >= 0.45 {
+            if self.editor.zoom >= 0.30 {
                 let badge_text = meta.map_or("NOD", |m| m.kind.badge());
                 frame.fill_text(Text {
                     content: badge_text.to_owned(),
@@ -399,13 +395,13 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                     ..Text::default()
                 });
 
-                let max_title_chars =
-                    ((w - badge_w - 14.0) / (6.8 * self.editor.zoom)).max(6.0) as usize;
+                let title_px = (11.0 * self.editor.zoom).clamp(7.5, 16.0);
+                let max_title_chars = ((w - badge_w - 14.0) / (title_px * 0.66)).max(4.0) as usize;
                 frame.fill_text(Text {
                     content: clip_text(&node.label, max_title_chars),
                     position: Point::new(x + badge_w + 8.0 * self.editor.zoom, y + header_h * 0.5),
                     color: p.foreground,
-                    size: Pixels((11.0 * self.editor.zoom).clamp(7.5, 16.0)),
+                    size: Pixels(title_px),
                     font: FONT_SANS_BOLD,
                     horizontal_alignment: Horizontal::Left,
                     vertical_alignment: Vertical::Center,
@@ -544,8 +540,6 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
             vertical_alignment: Vertical::Center,
             ..Text::default()
         });
-
-        vec![frame.into_geometry()]
     }
 
     fn mouse_interaction(
@@ -1017,7 +1011,7 @@ impl CockpitApp {
             .style(theme::framed_panel_style(p));
 
         // --- Left: Interactive Canvas ---
-        let canvas_widget = Canvas::new(GraphCanvasProgram {
+        let canvas_widget = clipped_canvas(GraphCanvasProgram {
             editor: ed,
             palette: p,
             node_severity,
@@ -1028,6 +1022,7 @@ impl CockpitApp {
         let canvas_panel = container(canvas_widget)
             .width(Length::Fill)
             .height(Length::Fill)
+            .clip(true)
             .style(theme::framed_panel_style(p));
 
         // --- Right: Inspector, Diagnostics & Live Export ---

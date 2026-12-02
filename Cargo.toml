@@ -7,7 +7,7 @@ description = "Native iced desktop GUI Steering Cockpit for Kiln Factory"
 
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "advanced", "canvas"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "advanced", "canvas"] }
 kiln-fleet-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "a735b1466dd6d3011af1091ebcdc60e661e60572" }
 kiln-rio-terminal = { git = "https://github.com/OnixResearch/kiln.git", rev = "a735b1466dd6d3011af1091ebcdc60e661e60572" }
 kiln-ui-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "a735b1466dd6d3011af1091ebcdc60e661e60572" }
@@ -16,6 +16,10 @@ rat-nodegraph = { path = "vendor/rat-nodegraph" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+
+[dev-dependencies]
+iced_tiny_skia = { version = "0.13", features = ["geometry"] }
+tiny-skia = "0.11"
 
 [profile.release]
 opt-level = 3

@@ -13,11 +13,14 @@ pub mod merge_queue;
 pub mod panes;
 pub mod work;
 
+use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
 use iced::advanced::layout::{self, Layout, Limits};
-use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::renderer::Renderer as CoreRenderer;
+use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
 use iced::event::{self, Event};
 use iced::font::{Family, Style as FontStyle, Weight};
+use iced::widget::canvas::{self, Event as CanvasEvent, Frame};
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, progress_bar, row, text,
 };
@@ -813,6 +816,181 @@ impl<M> Widget<M, Theme, Renderer> for AdaptiveSplit<'_, M> {
 impl<'a, M: 'a> From<AdaptiveSplit<'a, M>> for Element<'a, M> {
     fn from(split: AdaptiveSplit<'a, M>) -> Self {
         Element::new(split)
+    }
+}
+
+/// Program trait for [`ClippedCanvas`], mirroring `iced::widget::canvas::Program`
+/// while drawing into a layer-clipped frame without `renderer.with_translation`.
+///
+/// Avoiding `renderer.with_translation` and wrapping drawing in `renderer.with_layer`
+/// prevents both:
+/// 1. `iced_tiny_skia 0.13.0` untranslated `clip_bounds` + reversed `group.transformation() * scale`
+///    HiDPI offset bugs (which shifted `Canvas` up-left onto the toolbar at 1.25x/1.5x scale).
+/// 2. Unclipped `Canvas` primitives/text bleeding over adjacent sidebar panels.
+pub(crate) trait ClippedCanvasProgram<M> {
+    type State: Default + 'static;
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        _event: CanvasEvent,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> (canvas::event::Status, Option<M>) {
+        (canvas::event::Status::Ignored, None)
+    }
+
+    fn draw_frame(
+        &self,
+        state: &Self::State,
+        frame: &mut Frame,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    );
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        mouse::Interaction::default()
+    }
+}
+
+pub(crate) struct ClippedCanvas<P> {
+    program: P,
+    width: Length,
+    height: Length,
+}
+
+impl<P> ClippedCanvas<P> {
+    pub(crate) fn new(program: P) -> Self {
+        Self {
+            program,
+            width: Length::Fixed(100.0),
+            height: Length::Fixed(100.0),
+        }
+    }
+
+    pub(crate) fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
+    pub(crate) fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+}
+
+pub(crate) fn clipped_canvas<P>(program: P) -> ClippedCanvas<P> {
+    ClippedCanvas::new(program)
+}
+
+impl<P, M> Widget<M, Theme, Renderer> for ClippedCanvas<P>
+where
+    P: ClippedCanvasProgram<M>,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<P::State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(P::State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn layout(&self, _tree: &mut Tree, _renderer: &Renderer, limits: &Limits) -> layout::Node {
+        layout::atomic(limits, self.width, self.height)
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        _viewport: &Rectangle,
+    ) -> event::Status {
+        let bounds = layout.bounds();
+        let canvas_event = match event {
+            Event::Mouse(mouse_event) => CanvasEvent::Mouse(mouse_event),
+            Event::Touch(touch_event) => CanvasEvent::Touch(touch_event),
+            Event::Keyboard(keyboard_event) => CanvasEvent::Keyboard(keyboard_event),
+            _ => return event::Status::Ignored,
+        };
+        let state = tree.state.downcast_mut::<P::State>();
+        let (status, message) = self.program.update(state, canvas_event, bounds, cursor);
+        if let Some(msg) = message {
+            shell.publish(msg);
+        }
+        match status {
+            canvas::event::Status::Captured => event::Status::Captured,
+            canvas::event::Status::Ignored => event::Status::Ignored,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<P::State>();
+        self.program
+            .mouse_interaction(state, layout.bounds(), cursor)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        let state = tree.state.downcast_ref::<P::State>();
+        renderer.with_layer(bounds, |renderer| {
+            let mut outer = Frame::new(
+                renderer,
+                Size::new(
+                    (bounds.x + bounds.width).max(1.0),
+                    (bounds.y + bounds.height).max(1.0),
+                ),
+            );
+            outer.with_clip(bounds, |frame| {
+                self.program.draw_frame(state, frame, bounds, cursor);
+            });
+            renderer.draw_geometry(outer.into_geometry());
+        });
+    }
+}
+
+impl<'a, P, M> From<ClippedCanvas<P>> for Element<'a, M>
+where
+    P: ClippedCanvasProgram<M> + 'a,
+    M: 'a,
+{
+    fn from(canvas: ClippedCanvas<P>) -> Self {
+        Element::new(canvas)
     }
 }
 

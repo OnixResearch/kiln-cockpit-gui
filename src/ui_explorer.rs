@@ -308,9 +308,27 @@ fn contrast_ratio(fg: iced::Color, bg: iced::Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+fn new_test_renderer() -> Renderer {
+    Renderer::Secondary(iced_tiny_skia::Renderer::new(FONT_SANS, Pixels(14.0)))
+}
+
+fn tiny_skia_renderer_mut(renderer: &mut Renderer) -> Option<&mut iced_tiny_skia::Renderer> {
+    match renderer {
+        Renderer::Secondary(skia) => Some(skia),
+        Renderer::Primary(_) => None,
+    }
+}
+
+fn tiny_skia_layers(renderer: &mut Renderer) -> &[iced_tiny_skia::Layer] {
+    match renderer {
+        Renderer::Secondary(skia) => skia.layers(),
+        Renderer::Primary(_) => &[],
+    }
+}
+
 fn extract_drawn_quads(renderer: &mut Renderer) -> Vec<DrawnQuadSample> {
     let mut out = Vec::new();
-    for layer in renderer.layers() {
+    for layer in tiny_skia_layers(renderer) {
         for (quad, bg) in &layer.quads {
             let color = background_to_color(bg);
             if color.a >= 0.85 && quad.bounds.width >= 8.0 && quad.bounds.height >= 8.0 {
@@ -326,7 +344,7 @@ fn extract_drawn_quads(renderer: &mut Renderer) -> Vec<DrawnQuadSample> {
 
 fn extract_drawn_texts(renderer: &mut Renderer) -> Vec<DrawnTextSample> {
     let mut out = Vec::new();
-    for layer in renderer.layers() {
+    for layer in tiny_skia_layers(renderer) {
         for item in &layer.text {
             let item_clip = item.clip_bounds();
             let item_tx = item.transformation();
@@ -981,7 +999,7 @@ fn inspect_app_view(
     tags: &WidgetTags,
     context_label: &str,
 ) -> Vec<Violation> {
-    let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let mut renderer = new_test_renderer();
     let theme = app.theme();
     let element = app.view();
     let mut tree = Tree::new(&element);
@@ -2856,7 +2874,7 @@ fn live_scale_zero_gpu_and_pinned_confirm_bar_invariants() -> Result<(), String>
     ));
 
     let texts = {
-        let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+        let mut renderer = new_test_renderer();
         let theme = app.theme();
         let element = app.view();
         let mut tree = Tree::new(&element);
@@ -2901,7 +2919,7 @@ fn live_scale_zero_gpu_and_pinned_confirm_bar_invariants() -> Result<(), String>
         "live-scale-pinned-confirm-cairn",
     ));
     let confirm_texts = {
-        let mut confirm_renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+        let mut confirm_renderer = new_test_renderer();
         let confirm_theme = app.theme();
         let confirm_el = app.view();
         let mut confirm_tree = Tree::new(&confirm_el);
@@ -3323,7 +3341,7 @@ fn render_app_to_png_scrolled(
 ) -> Result<(), String> {
     use iced::advanced::graphics::text::{Cache as TextCache, cache, cosmic_text, font_system};
 
-    let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let mut renderer = new_test_renderer();
     let theme = app.theme();
     let palette = crate::theme::KilnPalette::for_mode(app.dark_mode);
     let element = app.view();
@@ -3359,7 +3377,7 @@ fn render_app_to_png_scrolled(
     let mut swash = cosmic_text::SwashCache::new();
     let mut text_cache = TextCache::new();
 
-    for layer in renderer.layers() {
+    for layer in tiny_skia_layers(&mut renderer) {
         let Some(layer_clip) = layer.bounds.intersection(&viewport_rect) else {
             continue;
         };
@@ -3990,7 +4008,7 @@ fn flow_row_click_hit_testing_fires_messages_for_wrapped_buttons_on_lines_2_and_
         .spacing(6.0)
         .line_spacing(6.0)
         .into();
-    let renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let renderer = new_test_renderer();
     let mut tree = Tree::new(&flow);
     let vp = Size::new(260.0, 400.0);
     let node = flow
@@ -4144,7 +4162,7 @@ fn round3_runtime_invariants_cairn_lazy_archive_machines_drift_slots_and_editor_
         ..MachineRow::default()
     }];
     let vp = Size::new(1100.0, 760.0);
-    let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let mut renderer = new_test_renderer();
     let theme = mach_app.theme();
     let element = mach_app.view();
     let mut tree = Tree::new(&element);
@@ -4481,6 +4499,131 @@ fn pass5_adversarial_strings_unicode_ansi_offline_and_simultaneous_banners() -> 
 
     if !violations.is_empty() {
         return Err(format_violations_report(&violations));
+    }
+    Ok(())
+}
+
+#[test]
+fn hidpi_visual_editor_and_merge_queue_canvas_clipping_under_real_tiny_skia() -> Result<(), String>
+{
+    for (tab, label) in [
+        (CockpitTab::Editor, "editor"),
+        (CockpitTab::MergeQueue, "merge-queue"),
+    ] {
+        let mut app = build_populated_app(tab)?;
+        app.dark_mode = false;
+        let logical_w = 1532.0_f32;
+        let logical_h = 966.0_f32;
+        let scale = 1.25_f32;
+        let phys_w = (logical_w * scale).round() as u32;
+        let phys_h = (logical_h * scale).round() as u32;
+        let vp = Size::new(logical_w, logical_h);
+
+        let mut renderer = new_test_renderer();
+        let theme = app.theme();
+        let element = app.view();
+        let mut tree = Tree::new(&element);
+        let node = element
+            .as_widget()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, vp));
+        let layout = Layout::new(&node);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            &Rectangle::new(Point::ORIGIN, vp),
+        );
+
+        let Some(skia) = tiny_skia_renderer_mut(&mut renderer) else {
+            return Err("expected tiny-skia secondary renderer".to_owned());
+        };
+        let mut pixmap = tiny_skia::Pixmap::new(phys_w, phys_h)
+            .ok_or_else(|| "failed to allocate tiny-skia pixmap".to_owned())?;
+        let mut clip_mask = tiny_skia::Mask::new(phys_w, phys_h)
+            .ok_or_else(|| "failed to allocate tiny-skia clip mask".to_owned())?;
+        let mut pixels = pixmap.as_mut();
+        let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+            Size::new(phys_w, phys_h),
+            f64::from(scale),
+        );
+        let bg = crate::theme::KilnPalette::for_mode(app.dark_mode).background;
+        skia.draw::<&str>(
+            &mut pixels,
+            &mut clip_mask,
+            &viewport,
+            &[Rectangle::new(Point::ORIGIN, vp)],
+            bg,
+            &[],
+        );
+
+        if let Ok(dir) = std::env::var("KILN_GUI_HIDPI_PNG_DIR") {
+            let out_dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            let out_path = out_dir.join(format!("hidpi-125x-{label}.png"));
+            // iced_tiny_skia writes BGRA pixels into the framebuffer; swap B/R for PNG readability.
+            if let Some(mut rgba_pm) = tiny_skia::Pixmap::new(phys_w, phys_h) {
+                let src = pixmap.data();
+                let dst = rgba_pm.data_mut();
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    if let ([b, g, r, a], [dr, dg, db, da]) = (s, d) {
+                        *dr = *r;
+                        *dg = *g;
+                        *db = *b;
+                        *da = *a;
+                    }
+                }
+                rgba_pm
+                    .save_png(&out_path)
+                    .map_err(|e| format!("failed to save {}: {e}", out_path.display()))?;
+            }
+        }
+
+        if tab == CockpitTab::Editor {
+            // In Paper mode, canvas_bg is #F5F5F2 (245, 245, 242).
+            let data = pixmap.data();
+            let mut leaked_toolbar = 0usize;
+            let mut leaked_inspector = 0usize;
+            let mut bottom_right_canvas_hits = 0usize;
+            for y in 0..phys_h {
+                for x in 0..phys_w {
+                    let idx = ((y * phys_w + x) * 4) as usize;
+                    let c0 = data.get(idx).copied().unwrap_or(0);
+                    let c1 = data.get(idx + 1).copied().unwrap_or(0);
+                    let c2 = data.get(idx + 2).copied().unwrap_or(0);
+                    let is_canvas_bg = (c0 == 245 && c1 == 245 && c2 == 242)
+                        || (c0 == 242 && c1 == 245 && c2 == 245);
+                    if is_canvas_bg {
+                        if y < 340 {
+                            leaked_toolbar += 1;
+                        }
+                        if x >= 1520 {
+                            leaked_inspector += 1;
+                        }
+                        if (1160..1420).contains(&x) && (800..960).contains(&y) {
+                            bottom_right_canvas_hits += 1;
+                        }
+                    }
+                }
+            }
+            if leaked_toolbar > 0 {
+                return Err(format!(
+                    "Editor canvas_bg leaked {leaked_toolbar} pixels up into toolbar at 1.25x HiDPI"
+                ));
+            }
+            if leaked_inspector > 0 {
+                return Err(format!(
+                    "Editor canvas_bg leaked {leaked_inspector} pixels right into inspector at 1.25x HiDPI"
+                ));
+            }
+            if bottom_right_canvas_hits < 1000 {
+                return Err(format!(
+                    "Editor canvas_bg failed to fill lower-right canvas quadrant at 1.25x HiDPI (hits={bottom_right_canvas_hits})"
+                ));
+            }
+        }
     }
     Ok(())
 }

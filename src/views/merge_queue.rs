@@ -9,14 +9,12 @@
 use std::collections::BTreeSet;
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::canvas::{self, Event as CanvasEvent, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Event as CanvasEvent, Frame, Path, Stroke, Text};
 use iced::widget::{
-    Canvas, button, column, container, horizontal_rule, horizontal_space, progress_bar, row, text,
+    button, column, container, horizontal_rule, horizontal_space, progress_bar, row, text,
     text_input, vertical_rule,
 };
-use iced::{
-    Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, mouse,
-};
+use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Size, mouse};
 
 use crate::core::{
     DEFAULT_MERGE_TRAIN_BATCH_WAIT_MS, DEFAULT_MERGE_TRAIN_GREEN_WINDOW_MS,
@@ -29,8 +27,8 @@ use crate::core::{
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{
-    AdaptiveSplitRatio, FONT_MONO, FONT_MONO_BOLD, FONT_SANS, adaptive_split, panel_header,
-    signal_badge, wrap_row,
+    AdaptiveSplitRatio, ClippedCanvasProgram, FONT_MONO, FONT_MONO_BOLD, FONT_SANS, adaptive_split,
+    clipped_canvas, panel_header, signal_badge, wrap_row,
 };
 use crate::{CockpitApp, Message};
 
@@ -251,7 +249,7 @@ impl MergeTrainStripCanvas<'_> {
     }
 }
 
-impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
+impl ClippedCanvasProgram<Message> for MergeTrainStripCanvas<'_> {
     type State = MergeTrainCanvasState;
 
     fn update(
@@ -287,16 +285,14 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
         }
     }
 
-    fn draw(
+    fn draw_frame(
         &self,
         state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
+        frame: &mut Frame,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
+    ) {
         let p = self.palette;
-        let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
 
         // Background canvas surface (0px sharp frame) & elevated card surface
@@ -326,14 +322,14 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
 
         // --- Box 1: Target base ---
         draw_panel_box(
-            &mut frame,
+            frame,
             Point::new(CANVAS_PAD, lane1_y),
             Size::new(base_w, lane1_h),
             box_bg,
             p.frame,
         );
         draw_header_strip(
-            &mut frame,
+            frame,
             Point::new(CANVAS_PAD, lane1_y),
             base_w,
             "TARGET BASE",
@@ -346,7 +342,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             .as_deref()
             .map_or_else(|| "pending".to_owned(), |s| abbreviate_id(s, 8));
         draw_mono_text(
-            &mut frame,
+            frame,
             &format!("{} @ {base_sha}", self.mt.target_branch),
             Point::new(CANVAS_PAD + 10.0, lane1_y + 44.0),
             12.0,
@@ -370,7 +366,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             p.success
         };
         draw_mono_text(
-            &mut frame,
+            frame,
             state_note,
             Point::new(CANVAS_PAD + 10.0, lane1_y + 68.0),
             10.0,
@@ -378,7 +374,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             true,
         );
         draw_mono_text(
-            &mut frame,
+            frame,
             "CAS FAST-FORWARD",
             Point::new(CANVAS_PAD + 10.0, lane1_y + 92.0),
             9.5,
@@ -388,7 +384,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
 
         // Arrow 1 -> 2
         draw_arrow(
-            &mut frame,
+            frame,
             CANVAS_PAD + base_w + 3.0,
             active_x - 3.0,
             lane1_y + lane1_h * 0.5,
@@ -404,7 +400,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             p.border_emphasis
         };
         draw_panel_box(
-            &mut frame,
+            frame,
             Point::new(active_x, lane1_y),
             Size::new(active_w, lane1_h),
             box_bg,
@@ -418,7 +414,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             None => "ACTIVE BATCH · IDLE".to_owned(),
         };
         draw_header_strip(
-            &mut frame,
+            frame,
             Point::new(active_x, lane1_y),
             active_w,
             &active_title,
@@ -440,7 +436,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             .map_or(0, |b| b.conflict_iterations);
         if self.mt.active_batch_id.is_none() {
             draw_mono_text(
-                &mut frame,
+                frame,
                 "No batch in flight.",
                 Point::new(active_x + 10.0, lane1_y + 48.0),
                 11.0,
@@ -451,7 +447,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
         // Mechanical regeneration meter at bottom of Active Batch box
         let meter_y = lane1_y + lane1_h - 24.0;
         draw_mono_text(
-            &mut frame,
+            frame,
             &format!("MECH REGEN {iters}/{max_iters}"),
             Point::new(active_x + 10.0, meter_y + 5.0),
             9.5,
@@ -495,7 +491,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
 
         // Arrow 2 -> 3
         draw_arrow(
-            &mut frame,
+            frame,
             active_x + active_w + 3.0,
             preview_x - 3.0,
             lane1_y + lane1_h * 0.5,
@@ -514,7 +510,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             p.border_emphasis
         };
         draw_panel_box(
-            &mut frame,
+            frame,
             Point::new(preview_x, lane1_y),
             Size::new(preview_w, lane1_h),
             box_bg,
@@ -529,7 +525,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             None => "NEXT BATCH PREVIEW · EMPTY".to_owned(),
         };
         draw_header_strip(
-            &mut frame,
+            frame,
             Point::new(preview_x, lane1_y),
             preview_w,
             &preview_header,
@@ -558,7 +554,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                     )
                 };
                 draw_mono_text(
-                    &mut frame,
+                    frame,
                     &reason_line,
                     Point::new(preview_x + 10.0, lane1_y + 98.0),
                     9.5,
@@ -571,7 +567,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 );
             } else if !preview.planned_prs.is_empty() {
                 draw_mono_text(
-                    &mut frame,
+                    frame,
                     "All planned PRs are path-disjoint (or mechanical-only).",
                     Point::new(preview_x + 10.0, lane1_y + 98.0),
                     9.5,
@@ -581,7 +577,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             }
         } else {
             draw_mono_text(
-                &mut frame,
+                frame,
                 "Queue has no pending PRs for next batch.",
                 Point::new(preview_x + 10.0, lane1_y + 52.0),
                 10.5,
@@ -599,14 +595,14 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             let phase_x = CANVAS_PAD + root_w + arrow_w;
 
             draw_panel_box(
-                &mut frame,
+                frame,
                 Point::new(CANVAS_PAD, lane2_y),
                 Size::new(root_w, lane2_h),
                 box_bg,
                 p.warning,
             );
             draw_header_strip(
-                &mut frame,
+                frame,
                 Point::new(CANVAS_PAD, lane2_y),
                 root_w,
                 "BISECT ROOT",
@@ -614,7 +610,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 Some(p.warning),
             );
             draw_mono_text(
-                &mut frame,
+                frame,
                 &abbreviate_id(&bisect.root_batch_id, 14),
                 Point::new(CANVAS_PAD + 10.0, lane2_y + 42.0),
                 11.0,
@@ -622,7 +618,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 true,
             );
             draw_mono_text(
-                &mut frame,
+                frame,
                 &format!("base {}", abbreviate_id(&bisect.base_sha, 8)),
                 Point::new(CANVAS_PAD + 10.0, lane2_y + 62.0),
                 9.5,
@@ -631,7 +627,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             );
 
             draw_arrow(
-                &mut frame,
+                frame,
                 CANVAS_PAD + root_w + 3.0,
                 phase_x - 3.0,
                 lane2_y + lane2_h * 0.5,
@@ -639,7 +635,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             );
 
             draw_panel_box(
-                &mut frame,
+                frame,
                 Point::new(phase_x, lane2_y),
                 Size::new(phase_w, lane2_h),
                 box_bg,
@@ -668,7 +664,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 }
             };
             draw_header_strip(
-                &mut frame,
+                frame,
                 Point::new(phase_x, lane2_y),
                 phase_w,
                 &phase_header,
@@ -700,7 +696,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 MergeTrainBisectPhaseView::Unknown { .. } => "Active culprit isolation".to_owned(),
             };
             draw_mono_text(
-                &mut frame,
+                frame,
                 &phase_footer,
                 Point::new(phase_x + 10.0, lane2_y + 68.0),
                 9.5,
@@ -711,21 +707,21 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             if deferred_w > 0.0 {
                 let def_x = phase_x + phase_w + arrow_w;
                 draw_arrow(
-                    &mut frame,
+                    frame,
                     phase_x + phase_w + 3.0,
                     def_x - 3.0,
                     lane2_y + lane2_h * 0.5,
                     p.border_emphasis,
                 );
                 draw_panel_box(
-                    &mut frame,
+                    frame,
                     Point::new(def_x, lane2_y),
                     Size::new(deferred_w, lane2_h),
                     box_bg,
                     p.border_emphasis,
                 );
                 draw_header_strip(
-                    &mut frame,
+                    frame,
                     Point::new(def_x, lane2_y),
                     deferred_w,
                     &format!("DEFERRED TAIL ({})", bisect.deferred.len()),
@@ -770,8 +766,6 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 ..Text::default()
             });
         }
-
-        vec![frame.into_geometry()]
     }
 
     fn mouse_interaction(
@@ -1039,16 +1033,22 @@ impl CockpitApp {
         let train_canvas_card = container(column![
             panel_header(p, "SPECULATIVE TRAIN & BISECT TREE", canvas_subtitle),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
-            Canvas::new(MergeTrainStripCanvas {
-                mt,
-                selected_pr,
-                overlapping_with_selected: overlapping_with_selected.clone(),
-                palette: p,
-            })
+            container(
+                clipped_canvas(MergeTrainStripCanvas {
+                    mt,
+                    selected_pr,
+                    overlapping_with_selected: overlapping_with_selected.clone(),
+                    palette: p,
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(canvas_height))
+            )
             .width(Length::Fill)
-            .height(Length::Fixed(canvas_height)),
+            .height(Length::Fixed(canvas_height))
+            .clip(true),
         ])
         .width(Length::Fill)
+        .clip(true)
         .style(theme::framed_panel_style(p));
 
         // 4. Full-width Unified Queue Table above 2-column Inspector + Live Event Audit split
