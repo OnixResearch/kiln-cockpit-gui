@@ -54,6 +54,7 @@ const VIEWPORTS: [(f32, f32); 5] = [
 const HSCROLL_ID_STR: &str = "cockpit-hscroll";
 const EDGE_TOLERANCE_PX: f32 = 1.0;
 const TEXT_EDGE_TOLERANCE_PX: f32 = 1.5;
+const TEXT_CLIP_TOLERANCE_PX: f32 = 3.0;
 const OVERLAP_TOLERANCE_PX: f32 = 1.0;
 const MIN_BUTTON_WIDTH_PX: f32 = 16.0;
 const MIN_BUTTON_HEIGHT_PX: f32 = 14.0;
@@ -62,6 +63,23 @@ const MIN_INPUT_HEIGHT_PX: f32 = 16.0;
 const SQUISH_MAX_WIDTH_PX: f32 = 28.0;
 const SQUISH_MIN_HEIGHT_PX: f32 = 55.0;
 const RULE_THICKNESS_CUTOFF_PX: f32 = 4.0;
+const MAX_INTERACTIVES_PER_VIEW: usize = 600;
+const MAX_SCROLLABLES_PER_VIEW: usize = 80;
+
+/// Unicode glyphs known to render as hatched tofu boxes in Berkeley Mono or cause
+/// inconsistent fallback rendering in monospaced NASA-1975 cockpit badges/buttons.
+const FORBIDDEN_MONO_GLYPHS: [char; 10] = [
+    '\u{FFFD}', // replacement character
+    '▾',        // U+25BE
+    '▴',        // U+25B4
+    '✓',        // U+2713
+    '●',        // U+25CF
+    '○',        // U+25CB
+    '↑',        // U+2191
+    '↓',        // U+2193
+    '→',        // U+2192
+    '−',        // U+2212
+];
 
 #[derive(Clone, Debug)]
 struct WidgetTags {
@@ -97,6 +115,7 @@ struct ScrolledRegion {
 struct ScrollableScanner {
     hscroll_id: Id,
     scrollables: Vec<ScrolledRegion>,
+    id_counts: BTreeMap<String, usize>,
 }
 
 impl ScrollableScanner {
@@ -104,6 +123,7 @@ impl ScrollableScanner {
         Self {
             hscroll_id: Id::new(HSCROLL_ID_STR),
             scrollables: Vec::new(),
+            id_counts: BTreeMap::new(),
         }
     }
 }
@@ -126,6 +146,10 @@ impl Operation<()> for ScrollableScanner {
         content_bounds: Rectangle,
         _translation: Vector,
     ) {
+        if let Some(candidate) = id {
+            let key = format!("{candidate:?}");
+            *self.id_counts.entry(key).or_insert(0) += 1;
+        }
         let is_horizontal = id.is_some_and(|candidate| candidate == &self.hscroll_id);
         self.scrollables.push(ScrolledRegion {
             bounds,
@@ -149,7 +173,14 @@ struct DrawnTextSample {
     bounds: Rectangle,
     clip_bounds: Rectangle,
     min_bounds: Size,
+    color: iced::Color,
     from_canvas: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DrawnQuadSample {
+    bounds: Rectangle,
+    color: iced::Color,
 }
 
 #[derive(Clone, Debug)]
@@ -157,16 +188,20 @@ struct InteractiveBox {
     kind: &'static str,
     bounds: Rectangle,
     scroll_scope: usize,
-    label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ViolationKind {
     InvalidBounds,
     HorizontalOverflow,
+    TextClippedByContainer,
     VerticalTextSquish,
     CrushedInteractive,
     SiblingOverlap,
+    DuplicateScrollableId,
+    MissingGlyph,
+    LowContrastText,
+    UnboundedListWidgets,
     StaleTerminology,
     BehavioralInvariant,
 }
@@ -254,6 +289,40 @@ fn nearest_text_for_rect(rect: Rectangle, texts: &[DrawnTextSample]) -> String {
     format!("'{truncated}'")
 }
 
+fn relative_luminance(c: iced::Color) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn contrast_ratio(fg: iced::Color, bg: iced::Color) -> f32 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn extract_drawn_quads(renderer: &mut Renderer) -> Vec<DrawnQuadSample> {
+    let mut out = Vec::new();
+    for layer in renderer.layers() {
+        for (quad, bg) in &layer.quads {
+            let color = background_to_color(bg);
+            if color.a >= 0.85 && quad.bounds.width >= 8.0 && quad.bounds.height >= 8.0 {
+                out.push(DrawnQuadSample {
+                    bounds: quad.bounds,
+                    color,
+                });
+            }
+        }
+    }
+    out
+}
+
 fn extract_drawn_texts(renderer: &mut Renderer) -> Vec<DrawnTextSample> {
     let mut out = Vec::new();
     for layer in renderer.layers() {
@@ -265,9 +334,9 @@ fn extract_drawn_texts(renderer: &mut Renderer) -> Vec<DrawnTextSample> {
                     GraphicsText::Paragraph {
                         paragraph,
                         position,
+                        color,
                         clip_bounds,
                         transformation,
-                        ..
                     } => {
                         let tx = *transformation * item_tx;
                         let mut pos = *position * tx;
@@ -301,12 +370,14 @@ fn extract_drawn_texts(renderer: &mut Renderer) -> Vec<DrawnTextSample> {
                             bounds: Rectangle::new(pos, min_bounds),
                             clip_bounds: clip,
                             min_bounds,
+                            color: *color,
                             from_canvas: false,
                         });
                     }
                     GraphicsText::Cached {
                         content,
                         bounds,
+                        color,
                         clip_bounds,
                         ..
                     } => {
@@ -316,15 +387,16 @@ fn extract_drawn_texts(renderer: &mut Renderer) -> Vec<DrawnTextSample> {
                             bounds: b,
                             clip_bounds: *clip_bounds * item_tx,
                             min_bounds: b.size(),
+                            color: *color,
                             from_canvas: true,
                         });
                     }
                     GraphicsText::Editor {
                         editor,
                         position,
+                        color,
                         clip_bounds,
                         transformation,
-                        ..
                     } => {
                         let tx = *transformation * item_tx;
                         let pos = *position * tx;
@@ -337,6 +409,7 @@ fn extract_drawn_texts(renderer: &mut Renderer) -> Vec<DrawnTextSample> {
                             bounds: Rectangle::new(pos, clip.size()),
                             clip_bounds: clip,
                             min_bounds: Size::ZERO,
+                            color: *color,
                             from_canvas: false,
                         });
                     }
@@ -354,6 +427,8 @@ struct WalkCtx<'a> {
     context_label: &'a str,
     scrollables: &'a [ScrolledRegion],
     drawn_texts: &'a [DrawnTextSample],
+    drawn_quads: &'a [DrawnQuadSample],
+    default_bg: iced::Color,
     interactives: Vec<InteractiveBox>,
     violations: Vec<Violation>,
     next_scroll_scope: usize,
@@ -385,11 +460,21 @@ impl<'a> WalkCtx<'a> {
         if child_layouts.len() != 1 {
             return false;
         }
-        self.scrollables.iter().any(|s| {
-            s.is_horizontal
+        let start = self
+            .scrollables
+            .partition_point(|s| s.bounds.y < bounds.y - 1.0);
+        for s in self.scrollables.get(start..).unwrap_or_default() {
+            if s.bounds.y > bounds.y + 1.0 {
+                break;
+            }
+            if s.is_horizontal
                 && rect_approx_eq(s.bounds, bounds)
                 && rect_approx_eq(s.content_bounds, first_child.bounds())
-        })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_any_scrollable_node(&self, bounds: Rectangle, child_layouts: &[Layout<'_>]) -> bool {
@@ -399,12 +484,23 @@ impl<'a> WalkCtx<'a> {
         if child_layouts.len() != 1 {
             return false;
         }
-        self.scrollables.iter().any(|s| {
-            rect_approx_eq(s.bounds, bounds)
+        let start = self
+            .scrollables
+            .partition_point(|s| s.bounds.y < bounds.y - 1.0);
+        for s in self.scrollables.get(start..).unwrap_or_default() {
+            if s.bounds.y > bounds.y + 1.0 {
+                break;
+            }
+            if rect_approx_eq(s.bounds, bounds)
                 && rect_approx_eq(s.content_bounds, first_child.bounds())
-        })
+            {
+                return true;
+            }
+        }
+        false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
         layout: Layout<'_>,
@@ -505,8 +601,8 @@ impl<'a> WalkCtx<'a> {
 
         // 3. Crushed interactive elements check + interactive registry
         if is_button {
-            let label = nearest_text_for_rect(bounds, self.drawn_texts);
             if bounds.width < MIN_BUTTON_WIDTH_PX || bounds.height < MIN_BUTTON_HEIGHT_PX {
+                let label = nearest_text_for_rect(bounds, self.drawn_texts);
                 self.violations.push(Violation {
                     kind: ViolationKind::CrushedInteractive,
                     context: self.context_label.to_owned(),
@@ -516,9 +612,15 @@ impl<'a> WalkCtx<'a> {
                     ),
                 });
             }
-            if !in_hscroll {
+            if !in_hscroll && bounds.y < self.viewport.height + 64.0 {
                 // Check that single-line button text actually clipped within this button fits inside button width
-                for sample in self.drawn_texts {
+                let text_start = self
+                    .drawn_texts
+                    .partition_point(|s| s.bounds.y + s.bounds.height < bounds.y - 2.0);
+                for sample in self.drawn_texts.get(text_start..).unwrap_or_default() {
+                    if sample.bounds.y > bounds.y + bounds.height + 2.0 {
+                        break;
+                    }
                     if sample.from_canvas || sample.content.trim().is_empty() {
                         continue;
                     }
@@ -552,12 +654,11 @@ impl<'a> WalkCtx<'a> {
                 kind: "button",
                 bounds,
                 scroll_scope,
-                label,
             });
         }
         if is_text_input {
-            let label = nearest_text_for_rect(bounds, self.drawn_texts);
             if bounds.width < MIN_INPUT_WIDTH_PX || bounds.height < MIN_INPUT_HEIGHT_PX {
+                let label = nearest_text_for_rect(bounds, self.drawn_texts);
                 self.violations.push(Violation {
                     kind: ViolationKind::CrushedInteractive,
                     context: self.context_label.to_owned(),
@@ -571,7 +672,6 @@ impl<'a> WalkCtx<'a> {
                 kind: "text_input",
                 bounds,
                 scroll_scope,
-                label,
             });
         }
 
@@ -687,26 +787,63 @@ impl<'a> WalkCtx<'a> {
         }
 
         // B. Interactive widgets within the same scroll scope must never overlap!
-        for (i, a) in self.interactives.iter().enumerate() {
-            for b in self.interactives.iter().skip(i + 1) {
-                if a.scroll_scope != b.scroll_scope {
-                    continue;
+        let mut sorted_interactives: Vec<&InteractiveBox> = self.interactives.iter().collect();
+        sorted_interactives.sort_by(|a, b| {
+            a.scroll_scope.cmp(&b.scroll_scope).then_with(|| {
+                a.bounds
+                    .y
+                    .partial_cmp(&b.bounds.y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        for (i, a) in sorted_interactives.iter().enumerate() {
+            let a_bottom = a.bounds.y + a.bounds.height + OVERLAP_TOLERANCE_PX;
+            for b in sorted_interactives.iter().skip(i + 1) {
+                if a.scroll_scope != b.scroll_scope || b.bounds.y > a_bottom {
+                    break;
                 }
                 let (ow, oh) = rect_overlap_wh(a.bounds, b.bounds);
                 if ow > OVERLAP_TOLERANCE_PX && oh > OVERLAP_TOLERANCE_PX {
+                    let la = nearest_text_for_rect(a.bounds, self.drawn_texts);
+                    let lb = nearest_text_for_rect(b.bounds, self.drawn_texts);
                     self.violations.push(Violation {
                         kind: ViolationKind::SiblingOverlap,
                         context: self.context_label.to_owned(),
                         detail: format!(
-                            "interactive overlap ({ow:.1}x{oh:.1}px): {} {:?} ({}) vs {} {:?} ({})",
-                            a.kind, a.bounds, a.label, b.kind, b.bounds, b.label
+                            "interactive overlap ({ow:.1}x{oh:.1}px): {} {:?} ({la}) vs {} {:?} ({lb})",
+                            a.kind, a.bounds, b.kind, b.bounds
                         ),
                     });
                 }
             }
         }
 
-        // C. Drawn text checks: stale terminology, vertical 1-char squish, and viewport right-edge clipping
+        // B2. Bounded widget & scrollable count invariant (catches unpaginated 2,800-card freezes!)
+        if self.interactives.len() > MAX_INTERACTIVES_PER_VIEW {
+            self.violations.push(Violation {
+                kind: ViolationKind::UnboundedListWidgets,
+                context: self.context_label.to_owned(),
+                detail: format!(
+                    "unbounded interactive widgets in view: {} > max {MAX_INTERACTIVES_PER_VIEW}",
+                    self.interactives.len()
+                ),
+            });
+        }
+        if self.scrollables.len() > MAX_SCROLLABLES_PER_VIEW {
+            self.violations.push(Violation {
+                kind: ViolationKind::UnboundedListWidgets,
+                context: self.context_label.to_owned(),
+                detail: format!(
+                    "unbounded scrollables in view: {} > max {MAX_SCROLLABLES_PER_VIEW}",
+                    self.scrollables.len()
+                ),
+            });
+        }
+
+        // C. Drawn text checks: stale terminology, missing/tofu glyphs, container clipping,
+        //    vertical 1-char squish, and viewport right-edge clipping
+        self.hscroll_rects
+            .sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
         for sample in self.drawn_texts {
             let trimmed = sample.content.trim();
             if trimmed.is_empty() {
@@ -720,16 +857,69 @@ impl<'a> WalkCtx<'a> {
                 });
             }
             if !sample.from_canvas {
-                let inside_hscroll = self.hscroll_rects.iter().any(|hr| {
-                    sample.bounds.y >= hr.y - 2.0
-                        && sample.bounds.y <= hr.y + hr.height + 2.0
-                        && sample.clip_bounds.x >= hr.x - 1.5
-                        && sample.clip_bounds.x + sample.clip_bounds.width <= hr.x + hr.width + 1.5
-                });
+                if let Some(bad_ch) = trimmed
+                    .chars()
+                    .find(|ch| FORBIDDEN_MONO_GLYPHS.contains(ch))
+                {
+                    let snippet: String = trimmed.chars().take(48).collect();
+                    self.violations.push(Violation {
+                        kind: ViolationKind::MissingGlyph,
+                        context: self.context_label.to_owned(),
+                        detail: format!(
+                            "forbidden/tofu glyph '{}' (U+{:04X}) in UI text: '{snippet}'",
+                            bad_ch, bad_ch as u32
+                        ),
+                    });
+                }
+                let h_start = self
+                    .hscroll_rects
+                    .partition_point(|hr| hr.y + hr.height < sample.bounds.y - 2.0);
+                let inside_hscroll = self
+                    .hscroll_rects
+                    .get(h_start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take_while(|hr| hr.y <= sample.bounds.y + 2.0)
+                    .any(|hr| {
+                        sample.bounds.y >= hr.y - 2.0
+                            && sample.bounds.y <= hr.y + hr.height + 2.0
+                            && sample.clip_bounds.x >= hr.x - 1.5
+                            && sample.clip_bounds.x + sample.clip_bounds.width
+                                <= hr.x + hr.width + 1.5
+                    });
                 let inside_input = self.input_or_editor_rects.iter().any(|ir| {
                     let (ow, oh) = rect_overlap_wh(sample.bounds, *ir);
                     ow > 0.5 && oh > 0.5
                 });
+                if !inside_input
+                    && sample.color.a >= 0.85
+                    && sample.bounds.y >= 0.0
+                    && sample.bounds.y + sample.bounds.height <= self.viewport.height + 2.0
+                {
+                    let center = Point::new(
+                        sample.bounds.x + sample.bounds.width * 0.5,
+                        sample.bounds.y + sample.bounds.height * 0.5,
+                    );
+                    let bg = self
+                        .drawn_quads
+                        .iter()
+                        .rev()
+                        .find(|q| point_inside_rect(center, q.bounds, 0.5))
+                        .map_or(self.default_bg, |q| q.color);
+                    let ratio = contrast_ratio(sample.color, bg);
+                    if ratio < 2.2 {
+                        let snippet: String = trimmed.chars().take(48).collect();
+                        self.violations.push(Violation {
+                            kind: ViolationKind::LowContrastText,
+                            context: self.context_label.to_owned(),
+                            detail: format!(
+                                "unreadable low-contrast text (ratio {ratio:.2}:1, fg={:?}, bg={:?}): '{snippet}'",
+                                sample.color.into_rgba8(),
+                                bg.into_rgba8()
+                            ),
+                        });
+                    }
+                }
                 if trimmed.chars().count() >= 3
                     && sample.min_bounds.width > RULE_THICKNESS_CUTOFF_PX
                     && sample.min_bounds.width < SQUISH_MAX_WIDTH_PX
@@ -742,6 +932,24 @@ impl<'a> WalkCtx<'a> {
                         detail: format!(
                             "text paragraph squished vertically ({:.1}x{:.1}): '{snippet}'",
                             sample.min_bounds.width, sample.min_bounds.height
+                        ),
+                    });
+                }
+                if !inside_hscroll
+                    && !inside_input
+                    && !trimmed.contains('\n')
+                    && sample.clip_bounds.width > 12.0
+                    && sample.clip_bounds.width < self.viewport.width - 20.0
+                    && sample.bounds.y + sample.bounds.height <= self.viewport.height + 2.0
+                    && sample.min_bounds.width > sample.clip_bounds.width + TEXT_CLIP_TOLERANCE_PX
+                {
+                    let snippet: String = trimmed.chars().take(48).collect();
+                    self.violations.push(Violation {
+                        kind: ViolationKind::TextClippedByContainer,
+                        context: self.context_label.to_owned(),
+                        detail: format!(
+                            "text clipped horizontally by container ({:.1}px > clip {:.1}px): '{snippet}'",
+                            sample.min_bounds.width, sample.clip_bounds.width
                         ),
                     });
                 }
@@ -797,7 +1005,21 @@ fn inspect_app_view(
         mouse::Cursor::Unavailable,
         &viewport_rect,
     );
-    let drawn_texts = extract_drawn_texts(&mut renderer);
+    let drawn_quads = extract_drawn_quads(&mut renderer);
+    let mut drawn_texts = extract_drawn_texts(&mut renderer);
+    let default_bg = crate::theme::KilnPalette::for_mode(app.dark_mode).background;
+    scanner.scrollables.sort_by(|a, b| {
+        a.bounds
+            .y
+            .partial_cmp(&b.bounds.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    drawn_texts.sort_by(|a, b| {
+        a.bounds
+            .y
+            .partial_cmp(&b.bounds.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     // 3. Walk layout + tree and check all invariants
     let mut ctx = WalkCtx {
@@ -806,12 +1028,25 @@ fn inspect_app_view(
         context_label,
         scrollables: &scanner.scrollables,
         drawn_texts: &drawn_texts,
+        drawn_quads: &drawn_quads,
+        default_bg,
         interactives: Vec::new(),
         violations: Vec::new(),
         next_scroll_scope: 0,
         hscroll_rects: Vec::new(),
         input_or_editor_rects: Vec::new(),
     };
+    for (id_label, count) in &scanner.id_counts {
+        if *count > 1 {
+            ctx.violations.push(Violation {
+                kind: ViolationKind::DuplicateScrollableId,
+                context: context_label.to_owned(),
+                detail: format!(
+                    "duplicate scrollable::Id {id_label} used {count} times in the same view"
+                ),
+            });
+        }
+    }
     ctx.walk(layout, Some(&tree), false, false, 0.0, viewport.width, 0, 0);
     ctx.finalize_global_checks();
     if ctx.interactives.is_empty() {
@@ -853,6 +1088,22 @@ fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
     ];
 
     let machines = vec![
+        MachineRow {
+            name: "aspen1".to_owned(),
+            health: "unavailable".to_owned(),
+            draining: false,
+            cpu_pct: None,
+            mem_pct: None,
+            gpu_pct: None,
+            overloaded: false,
+            free_slots: 0,
+            cap_slots: 0,
+            drift_state: Some("unknown".to_owned()),
+            drift_detail: Some("missing machine spec".to_owned()),
+            conditions: Vec::new(),
+            pause_reason: None,
+            taint_count: 0,
+        },
         MachineRow {
             name: "britton-desktop-primary-workstation".to_owned(),
             health: "available".to_owned(),
@@ -1033,7 +1284,7 @@ fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
 
     let mut work = Vec::new();
     let mut work_meta = BTreeMap::new();
-    for i in 0..220usize {
+    for i in 0..346usize {
         let (repo, slug) = repos
             .get(i % repos.len())
             .copied()
@@ -1442,26 +1693,25 @@ fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
         })
         .collect();
 
-    let stages = ["proposal", "design", "tasks", "ready", "archived"];
+    let stages = ["proposal", "design", "tasks", "ready"];
     let mut cairn_changes = Vec::new();
-    for i in 0..15usize {
+    for i in 0..210usize {
         let (repo, slug) = repos
             .get(i % repos.len())
             .copied()
             .unwrap_or(("onixresearch/kiln", "kiln"));
         let stage = stages.get(i % stages.len()).copied().unwrap_or("ready");
-        let archived = stage == "archived";
         cairn_changes.push(CairnChangeSummaryView {
             repository: repo.to_owned(),
-            change_id: format!("add-{slug}-deterministic-fuzzer-pipeline-{i:02}"),
+            change_id: format!("add-{slug}-deterministic-fuzzer-pipeline-{i:03}"),
             stage: stage.to_owned(),
-            archived,
+            archived: false,
             has_proposal: true,
-            has_design: i % 5 >= 1,
-            has_tasks: i % 5 >= 2,
-            task_done: if stage == "ready" || archived { 6 } else { (i % 5) as u32 },
+            has_design: i % 4 >= 1,
+            has_tasks: i % 4 >= 2,
+            task_done: if stage == "ready" { 6 } else { (i % 5) as u32 },
             task_total: 6,
-            depends_on: if i > 0 {
+            depends_on: if i > 0 && i % 3 == 0 {
                 vec![
                     format!("dep-base-{:02}", i - 1),
                     format!("dep-shared-schema-{:02}", i % 3),
@@ -1473,6 +1723,26 @@ fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
                 "Implement end-to-end Cairn lifecycle automation & Bombadil layout invariant verification for {slug}"
             ),
             updated_ms: now_ms.saturating_sub(i as u64 * 60_000),
+        });
+    }
+    for i in 0..200usize {
+        let (repo, slug) = repos
+            .get(i % repos.len())
+            .copied()
+            .unwrap_or(("onixresearch/kiln", "kiln"));
+        cairn_changes.push(CairnChangeSummaryView {
+            repository: repo.to_owned(),
+            change_id: format!("archived-{slug}-legacy-wave-{i:03}"),
+            stage: "archived".to_owned(),
+            archived: true,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 6,
+            task_total: 6,
+            depends_on: Vec::new(),
+            summary: format!("Archived historical Cairn lifecycle change #{i:03} for {slug}"),
+            updated_ms: now_ms.saturating_sub((i as u64 + 500) * 60_000),
         });
     }
 
@@ -1526,11 +1796,18 @@ fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
         "total_gpu_slots": 8,
         "active_gpu_slots": 5,
         "tenants": [
-            { "tenant": "britton", "weight": 2, "active_attempts": 10, "max_active_attempts": 16, "active_gpu_slots": 3, "max_gpu_slots": 4, "queued_work": 42, "dominant_share_pct": 38 },
-            { "tenant": "onix-core", "weight": 1, "active_attempts": 6, "max_active_attempts": 12, "active_gpu_slots": 1, "max_gpu_slots": 2, "queued_work": 31, "dominant_share_pct": 17 },
-            { "tenant": "rsi-lab", "weight": 1, "active_attempts": 4, "max_active_attempts": 8, "active_gpu_slots": 1, "max_gpu_slots": 2, "queued_work": 25, "dominant_share_pct": 13 },
-            { "tenant": "noble-lang", "weight": 1, "active_attempts": 2, "max_active_attempts": 8, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 19, "dominant_share_pct": 6 },
-            { "tenant": "cairn-ci", "weight": 1, "active_attempts": 0, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 0, "queued_work": 14, "dominant_share_pct": 0 }
+            { "tenant": "brittonr/kiln-fleet-sandbox", "weight": 2, "active_attempts": 6, "max_active_attempts": 16, "active_gpu_slots": 2, "max_gpu_slots": 4, "queued_work": 1, "dominant_share_pct": 38 },
+            { "tenant": "onixcomputer/onix-core", "weight": 1, "active_attempts": 4, "max_active_attempts": 12, "active_gpu_slots": 1, "max_gpu_slots": 2, "queued_work": 105, "dominant_share_pct": 17 },
+            { "tenant": "onixresearch/mantle", "weight": 1, "active_attempts": 3, "max_active_attempts": 8, "active_gpu_slots": 1, "max_gpu_slots": 2, "queued_work": 62, "dominant_share_pct": 13 },
+            { "tenant": "onixresearch/noble-lang", "weight": 1, "active_attempts": 2, "max_active_attempts": 8, "active_gpu_slots": 1, "max_gpu_slots": 1, "queued_work": 56, "dominant_share_pct": 11 },
+            { "tenant": "onixcomputer/onix-modules", "weight": 1, "active_attempts": 2, "max_active_attempts": 8, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 28, "dominant_share_pct": 6 },
+            { "tenant": "onixresearch/kiln", "weight": 1, "active_attempts": 2, "max_active_attempts": 8, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 26, "dominant_share_pct": 6 },
+            { "tenant": "brittonr/aspen", "weight": 1, "active_attempts": 1, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 23, "dominant_share_pct": 3 },
+            { "tenant": "onixresearch/lattice", "weight": 1, "active_attempts": 1, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 22, "dominant_share_pct": 3 },
+            { "tenant": "onixresearch/bounded-exec", "weight": 1, "active_attempts": 1, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 5, "dominant_share_pct": 3 },
+            { "tenant": "onixresearch/cairn", "weight": 1, "active_attempts": 0, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 4, "dominant_share_pct": 0 },
+            { "tenant": "onixresearch/rsi-lab", "weight": 1, "active_attempts": 0, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 11, "dominant_share_pct": 0 },
+            { "tenant": "onixresearch/kiln-cockpit-gui", "weight": 1, "active_attempts": 0, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 3, "dominant_share_pct": 0 }
         ]
     }))
     .map_err(|e| format!("fairness fixture json: {e}"))?;
@@ -2489,6 +2766,849 @@ fn empty_readonly_paused_and_wave_receipt_edge_states_pass_invariants() -> Resul
 
     if !violations.is_empty() {
         return Err(format_violations_report(&violations));
+    }
+    Ok(())
+}
+
+#[test]
+fn live_scale_zero_gpu_and_pinned_confirm_bar_invariants() -> Result<(), String> {
+    let tags = WidgetTags::probe();
+    let mut violations = Vec::new();
+    let vp = Size::new(1100.0, 760.0);
+
+    // 1. Zero-GPU cluster fairness strip must wrap cleanly and NOT spam "GPU 0/" on every tenant
+    let mut app = build_populated_app(CockpitTab::Work)?;
+    if let Some(fair) = app.snapshot.fairness.as_mut() {
+        fair.total_gpu_slots = 0;
+        fair.active_gpu_slots = 0;
+        for t in &mut fair.tenants {
+            t.active_gpu_slots = 0;
+        }
+    }
+    violations.extend(inspect_app_view(
+        &app,
+        vp,
+        &tags,
+        "live-scale-zero-gpu-work",
+    ));
+
+    let texts = {
+        let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+        let theme = app.theme();
+        let element = app.view();
+        let mut tree = Tree::new(&element);
+        let node = element
+            .as_widget()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, vp));
+        let layout = Layout::new(&node);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(vp),
+        );
+        extract_drawn_texts(&mut renderer)
+    };
+    if texts.iter().any(|t| t.content.contains("GPU 0/")) {
+        violations.push(Violation {
+            kind: ViolationKind::BehavioralInvariant,
+            context: "live-scale-zero-gpu-work".to_owned(),
+            detail: "fairness tenant pill still renders 'GPU 0/' when cluster has 0 GPU slots"
+                .to_owned(),
+        });
+    }
+
+    // 2. Pinned confirmation modal must render visible above the fold on every tab
+    app.tab = CockpitTab::Cairn;
+    app.pending = Some(PendingMutation::CairnPromote {
+        repository: "onixresearch/kiln".to_owned(),
+        change_id: "add-kiln-deterministic-fuzzer-pipeline-000".to_owned(),
+        priority: 75,
+        interactive: true,
+        permitted_paths: Vec::new(),
+        budget_attempts: 3,
+    });
+    violations.extend(inspect_app_view(
+        &app,
+        vp,
+        &tags,
+        "live-scale-pinned-confirm-cairn",
+    ));
+    let confirm_texts = {
+        let mut confirm_renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+        let confirm_theme = app.theme();
+        let confirm_el = app.view();
+        let mut confirm_tree = Tree::new(&confirm_el);
+        let confirm_node = confirm_el.as_widget().layout(
+            &mut confirm_tree,
+            &confirm_renderer,
+            &Limits::new(Size::ZERO, vp),
+        );
+        let confirm_layout = Layout::new(&confirm_node);
+        confirm_el.as_widget().draw(
+            &confirm_tree,
+            &mut confirm_renderer,
+            &confirm_theme,
+            &renderer::Style::default(),
+            confirm_layout,
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(vp),
+        );
+        extract_drawn_texts(&mut confirm_renderer)
+    };
+    let confirm_visible = confirm_texts.iter().any(|t| {
+        t.content.contains("CONFIRM")
+            && t.bounds.y >= 0.0
+            && t.bounds.y + t.bounds.height <= vp.height
+    });
+    if !confirm_visible {
+        violations.push(Violation {
+            kind: ViolationKind::BehavioralInvariant,
+            context: "live-scale-pinned-confirm-cairn".to_owned(),
+            detail: "CONFIRM action banner is not visible inside viewport height".to_owned(),
+        });
+    }
+
+    // 3. Cairn stage filter transitions & bounded widget count across 410 changes (210 active + 200 archived)
+    let _ = app.update(Message::SetCairnStageFilter(CairnStageFilter::All));
+    violations.extend(inspect_app_view(&app, vp, &tags, "live-scale-cairn-all"));
+    let _ = app.update(Message::SetCairnStageFilter(CairnStageFilter::Archived));
+    violations.extend(inspect_app_view(
+        &app,
+        vp,
+        &tags,
+        "live-scale-cairn-archived",
+    ));
+
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Pure-Rust Headless PNG Rasterizer & Live-Data Visual Audit Harness
+// ============================================================================
+
+struct RgbaCanvas {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl RgbaCanvas {
+    fn new(width: usize, height: usize, bg: iced::Color) -> Self {
+        let [r, g, b, _a] = bg.into_rgba8();
+        let mut pixels = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
+        for chunk in pixels.chunks_exact_mut(4) {
+            if let [pr, pg, pb, pa] = chunk {
+                *pr = r;
+                *pg = g;
+                *pb = b;
+                *pa = 255;
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn blend_pixel(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, alpha: f32) {
+        if x < 0 || y < 0 || alpha <= 0.001 {
+            return;
+        }
+        let ux = x as usize;
+        let uy = y as usize;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let idx = (uy.saturating_mul(self.width).saturating_add(ux)).saturating_mul(4);
+        let a = alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        if let Some(dst) = self.pixels.get_mut(idx..idx + 4)
+            && let [dr, dg, db, da] = dst
+        {
+            *dr = (f32::from(r) * a + f32::from(*dr) * inv).round() as u8;
+            *dg = (f32::from(g) * a + f32::from(*dg) * inv).round() as u8;
+            *db = (f32::from(b) * a + f32::from(*db) * inv).round() as u8;
+            *da = 255;
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rectangle, clip: Rectangle, color: iced::Color) {
+        let Some(visible) = rect.intersection(&clip) else {
+            return;
+        };
+        let [r, g, b, _] = color.into_rgba8();
+        let alpha = color.a;
+        if alpha <= 0.001 {
+            return;
+        }
+        let x0 = (visible.x.floor() as i32).max(0);
+        let y0 = (visible.y.floor() as i32).max(0);
+        let x1 = ((visible.x + visible.width).ceil() as i32).min(self.width as i32);
+        let y1 = ((visible.y + visible.height).ceil() as i32).min(self.height as i32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_pixel(x, y, r, g, b, alpha);
+            }
+        }
+    }
+
+    fn stroke_rect(&mut self, rect: Rectangle, clip: Rectangle, width: f32, color: iced::Color) {
+        if width <= 0.0 || color.a <= 0.001 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let w = width.max(1.0);
+        self.fill_rect(
+            Rectangle::new(rect.position(), Size::new(rect.width, w)),
+            clip,
+            color,
+        );
+        self.fill_rect(
+            Rectangle::new(
+                Point::new(rect.x, (rect.y + rect.height - w).max(rect.y)),
+                Size::new(rect.width, w),
+            ),
+            clip,
+            color,
+        );
+        self.fill_rect(
+            Rectangle::new(rect.position(), Size::new(w, rect.height)),
+            clip,
+            color,
+        );
+        self.fill_rect(
+            Rectangle::new(
+                Point::new((rect.x + rect.width - w).max(rect.x), rect.y),
+                Size::new(w, rect.height),
+            ),
+            clip,
+            color,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cosmic_buffer(
+        &mut self,
+        font_system: &mut iced::advanced::graphics::text::cosmic_text::FontSystem,
+        swash: &mut iced::advanced::graphics::text::cosmic_text::SwashCache,
+        buffer: &iced::advanced::graphics::text::cosmic_text::Buffer,
+        bounds: Rectangle,
+        color: iced::Color,
+        horizontal_alignment: iced::alignment::Horizontal,
+        vertical_alignment: iced::alignment::Vertical,
+        clip: Rectangle,
+        transformation: iced::Transformation,
+    ) {
+        use iced::advanced::graphics::text::cosmic_text::SwashContent;
+
+        let bounds = bounds * transformation;
+        let x = match horizontal_alignment {
+            iced::alignment::Horizontal::Left => bounds.x,
+            iced::alignment::Horizontal::Center => bounds.x - bounds.width * 0.5,
+            iced::alignment::Horizontal::Right => bounds.x - bounds.width,
+        };
+        let y = match vertical_alignment {
+            iced::alignment::Vertical::Top => bounds.y,
+            iced::alignment::Vertical::Center => bounds.y - bounds.height * 0.5,
+            iced::alignment::Vertical::Bottom => bounds.y - bounds.height,
+        };
+        let scale = transformation.scale_factor();
+        let clip_x0 = clip.x.floor() as i32;
+        let clip_y0 = clip.y.floor() as i32;
+        let clip_x1 = (clip.x + clip.width).ceil() as i32;
+        let clip_y1 = (clip.y + clip.height).ceil() as i32;
+
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let physical = glyph.physical((x, y), scale);
+                let Some(image) = swash.get_image_uncached(font_system, physical.cache_key) else {
+                    continue;
+                };
+                let w = image.placement.width as usize;
+                let h = image.placement.height as usize;
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let gx = physical.x + image.placement.left;
+                let gy = physical.y - image.placement.top + (run.line_y * scale).round() as i32;
+
+                let base_color = glyph.color_opt.map_or(color, |c| {
+                    let [r, g, b, a] = c.as_rgba();
+                    iced::Color::from_rgba8(r, g, b, f32::from(a) / 255.0)
+                });
+                let [cr, cg, cb, _] = base_color.into_rgba8();
+
+                match image.content {
+                    SwashContent::Mask => {
+                        for row_idx in 0..h {
+                            let py = gy + row_idx as i32;
+                            if py < clip_y0 || py >= clip_y1 {
+                                continue;
+                            }
+                            for col_idx in 0..w {
+                                let px = gx + col_idx as i32;
+                                if px < clip_x0 || px >= clip_x1 {
+                                    continue;
+                                }
+                                if let Some(&cov) = image.data.get(row_idx * w + col_idx)
+                                    && cov > 0
+                                {
+                                    let a = (f32::from(cov) / 255.0) * base_color.a;
+                                    self.blend_pixel(px, py, cr, cg, cb, a);
+                                }
+                            }
+                        }
+                    }
+                    SwashContent::Color => {
+                        for row_idx in 0..h {
+                            let py = gy + row_idx as i32;
+                            if py < clip_y0 || py >= clip_y1 {
+                                continue;
+                            }
+                            for col_idx in 0..w {
+                                let px = gx + col_idx as i32;
+                                if px < clip_x0 || px >= clip_x1 {
+                                    continue;
+                                }
+                                let off = (row_idx * w + col_idx) * 4;
+                                if let Some(&[r, g, b, a_byte]) = image.data.get(off..off + 4)
+                                    && a_byte > 0
+                                {
+                                    let a = (f32::from(a_byte) / 255.0) * base_color.a;
+                                    self.blend_pixel(px, py, r, g, b, a);
+                                }
+                            }
+                        }
+                    }
+                    SwashContent::SubpixelMask => {}
+                }
+            }
+        }
+    }
+
+    fn encode_png(&self) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(self.height * (1 + self.width * 4));
+        for y in 0..self.height {
+            raw.push(0u8); // PNG filter None
+            let start = y * self.width * 4;
+            let end = start + self.width * 4;
+            if let Some(row_slice) = self.pixels.get(start..end) {
+                raw.extend_from_slice(row_slice);
+            }
+        }
+
+        let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65535);
+            let is_final = offset + chunk_len >= raw.len();
+            zlib.push(u8::from(is_final));
+            let len_u16 = chunk_len as u16;
+            let nlen_u16 = !len_u16;
+            zlib.extend_from_slice(&len_u16.to_le_bytes());
+            zlib.extend_from_slice(&nlen_u16.to_le_bytes());
+            if let Some(slice) = raw.get(offset..offset + chunk_len) {
+                zlib.extend_from_slice(slice);
+            }
+            offset += chunk_len;
+        }
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &byte in &raw {
+            s1 = (s1 + u32::from(byte)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler = (s2 << 16) | s1;
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png = Vec::with_capacity(zlib.len() + 64);
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(self.width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(self.height as u32).to_be_bytes());
+        ihdr.push(8);
+        ihdr.push(6);
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        push_png_chunk(&mut png, *b"IHDR", &ihdr);
+        push_png_chunk(&mut png, *b"IDAT", &zlib);
+        push_png_chunk(&mut png, *b"IEND", &[]);
+        png
+    }
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(data);
+    let mut crc_buf = Vec::with_capacity(4 + data.len());
+    crc_buf.extend_from_slice(&tag);
+    crc_buf.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(&crc_buf).to_be_bytes());
+}
+
+fn background_to_color(bg: &iced::Background) -> iced::Color {
+    match bg {
+        iced::Background::Color(c) => *c,
+        iced::Background::Gradient(g) => match g {
+            iced::Gradient::Linear(lin) => lin
+                .stops
+                .iter()
+                .flatten()
+                .next()
+                .map_or(iced::Color::TRANSPARENT, |s| s.color),
+        },
+    }
+}
+
+fn render_app_to_png(
+    app: &CockpitApp,
+    viewport: Size,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    use iced::advanced::graphics::text::{Cache as TextCache, cache, cosmic_text, font_system};
+
+    let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let theme = app.theme();
+    let palette = crate::theme::KilnPalette::for_mode(app.dark_mode);
+    let element = app.view();
+    let mut tree = Tree::new(&element);
+    let limits = Limits::new(Size::ZERO, viewport);
+    let node = element.as_widget().layout(&mut tree, &renderer, &limits);
+    let layout = Layout::new(&node);
+
+    let viewport_rect = Rectangle::with_size(viewport);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        layout,
+        mouse::Cursor::Unavailable,
+        &viewport_rect,
+    );
+
+    let width = viewport.width.round().max(1.0) as usize;
+    let height = viewport.height.round().max(1.0) as usize;
+    let mut canvas = RgbaCanvas::new(width, height, palette.background);
+    let mut swash = cosmic_text::SwashCache::new();
+    let mut text_cache = TextCache::new();
+
+    for layer in renderer.layers() {
+        let Some(layer_clip) = layer.bounds.intersection(&viewport_rect) else {
+            continue;
+        };
+
+        for (quad, bg) in &layer.quads {
+            let color = background_to_color(bg);
+            canvas.fill_rect(quad.bounds, layer_clip, color);
+            if quad.border.width > 0.0 {
+                canvas.stroke_rect(
+                    quad.bounds,
+                    layer_clip,
+                    quad.border.width,
+                    quad.border.color,
+                );
+            }
+        }
+
+        for item in &layer.primitives {
+            let tx = item.transformation();
+            let Some(prim_clip) = (item.clip_bounds() * tx).intersection(&layer_clip) else {
+                continue;
+            };
+            for prim in item.as_slice() {
+                let bounds = prim.visible_bounds() * tx;
+                let tint = iced::Color::from_rgba(
+                    palette.primary.r,
+                    palette.primary.g,
+                    palette.primary.b,
+                    0.16,
+                );
+                canvas.fill_rect(bounds, prim_clip, tint);
+                canvas.stroke_rect(bounds, prim_clip, 1.0, palette.border);
+            }
+        }
+
+        let Ok(mut fs_guard) = font_system().write() else {
+            return Err("failed to lock cosmic_text font_system".to_owned());
+        };
+        let fs = fs_guard.raw();
+
+        for item in &layer.text {
+            let item_tx = item.transformation();
+            let item_clip = item.clip_bounds() * item_tx;
+            for txt in item.as_slice() {
+                match txt {
+                    GraphicsText::Paragraph {
+                        paragraph,
+                        position,
+                        color,
+                        clip_bounds,
+                        transformation,
+                    } => {
+                        let Some(para) = paragraph.upgrade() else {
+                            continue;
+                        };
+                        let tx = *transformation * item_tx;
+                        let Some(clip) = (*clip_bounds * tx)
+                            .intersection(&item_clip)
+                            .and_then(|c| c.intersection(&layer_clip))
+                        else {
+                            continue;
+                        };
+                        canvas.draw_cosmic_buffer(
+                            fs,
+                            &mut swash,
+                            para.buffer(),
+                            Rectangle::new(*position, paragraph.min_bounds),
+                            *color,
+                            paragraph.horizontal_alignment,
+                            paragraph.vertical_alignment,
+                            clip,
+                            tx,
+                        );
+                    }
+                    GraphicsText::Editor {
+                        editor,
+                        position,
+                        color,
+                        clip_bounds,
+                        transformation,
+                    } => {
+                        let Some(ed) = editor.upgrade() else {
+                            continue;
+                        };
+                        let tx = *transformation * item_tx;
+                        let Some(clip) = (*clip_bounds * tx)
+                            .intersection(&item_clip)
+                            .and_then(|c| c.intersection(&layer_clip))
+                        else {
+                            continue;
+                        };
+                        canvas.draw_cosmic_buffer(
+                            fs,
+                            &mut swash,
+                            ed.buffer(),
+                            Rectangle::new(*position, editor.bounds),
+                            *color,
+                            iced::alignment::Horizontal::Left,
+                            iced::alignment::Vertical::Top,
+                            clip,
+                            tx,
+                        );
+                    }
+                    GraphicsText::Cached {
+                        content,
+                        bounds,
+                        color,
+                        size,
+                        line_height,
+                        font,
+                        horizontal_alignment,
+                        vertical_alignment,
+                        shaping,
+                        clip_bounds,
+                    } => {
+                        let Some(clip) = (*clip_bounds * item_tx)
+                            .intersection(&item_clip)
+                            .and_then(|c| c.intersection(&layer_clip))
+                        else {
+                            continue;
+                        };
+                        let key = cache::Key {
+                            bounds: bounds.size(),
+                            content,
+                            font: *font,
+                            size: f32::from(*size),
+                            line_height: f32::from(*line_height),
+                            shaping: *shaping,
+                        };
+                        let (_, entry) = text_cache.allocate(fs, key);
+                        canvas.draw_cosmic_buffer(
+                            fs,
+                            &mut swash,
+                            &entry.buffer,
+                            Rectangle {
+                                width: entry.min_bounds.width,
+                                height: entry.min_bounds.height,
+                                ..*bounds
+                            },
+                            *color,
+                            *horizontal_alignment,
+                            *vertical_alignment,
+                            clip,
+                            item_tx,
+                        );
+                    }
+                    GraphicsText::Raw { .. } => {}
+                }
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
+    let bytes = canvas.encode_png();
+    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[test]
+#[ignore = "live-data visual audit against http://127.0.0.1:8095; run with --ignored --nocapture"]
+fn capture_live_audit_screenshots() -> Result<(), String> {
+    let out_dir_str =
+        std::env::var("KILN_GUI_AUDIT_DIR").unwrap_or_else(|_| "/tmp/kiln-gui-audit".to_owned());
+    let out_dir = std::path::PathBuf::from(&out_dir_str);
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create audit dir {}: {e}", out_dir.display()))?;
+
+    let base_url = "http://127.0.0.1:8095";
+    let snapshot = crate::client::fetch_snapshot_for_connection(base_url, HC_ALL_CONNECTION_ID);
+    let fairness_tenants = snapshot.fairness.as_ref().map_or(0, |f| f.tenants.len());
+    let slurm_parts = snapshot
+        .slurm_status
+        .as_ref()
+        .map_or(0, |s| s.partitions.len());
+    let slurm_jobs = snapshot.slurm_status.as_ref().map_or(0, |s| s.jobs.len());
+
+    println!(
+        "LIVE SNAPSHOT: machines={} claims={} work={} fairness_tenants={} projects={} cairn_changes={} panes={} attempts={} slurm_parts={} slurm_jobs={} merge_train={} error={:?}",
+        snapshot.machines.len(),
+        snapshot.claims.len(),
+        snapshot.work.len(),
+        fairness_tenants,
+        snapshot.projects.len(),
+        snapshot.cairn_changes.len(),
+        snapshot.panes.len(),
+        snapshot.attempts.len(),
+        slurm_parts,
+        slurm_jobs,
+        snapshot.merge_train.is_some(),
+        snapshot.error,
+    );
+
+    let live_cairn_detail = snapshot
+        .cairn_changes
+        .iter()
+        .find(|chg| !chg.archived)
+        .or_else(|| snapshot.cairn_changes.first())
+        .and_then(|chg| {
+            crate::client::fetch_cairn_detail(
+                base_url,
+                &chg.repository,
+                &chg.change_id,
+                chg.archived,
+            )
+            .ok()
+            .map(|detail| {
+                (
+                    chg.repository.clone(),
+                    chg.change_id.clone(),
+                    chg.archived,
+                    detail,
+                )
+            })
+        });
+
+    let tags = WidgetTags::probe();
+    let mut live_violations = Vec::new();
+
+    let make_live_app = |tab: CockpitTab, dark: bool| -> CockpitApp {
+        let mut modules = CockpitModuleConfig::default();
+        modules.enable(CockpitTab::Egglog);
+        let (mut app, _) = CockpitApp::new(base_url.to_owned(), modules, tab);
+        app.loading = false;
+        app.dark_mode = dark;
+        app.snapshot = snapshot.clone();
+        app.last_watch_rv = app.snapshot.head_rv;
+        app.gauges.set_targets(&app.snapshot.machines);
+        app.egglog_editor = Some(text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW));
+        let _ = app.update(Message::Noop);
+        app
+    };
+
+    let all_tabs = [
+        CockpitTab::Machines,
+        CockpitTab::Claims,
+        CockpitTab::Work,
+        CockpitTab::MergeQueue,
+        CockpitTab::Panes,
+        CockpitTab::Cairn,
+        CockpitTab::Editor,
+        CockpitTab::Egglog,
+    ];
+    let audit_viewports = [(1100.0_f32, 760.0_f32), (1440.0_f32, 900.0_f32)];
+
+    for &tab in &all_tabs {
+        for &(w, h) in &audit_viewports {
+            let vp = Size::new(w, h);
+            for &dark in &[true, false] {
+                let app = make_live_app(tab, dark);
+                let theme_name = if dark { "dark" } else { "paper" };
+                let ctx = format!(
+                    "live tab={} {}x{} theme={theme_name}",
+                    tab.as_str(),
+                    w as u32,
+                    h as u32
+                );
+                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                let file_name = format!(
+                    "tab_{}_{}x{}_{theme_name}.png",
+                    tab.as_str(),
+                    w as u32,
+                    h as u32
+                );
+                render_app_to_png(&app, vp, &out_dir.join(file_name))?;
+            }
+        }
+    }
+
+    // Key open drawers at 1100x760 and 1440x900 (dark + paper)
+    for &(w, h) in &audit_viewports {
+        let vp = Size::new(w, h);
+        for &dark in &[true, false] {
+            let theme_name = if dark { "dark" } else { "paper" };
+            let suffix = format!("{}x{}_{theme_name}.png", w as u32, h as u32);
+
+            // 1. Cairn + Slurm Agent DAG Launcher open
+            {
+                let mut app = make_live_app(CockpitTab::Cairn, dark);
+                app.slurm_cairn_dag_open = true;
+                let ctx = format!("live-drawer cairn_slurm_dag {suffix}");
+                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                render_app_to_png(
+                    &app,
+                    Size::new(w, h.max(1100.0)),
+                    &out_dir.join(format!("drawer_cairn_slurm_dag_{suffix}")),
+                )?;
+            }
+
+            // 2. Cairn + Change Detail selected
+            {
+                let mut app = make_live_app(CockpitTab::Cairn, dark);
+                if let Some((repo, chg_id, archived, detail)) = &live_cairn_detail {
+                    app.cairn_inspected = Some((repo.clone(), chg_id.clone(), *archived));
+                    app.cairn_artifact_editor = text_editor::Content::with_text(&detail.proposal);
+                    app.cairn_detail = Some(detail.clone());
+                } else {
+                    attach_cairn_inspector(&mut app);
+                }
+                let ctx = format!("live-drawer cairn_detail {suffix}");
+                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                render_app_to_png(
+                    &app,
+                    Size::new(w, h.max(1300.0)),
+                    &out_dir.join(format!("drawer_cairn_detail_{suffix}")),
+                )?;
+            }
+
+            // 3. Work + Inspector open (pick the first sorted work item so it's visibly expanded!)
+            {
+                let mut app = make_live_app(CockpitTab::Work, dark);
+                let sorted_work = crate::core::filter_and_sort_work_scoped(
+                    &app.snapshot.work,
+                    &app.snapshot.work_meta,
+                    app.work_status_filter,
+                    app.work_repo_filter.as_deref(),
+                    &app.filter,
+                    app.work_sort_mode,
+                    None,
+                );
+                if let Some(first_work) = sorted_work.first() {
+                    app.work_inspected_key =
+                        Some(work_meta_key(&first_work.repository, &first_work.title));
+                }
+                let ctx = format!("live-drawer work_inspector {suffix}");
+                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                render_app_to_png(
+                    &app,
+                    Size::new(w, h.max(1150.0)),
+                    &out_dir.join(format!("drawer_work_inspector_{suffix}")),
+                )?;
+            }
+
+            // 4. Work + Admit form open
+            {
+                let mut app = make_live_app(CockpitTab::Work, dark);
+                app.work_show_admit_form = true;
+                let ctx = format!("live-drawer work_admit {suffix}");
+                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                render_app_to_png(
+                    &app,
+                    vp,
+                    &out_dir.join(format!("drawer_work_admit_{suffix}")),
+                )?;
+            }
+
+            // 5. Merge Queue + Enqueue open
+            {
+                let mut app = make_live_app(CockpitTab::MergeQueue, dark);
+                app.mq_show_enqueue_form = true;
+                let ctx = format!("live-drawer mq_enqueue {suffix}");
+                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                render_app_to_png(
+                    &app,
+                    vp,
+                    &out_dir.join(format!("drawer_mq_enqueue_{suffix}")),
+                )?;
+            }
+
+            // 6. Machines + Slurm submit panel visible (tall)
+            {
+                let app = make_live_app(CockpitTab::Machines, dark);
+                render_app_to_png(
+                    &app,
+                    Size::new(w, 1650.0),
+                    &out_dir.join(format!("drawer_machines_slurm_{suffix}")),
+                )?;
+            }
+
+            // 7. Modules drawer open
+            {
+                let mut app = make_live_app(CockpitTab::Machines, dark);
+                app.modules_drawer_open = true;
+                let ctx = format!("live-drawer modules {suffix}");
+                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+                render_app_to_png(&app, vp, &out_dir.join(format!("drawer_modules_{suffix}")))?;
+            }
+        }
+    }
+
+    println!(
+        "LIVE INVARIANT REPORT ({} total violations):\n{}",
+        live_violations.len(),
+        format_violations_report(&live_violations)
+    );
+    if !live_violations.is_empty() {
+        return Err(format_violations_report(&live_violations));
     }
     Ok(())
 }

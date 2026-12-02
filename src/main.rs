@@ -258,10 +258,12 @@ pub(crate) struct CockpitApp {
     pub(crate) autoscale_decision: Option<AutoscaleDecisionView>,
     pub(crate) slurm_submit_form: SlurmSubmitForm,
     pub(crate) project_show_enroll_form: bool,
+    pub(crate) projects_show_all: bool,
     pub(crate) project_enroll_form: ProjectEnrollForm,
     pub(crate) project_slug_edited: bool,
     pub(crate) cairn_stage_filter: CairnStageFilter,
     pub(crate) cairn_repo_filter: Option<String>,
+    pub(crate) cairn_show_all: bool,
     pub(crate) cairn_show_create_form: bool,
     pub(crate) cairn_create_form: CairnCreateForm,
     pub(crate) cairn_inspected: Option<(String, String, bool)>,
@@ -394,6 +396,7 @@ pub(crate) enum Message {
     CloseMergeQueueEjectConfirm,
     SubmitMergeQueueEject(u64),
     ToggleProjectEnrollForm,
+    ToggleProjectsShowAll,
     ProjectEnrollRepoChanged(String),
     ProjectEnrollSlugChanged(String),
     ProjectEnrollCheckoutChanged(String),
@@ -401,6 +404,8 @@ pub(crate) enum Message {
     SubmitProjectEnroll,
     SetCairnStageFilter(CairnStageFilter),
     ToggleCairnRepoFilter(Option<String>),
+    ToggleCairnShowAll,
+    OpenWorkInCairn(String, String),
     ToggleCairnCreateForm,
     CairnCreateRepoChanged(String),
     CairnCreateIdChanged(String),
@@ -425,13 +430,22 @@ pub(crate) enum Message {
     SyncAllCairns,
     CairnsSynced(u64, Result<ProjectsSyncCairnsResponse, MutationError>),
     ToggleSlurmCairnDagPanel,
+    PrepareSlurmCairnDag {
+        repository: String,
+        change_id: String,
+    },
     SlurmCairnDagRepoSelected(String),
     SlurmCairnDagRootSelected(Option<String>),
+    SlurmCairnDagRootInputChanged(String),
     SlurmCairnDagAgentSelected(String),
     SlurmCairnDagPartitionSelected(String),
     SlurmCairnDagCpusChanged(String),
-    ToggleSlurmCairnDagDryRun,
     RunSlurmCairnDag {
+        dry_run: bool,
+    },
+    RunSlurmCairnDagForChange {
+        repository: String,
+        change_id: String,
         dry_run: bool,
     },
     SlurmCairnDagLaunched(u64, Result<SlurmCairnDagLaunchResponse, MutationError>),
@@ -550,10 +564,12 @@ impl CockpitApp {
             autoscale_decision: None,
             slurm_submit_form: SlurmSubmitForm::default(),
             project_show_enroll_form: false,
+            projects_show_all: false,
             project_enroll_form: ProjectEnrollForm::default(),
             project_slug_edited: false,
             cairn_stage_filter: CairnStageFilter::All,
             cairn_repo_filter: None,
+            cairn_show_all: false,
             cairn_show_create_form: false,
             cairn_create_form: CairnCreateForm::default(),
             cairn_inspected: None,
@@ -1442,7 +1458,7 @@ impl CockpitApp {
                 match res {
                     Ok(decision) => {
                         self.notice = Some(format!(
-                            "Scale plan [{}]: {} ({} -> {}, Δ{})",
+                            "Scale plan [{}]: {} ({} -> {}, delta {})",
                             decision.pool_id,
                             decision.action,
                             decision.current_workers,
@@ -2309,6 +2325,10 @@ impl CockpitApp {
                 self.project_show_enroll_form = !self.project_show_enroll_form;
                 Task::none()
             }
+            Message::ToggleProjectsShowAll => {
+                self.projects_show_all = !self.projects_show_all;
+                Task::none()
+            }
             Message::ProjectEnrollRepoChanged(val) => {
                 self.project_enroll_form.repository = val.clone();
                 if !self.project_slug_edited {
@@ -2353,6 +2373,7 @@ impl CockpitApp {
             }
             Message::SetCairnStageFilter(stage) => {
                 self.cairn_stage_filter = stage;
+                self.cairn_show_all = false;
                 Task::none()
             }
             Message::ToggleCairnRepoFilter(repo) => {
@@ -2361,6 +2382,37 @@ impl CockpitApp {
                 } else {
                     self.cairn_repo_filter = repo;
                 }
+                self.cairn_show_all = false;
+                Task::none()
+            }
+            Message::ToggleCairnShowAll => {
+                self.cairn_show_all = !self.cairn_show_all;
+                Task::none()
+            }
+            Message::OpenWorkInCairn(repository, change_id) => {
+                if self.modules.is_enabled(CockpitTab::Cairn) {
+                    if self.tab == CockpitTab::Panes {
+                        self.detach_rio_session();
+                    }
+                    self.tab = CockpitTab::Cairn;
+                    self.cairn_repo_filter = Some(repository.clone());
+                    self.cairn_stage_filter = CairnStageFilter::All;
+                    self.cairn_show_all = false;
+                    self.slurm_cairn_dag_form.repository = repository.clone();
+                    self.slurm_cairn_dag_form.root_change_id = Some(change_id.clone());
+                    let archived = self
+                        .snapshot
+                        .cairn_changes
+                        .iter()
+                        .find(|c| c.repository == repository && c.change_id == change_id)
+                        .is_some_and(|c| c.archived);
+                    self.cairn_inspected = None;
+                    return self
+                        .update(Message::InspectCairnChange(repository, change_id, archived));
+                }
+                self.notice = Some(
+                    "Enable the Cairn module (MODULES drawer) to inspect Cairn changes.".to_owned(),
+                );
                 Task::none()
             }
             Message::ToggleCairnCreateForm => {
@@ -2726,6 +2778,15 @@ impl CockpitApp {
                 }
                 Task::none()
             }
+            Message::PrepareSlurmCairnDag {
+                repository,
+                change_id,
+            } => {
+                self.slurm_cairn_dag_open = true;
+                self.slurm_cairn_dag_form.repository = repository;
+                self.slurm_cairn_dag_form.root_change_id = Some(change_id);
+                Task::none()
+            }
             Message::SlurmCairnDagRepoSelected(repo) => {
                 if self.slurm_cairn_dag_form.repository != repo {
                     self.slurm_cairn_dag_form.repository = repo;
@@ -2743,6 +2804,12 @@ impl CockpitApp {
                 self.slurm_cairn_dag_form.root_change_id = root;
                 Task::none()
             }
+            Message::SlurmCairnDagRootInputChanged(raw) => {
+                let trimmed = raw.trim();
+                self.slurm_cairn_dag_form.root_change_id =
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                Task::none()
+            }
             Message::SlurmCairnDagAgentSelected(agent) => {
                 self.slurm_cairn_dag_form.agent_kind = agent;
                 Task::none()
@@ -2755,9 +2822,14 @@ impl CockpitApp {
                 self.slurm_cairn_dag_form.cpus = cpus;
                 Task::none()
             }
-            Message::ToggleSlurmCairnDagDryRun => {
-                self.slurm_cairn_dag_form.dry_run = !self.slurm_cairn_dag_form.dry_run;
-                Task::none()
+            Message::RunSlurmCairnDagForChange {
+                repository,
+                change_id,
+                dry_run,
+            } => {
+                self.slurm_cairn_dag_form.repository = repository;
+                self.slurm_cairn_dag_form.root_change_id = Some(change_id);
+                self.update(Message::RunSlurmCairnDag { dry_run })
             }
             Message::RunSlurmCairnDag { dry_run } => {
                 let perms = self.caller_permissions();
@@ -3522,37 +3594,13 @@ impl CockpitApp {
 
     fn view_workspace(&self, p: KilnPalette) -> Element<'_, Message> {
         let mut content = column![self.view_page_header(p), theme::title_rule(p),]
-            .spacing(14)
+            .spacing(12)
             .width(Length::Fill);
 
-        let mut scroll_body = column![].spacing(14).width(Length::Fill);
-        if self.modules_drawer_open {
-            scroll_body = scroll_body.push(views::render_modules_drawer(self, p));
-        }
-        let metrics_strip = self.view_metrics_strip(p);
-
-        let editor_needs_scroll = self.tab == CockpitTab::Editor
-            && (self.modules_drawer_open
-                || self.pending.is_some()
-                || self.conflict_banner.is_some()
-                || self.snapshot.error.is_some()
-                || self.notice.is_some());
-
-        if self.tab == CockpitTab::Editor && !editor_needs_scroll {
-            content = content.push(metrics_strip);
-            let body = views::render_active_view(self, p);
-            content = content.push(container(body).width(Length::Fill).height(Length::Fill));
-            return container(content.padding([18, 20]))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(theme::canvas_style(p))
-                .into();
-        }
-
-        scroll_body = scroll_body.push(metrics_strip);
-
+        // Pin operator confirmation, conflict, error, and notice banners ABOVE the workspace
+        // scrollable so actions triggered deep in a scrolled list always show immediate feedback.
         if let Some(pending) = &self.pending {
-            scroll_body = scroll_body.push(
+            content = content.push(
                 container(
                     row![
                         text("CONFIRM ACTION")
@@ -3595,7 +3643,7 @@ impl CockpitApp {
         }
 
         if let Some(conflict) = &self.conflict_banner {
-            scroll_body = scroll_body.push(
+            content = content.push(
                 container(
                     row![
                         text(&conflict.title)
@@ -3638,7 +3686,7 @@ impl CockpitApp {
         }
 
         if let Some(err) = &self.snapshot.error {
-            scroll_body = scroll_body.push(
+            content = content.push(
                 container(
                     text(format!("ERR  {err}"))
                         .font(FONT_MONO)
@@ -3652,7 +3700,7 @@ impl CockpitApp {
             );
         }
         if let Some(notice) = &self.notice {
-            scroll_body = scroll_body.push(
+            content = content.push(
                 container(
                     row![
                         text(notice)
@@ -3681,6 +3729,25 @@ impl CockpitApp {
             );
         }
 
+        let mut scroll_body = column![].spacing(14).width(Length::Fill);
+        if self.modules_drawer_open {
+            scroll_body = scroll_body.push(views::render_modules_drawer(self, p));
+        }
+        let metrics_strip = self.view_metrics_strip(p);
+
+        if self.tab == CockpitTab::Editor && !self.modules_drawer_open {
+            content = content.push(metrics_strip);
+            let body = views::render_active_view(self, p);
+            content = content.push(container(body).width(Length::Fill).height(Length::Fill));
+            return container(content.padding([18, 20]))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::canvas_style(p))
+                .into();
+        }
+
+        scroll_body = scroll_body.push(metrics_strip);
+
         if !matches!(self.tab, CockpitTab::Egglog | CockpitTab::Editor) {
             let mut filter_row = row![
                 text("FILTER")
@@ -3704,7 +3771,7 @@ impl CockpitApp {
                 filter_row = filter_row.push(
                     button(
                         text(if self.work_mine_only {
-                            "MINE ONLY ✓"
+                            "MINE ONLY [ON]"
                         } else {
                             "MINE ONLY"
                         })
@@ -3845,26 +3912,25 @@ impl CockpitApp {
             .filter(|a| a.status.eq_ignore_ascii_case("pending"))
             .count();
 
-        let mut telemetry_badges = row![conn_pill, rv_badge, fin_badge]
-            .spacing(8)
-            .align_y(Alignment::Center);
+        let mut telemetry_badges: Vec<Element<'_, Message>> =
+            vec![conn_pill.into(), rv_badge, fin_badge];
         if let Some(whoami) = &self.snapshot.whoami {
             let (badge_label, badge_tone) = format_whoami_badge(whoami);
-            telemetry_badges = telemetry_badges.push(signal_badge(p, badge_tone, badge_label));
+            telemetry_badges.push(signal_badge(p, badge_tone, badge_label));
         }
         if let Some(wi) = &self.snapshot.workload_identity {
             let kid_label = wi
                 .active_kid
                 .as_deref()
                 .map_or_else(|| "none".to_owned(), |kid| abbreviate_id(kid, 8));
-            telemetry_badges = telemetry_badges.push(signal_badge(
+            telemetry_badges.push(signal_badge(
                 p,
                 SignalTone::Info,
                 format!("OIDC {kid_label} ({}K)", wi.key_count),
             ));
         }
         if pending_approvals > 0 {
-            telemetry_badges = telemetry_badges.push(signal_badge(
+            telemetry_badges.push(signal_badge(
                 p,
                 SignalTone::Warning,
                 format!("PR:{pending_approvals}"),
@@ -3873,13 +3939,13 @@ impl CockpitApp {
 
         let modules_btn_label = if self.modules_drawer_open {
             format!(
-                "MODULES ({}/{}) ▴",
+                "MODULES ({}/{}) ^",
                 self.modules.enabled_tabs().len(),
                 COCKPIT_MODULES.len()
             )
         } else {
             format!(
-                "MODULES ({}/{}) ▾",
+                "MODULES ({}/{}) v",
                 self.modules.enabled_tabs().len(),
                 COCKPIT_MODULES.len()
             )
@@ -3917,10 +3983,15 @@ impl CockpitApp {
         .align_y(Alignment::End)
         .width(Length::Fill);
 
-        column![top_row, views::chip_strip(p, telemetry_badges)]
-            .spacing(8)
-            .width(Length::Fill)
-            .into()
+        column![
+            top_row,
+            views::wrap_row(telemetry_badges)
+                .spacing(8.0)
+                .line_spacing(6.0),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
     }
 
     fn view_metrics_strip(&self, p: KilnPalette) -> Element<'_, Message> {

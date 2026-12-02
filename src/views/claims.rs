@@ -9,7 +9,7 @@ use crate::core::{
     classify_claim_ttl_badge, matches_filter,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, chip_strip, panel_header, signal_badge};
+use crate::views::{FONT_MONO, FONT_MONO_BOLD, panel_header, signal_badge, wrap_row};
 use crate::{CockpitApp, Message};
 
 impl CockpitApp {
@@ -22,7 +22,7 @@ impl CockpitApp {
             .map(|(s, _)| s.as_str())
             .unwrap_or("session id");
 
-        let mut session_bar = row![
+        let session_controls = row![
             text("BATCH RENEW")
                 .font(FONT_MONO_BOLD)
                 .size(10)
@@ -48,10 +48,12 @@ impl CockpitApp {
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
+        let mut session_bar = column![session_controls].spacing(6).width(Length::Fill);
         if !active_sessions.is_empty() {
-            let mut session_chips = row![].spacing(6).align_y(Alignment::Center);
+            let mut session_items: Vec<Element<'_, Message>> =
+                Vec::with_capacity(active_sessions.len());
             for (sess, sess_count) in &active_sessions {
-                session_chips = session_chips.push(
+                session_items.push(
                     button(
                         text(format!("{sess} ({sess_count})"))
                             .font(FONT_MONO)
@@ -60,10 +62,11 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([4, 8])
-                    .on_press(Message::RequestRenewSession(Some(sess.clone()))),
+                    .on_press(Message::RequestRenewSession(Some(sess.clone())))
+                    .into(),
                 );
             }
-            session_bar = session_bar.push(chip_strip(p, session_chips));
+            session_bar = session_bar.push(wrap_row(session_items).spacing(6.0).line_spacing(6.0));
         }
 
         let mut rows = column![

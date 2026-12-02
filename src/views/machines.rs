@@ -16,9 +16,7 @@ use crate::core::{
     slurm_mutation_allowed,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{
-    FONT_MONO, FONT_MONO_BOLD, chip_strip, meter_block, panel_header, signal_badge,
-};
+use crate::views::{FONT_MONO, FONT_MONO_BOLD, meter_block, panel_header, signal_badge, wrap_row};
 use crate::{CockpitApp, Message, live_scale_observation};
 
 impl CockpitApp {
@@ -53,16 +51,15 @@ impl CockpitApp {
             };
 
             let is_paused = m.pause_reason.is_some();
-            let mut identity_strip = row![
+            let mut identity_items: Vec<Element<'_, Message>> = vec![
                 text(&m.name)
                     .font(FONT_MONO_BOLD)
                     .size(15)
                     .color(p.foreground)
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(text::Wrapping::None)
+                    .into(),
                 signal_badge(p, tone, state_label.to_owned()),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+            ];
 
             if let Some(drift) = &m.drift_state {
                 let (drift_label, drift_tone) = match drift.as_str() {
@@ -71,14 +68,10 @@ impl CockpitApp {
                     "degraded" => ("DEGRADED".to_owned(), SignalTone::Danger),
                     other => (other.to_uppercase(), SignalTone::Queued),
                 };
-                identity_strip = identity_strip.push(signal_badge(p, drift_tone, drift_label));
+                identity_items.push(signal_badge(p, drift_tone, drift_label));
             }
             if is_paused {
-                identity_strip = identity_strip.push(signal_badge(
-                    p,
-                    SignalTone::Warning,
-                    "[PAUSED]".to_owned(),
-                ));
+                identity_items.push(signal_badge(p, SignalTone::Warning, "[PAUSED]".to_owned()));
             }
 
             let live_slot_override = self
@@ -95,7 +88,7 @@ impl CockpitApp {
             let inc_slots = effective_cap.saturating_add(1).min(MAX_MACHINE_SLOT_CAP);
 
             let header = row![
-                chip_strip(p, identity_strip),
+                wrap_row(identity_items).spacing(8.0).line_spacing(4.0),
                 button(
                     text(if is_paused { "RESUME" } else { "PAUSE" })
                         .font(FONT_MONO_BOLD)
@@ -180,35 +173,32 @@ impl CockpitApp {
             let mut item = column![header, meta_row].spacing(8);
 
             if !m.conditions.is_empty() || m.drift_detail.is_some() {
-                let mut cond_chips = row![].spacing(6).align_y(Alignment::Center);
+                let mut cond_items: Vec<Element<'_, Message>> = vec![
+                    text("CONDITIONS")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None)
+                        .into(),
+                ];
                 for cond in &m.conditions {
-                    cond_chips = cond_chips.push(signal_badge(
+                    cond_items.push(signal_badge(
                         p,
                         condition_signal_tone(cond),
                         format_condition_badge_label(cond),
                     ));
                 }
                 if let Some(detail) = &m.drift_detail {
-                    cond_chips = cond_chips.push(
+                    cond_items.push(
                         text(detail)
                             .font(FONT_MONO)
                             .size(11)
                             .color(p.muted_foreground)
-                            .wrapping(text::Wrapping::None),
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .into(),
                     );
                 }
-                let cond_row = row![
-                    text("CONDITIONS")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .color(p.muted_foreground)
-                        .wrapping(text::Wrapping::None),
-                    chip_strip(p, cond_chips),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .width(Length::Fill);
-                item = item.push(cond_row);
+                item = item.push(wrap_row(cond_items).spacing(6.0).line_spacing(4.0));
 
                 let cond_summary = format_machine_conditions_summary(&m.conditions);
                 let has_attention = m.conditions.iter().any(|c| {
@@ -302,69 +292,65 @@ impl CockpitApp {
             .as_ref()
             .is_some_and(|lp| lp.auto_remediate);
 
-        let mut policy_chips = row![].spacing(8).align_y(Alignment::Center);
+        let mut policy_items: Vec<Element<'_, Message>> = vec![
+            text("LIVE POLICY")
+                .font(FONT_MONO_BOLD)
+                .size(11)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None)
+                .into(),
+        ];
 
         if let Some(lp) = &self.live_policy {
-            policy_chips = policy_chips
-                .push(signal_badge(
-                    p,
-                    SignalTone::Info,
-                    format!("GEN:{}", lp.generation),
-                ))
-                .push(signal_badge(
-                    p,
-                    if lp.autonomous_reconcile {
-                        SignalTone::Success
-                    } else {
-                        SignalTone::Queued
-                    },
-                    if lp.autonomous_reconcile {
-                        "RECONCILE:ON".to_owned()
-                    } else {
-                        "RECONCILE:OFF".to_owned()
-                    },
-                ))
-                .push(signal_badge(
-                    p,
-                    if lp.auto_remediate {
-                        SignalTone::Success
-                    } else {
-                        SignalTone::Queued
-                    },
-                    if lp.auto_remediate {
-                        "AUTO_REMEDIATE:ON".to_owned()
-                    } else {
-                        "AUTO_REMEDIATE:OFF".to_owned()
-                    },
-                ));
+            policy_items.push(signal_badge(
+                p,
+                SignalTone::Info,
+                format!("GEN:{}", lp.generation),
+            ));
+            policy_items.push(signal_badge(
+                p,
+                if lp.autonomous_reconcile {
+                    SignalTone::Success
+                } else {
+                    SignalTone::Queued
+                },
+                if lp.autonomous_reconcile {
+                    "RECONCILE:ON".to_owned()
+                } else {
+                    "RECONCILE:OFF".to_owned()
+                },
+            ));
+            policy_items.push(signal_badge(
+                p,
+                if lp.auto_remediate {
+                    SignalTone::Success
+                } else {
+                    SignalTone::Queued
+                },
+                if lp.auto_remediate {
+                    "AUTO_REMEDIATE:ON".to_owned()
+                } else {
+                    "AUTO_REMEDIATE:OFF".to_owned()
+                },
+            ));
             if !lp.machine_slot_overrides.is_empty() {
-                policy_chips = policy_chips.push(signal_badge(
+                policy_items.push(signal_badge(
                     p,
                     SignalTone::Warning,
                     format!("OVERRIDES:{}", lp.machine_slot_overrides.len()),
                 ));
             }
         } else {
-            policy_chips = policy_chips.push(signal_badge(
+            policy_items.push(signal_badge(
                 p,
                 SignalTone::Queued,
                 "UNSYNCED (CLICK RELOAD DISK)".to_owned(),
             ));
         }
 
-        let policy_status = row![
-            text("LIVE POLICY")
-                .font(FONT_MONO_BOLD)
-                .size(11)
-                .color(p.muted_foreground)
-                .wrapping(text::Wrapping::None),
-            chip_strip(p, policy_chips),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+        let policy_status = wrap_row(policy_items).spacing(8.0).line_spacing(4.0);
 
-        let policy_actions = row![
+        let policy_actions: Vec<Element<'_, Message>> = vec![
             button(
                 text(if auto_reconcile {
                     "RECONCILE: ON"
@@ -382,7 +368,8 @@ impl CockpitApp {
                 autonomous_reconcile: Some(!auto_reconcile),
                 auto_remediate: None,
                 reload_from_disk: false,
-            })),
+            }))
+            .into(),
             button(
                 text(if auto_remediate {
                     "REMEDIATE: ON"
@@ -400,7 +387,8 @@ impl CockpitApp {
                 autonomous_reconcile: None,
                 auto_remediate: Some(!auto_remediate),
                 reload_from_disk: false,
-            })),
+            }))
+            .into(),
             button(
                 text("RELOAD DISK")
                     .font(FONT_MONO_BOLD)
@@ -414,26 +402,38 @@ impl CockpitApp {
                 autonomous_reconcile: None,
                 auto_remediate: None,
                 reload_from_disk: true,
-            })),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+            }))
+            .into(),
+        ];
 
         panel = panel
             .push(
-                container(column![policy_status, chip_strip(p, policy_actions)].spacing(8))
-                    .padding([10, 16])
-                    .width(Length::Fill),
+                container(
+                    column![
+                        policy_status,
+                        wrap_row(policy_actions).spacing(8.0).line_spacing(6.0),
+                    ]
+                    .spacing(8),
+                )
+                .padding([10, 16])
+                .width(Length::Fill),
             )
             .push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
 
         let (queue_depth, active_workers, idle_workers, pressure_permille) =
             live_scale_observation(&self.snapshot);
         let selected_provider_wire = compute_provider_wire_str(self.compute_scale_provider);
-        let mut provider_chips = row![].spacing(6).align_y(Alignment::Center);
+        let mut provider_items: Vec<Element<'_, Message>> = vec![
+            text("PROVIDER")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None)
+                .into(),
+        ];
         for kind in COMPUTE_SCALE_PROVIDERS {
             let active = self.compute_scale_provider == kind;
-            provider_chips = provider_chips.push(
+            provider_items.push(
                 button(
                     text(compute_provider_label(kind))
                         .font(FONT_MONO_BOLD)
@@ -442,26 +442,18 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, active))
                 .padding([3, 8])
-                .on_press(Message::SelectComputeScaleProvider(kind)),
+                .on_press(Message::SelectComputeScaleProvider(kind))
+                .into(),
             );
         }
-        let provider_row = row![
-            text("PROVIDER")
-                .font(FONT_MONO_BOLD)
-                .size(10)
-                .color(p.muted_foreground)
-                .wrapping(text::Wrapping::None),
-            chip_strip(p, provider_chips),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+        let provider_row = wrap_row(provider_items).spacing(6.0).line_spacing(4.0);
 
         let mut scale_info = row![
             text("COMPUTE SCALE")
                 .font(FONT_MONO_BOLD)
                 .size(11)
-                .color(p.muted_foreground),
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -479,12 +471,13 @@ impl CockpitApp {
                 .push(signal_badge(p, tone, dec.action.to_uppercase()))
                 .push(
                     text(format!(
-                        "{}  {} -> {} (Δ{})  ·  {}",
+                        "{}  {} -> {} (delta {})  ·  {}",
                         dec.pool_id, dec.current_workers, dec.target_workers, dec.delta, dec.reason
                     ))
                     .font(FONT_MONO)
                     .size(11)
                     .color(p.foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
                 );
         } else {
@@ -503,6 +496,7 @@ impl CockpitApp {
                 .font(FONT_MONO)
                 .size(11)
                 .color(p.muted_foreground)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill),
             );
         }
@@ -570,41 +564,41 @@ impl CockpitApp {
         ];
 
         // Status header + active / max_in_flight
-        let mut status_chips = row![].spacing(8).align_y(Alignment::Center);
+        let mut status_items: Vec<Element<'_, Message>> = Vec::new();
         match slurm_opt {
             Some(slurm) if slurm.enabled => {
                 let cluster = slurm.cluster.as_deref().unwrap_or("default");
-                status_chips = status_chips
-                    .push(signal_badge(
-                        p,
-                        SignalTone::Success,
-                        format!("SLURM ONLINE · {cluster}"),
-                    ))
-                    .push(signal_badge(
-                        p,
-                        SignalTone::Info,
-                        format!("JOBS {}/{}", slurm.active_jobs, slurm.max_in_flight),
-                    ));
+                status_items.push(signal_badge(
+                    p,
+                    SignalTone::Success,
+                    format!("SLURM ONLINE · {cluster}"),
+                ));
+                status_items.push(signal_badge(
+                    p,
+                    SignalTone::Info,
+                    format!("JOBS {}/{}", slurm.active_jobs, slurm.max_in_flight),
+                ));
                 if let Some(def_part) = slurm.default_partition.as_deref() {
-                    status_chips = status_chips.push(
+                    status_items.push(
                         text(format!("DEFAULT: {def_part}"))
                             .font(FONT_MONO)
                             .size(11)
                             .color(p.muted_foreground)
-                            .wrapping(text::Wrapping::None),
+                            .wrapping(text::Wrapping::None)
+                            .into(),
                     );
                 }
             }
             Some(slurm) if slurm.configured => {
                 let cluster = slurm.cluster.as_deref().unwrap_or("default");
-                status_chips = status_chips.push(signal_badge(
+                status_items.push(signal_badge(
                     p,
                     SignalTone::Warning,
                     format!("SLURM DISABLED · {cluster}"),
                 ));
             }
             _ => {
-                status_chips = status_chips.push(signal_badge(
+                status_items.push(signal_badge(
                     p,
                     SignalTone::Queued,
                     "SLURM UNCONFIGURED".to_owned(),
@@ -612,16 +606,17 @@ impl CockpitApp {
             }
         }
         if let Some(err) = slurm_opt.and_then(|s| s.error.as_deref()) {
-            status_chips = status_chips.push(
+            status_items.push(
                 text(format!("ERR: {err}"))
                     .font(FONT_MONO)
                     .size(10)
                     .color(p.danger)
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .into(),
             );
         }
         panel = panel.push(
-            container(chip_strip(p, status_chips))
+            container(wrap_row(status_items).spacing(8.0).line_spacing(4.0))
                 .padding([10, 16])
                 .width(Length::Fill),
         );
@@ -631,7 +626,8 @@ impl CockpitApp {
             && !slurm.partitions.is_empty()
         {
             panel = panel.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
-            let mut cards_row = row![].spacing(8).align_y(Alignment::Center);
+            let mut card_items: Vec<Element<'_, Message>> =
+                Vec::with_capacity(slurm.partitions.len());
             for part in &slurm.partitions {
                 let state_tone = classify_slurm_partition_tone(&part.state);
                 let part_name = part.name.clone();
@@ -640,7 +636,8 @@ impl CockpitApp {
                         text(&part.name)
                             .font(FONT_MONO_BOLD)
                             .size(12)
-                            .color(p.foreground),
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::None),
                         signal_badge(p, state_tone, part.state.to_uppercase()),
                     ]
                     .spacing(6)
@@ -651,7 +648,8 @@ impl CockpitApp {
                     ))
                     .font(FONT_MONO)
                     .size(10)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
                     text(format!(
                         "CPUS {}/{}  ·  MAX {}",
                         part.cpus_idle,
@@ -660,14 +658,16 @@ impl CockpitApp {
                     ))
                     .font(FONT_MONO)
                     .size(10)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
                 ]
                 .spacing(3);
-                cards_row = cards_row.push(
+                card_items.push(
                     button(container(card_body).padding([6, 10]))
                         .style(theme::secondary_button_style(p))
                         .padding(0)
-                        .on_press(Message::SlurmPartitionChanged(part_name)),
+                        .on_press(Message::SlurmPartitionChanged(part_name))
+                        .into(),
                 );
             }
             panel = panel.push(
@@ -677,7 +677,7 @@ impl CockpitApp {
                             .font(FONT_MONO_BOLD)
                             .size(10)
                             .color(p.muted_foreground),
-                        chip_strip(p, cards_row),
+                        wrap_row(card_items).spacing(8.0).line_spacing(6.0),
                     ]
                     .spacing(6),
                 )
@@ -915,7 +915,8 @@ impl CockpitApp {
                 text(format!("ISSUER: {}  ·  JWKS: {}", wi.issuer, wi.jwks_uri))
                     .font(FONT_MONO)
                     .size(11)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(6);
             panel = panel.push(container(body).padding([12, 16]).width(Length::Fill));
@@ -964,7 +965,7 @@ impl CockpitApp {
                 signal_badge(p, SignalTone::Success, "READY".to_owned())
             };
 
-            let summary_row = row![
+            let summary_row = wrap_row(vec![
                 mode_badge,
                 status_badge,
                 text(format!(
@@ -973,10 +974,12 @@ impl CockpitApp {
                 ))
                 .font(FONT_MONO_BOLD)
                 .size(11)
-                .color(p.foreground),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+                .color(p.foreground)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .into(),
+            ])
+            .spacing(10.0)
+            .line_spacing(4.0);
 
             let breakdown_row = text(format!(
                 "HOSTS: IN_SYNC {} · DRIFTED {} · DEGRADED {}  |  ATTEMPTS: TERM {} · STUCK {}",
@@ -988,7 +991,8 @@ impl CockpitApp {
             ))
             .font(FONT_MONO)
             .size(11)
-            .color(p.muted_foreground);
+            .color(p.muted_foreground)
+            .wrapping(text::Wrapping::WordOrGlyph);
 
             let mut body = column![summary_row, breakdown_row].spacing(6);
             if let Some(reason) = &plan.halt_reason {
@@ -1195,10 +1199,11 @@ impl CockpitApp {
                 let clearable =
                     finalizer_clearable_keys(fin, &self.snapshot.finalizer_pending_keys);
                 if !clearable.is_empty() {
-                    let mut actions_row = row![].spacing(8).align_y(Alignment::Center);
+                    let mut action_items: Vec<Element<'_, Message>> =
+                        Vec::with_capacity(clearable.len());
                     for key in clearable {
                         let reason = self.finalizer_reason.clone();
-                        actions_row = actions_row.push(
+                        action_items.push(
                             button(
                                 text(format!("FORCE CLEAR {key}"))
                                     .font(FONT_MONO_BOLD)
@@ -1213,10 +1218,11 @@ impl CockpitApp {
                                     key,
                                     reason,
                                 },
-                            )),
+                            ))
+                            .into(),
                         );
                     }
-                    row_col = row_col.push(chip_strip(p, actions_row));
+                    row_col = row_col.push(wrap_row(action_items).spacing(8.0).line_spacing(6.0));
                 }
                 panel = panel.push(container(row_col).padding([10, 16]).width(Length::Fill));
             }

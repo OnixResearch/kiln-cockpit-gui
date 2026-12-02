@@ -28,7 +28,7 @@ use crate::core::{
     normalize_merge_train_dequeue_reason, project_merge_queue_rows,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, chip_strip, panel_header, signal_badge};
+use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, panel_header, signal_badge, wrap_row};
 use crate::{CockpitApp, Message};
 
 const CANVAS_HEIGHT_SINGLE_LANE: f32 = 152.0;
@@ -1105,20 +1105,19 @@ impl CockpitApp {
             _ => format!("CONFLICT-AWARE · SKIPS<={max_fifo_skips}"),
         };
 
-        let top_left = row![
+        let top_left: Vec<Element<'_, Message>> = vec![
             text(format!("{repo_label} -> {}", mt.target_branch))
                 .font(FONT_MONO_BOLD)
                 .size(13)
                 .color(p.foreground)
-                .wrapping(text::Wrapping::None),
+                .wrapping(text::Wrapping::None)
+                .into(),
             signal_badge(p, SignalTone::Queued, format!("BASE {base_sha}")),
             status_badge,
             signal_badge(p, SignalTone::Info, policy_label),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        ];
 
-        let mut top_row = row![chip_strip(p, top_left)]
+        let mut top_row = row![wrap_row(top_left).spacing(8.0).line_spacing(4.0)]
             .spacing(8)
             .align_y(Alignment::Center)
             .width(Length::Fill);
@@ -1161,50 +1160,52 @@ impl CockpitApp {
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::Fill);
 
-        let mut action_row = row![].spacing(8).align_y(Alignment::Center);
+        let mut action_items: Vec<Element<'_, Message>> = Vec::new();
 
         if can_mutate && !mt.paused {
-            action_row = action_row.push(
+            action_items.push(
                 text_input("Pause reason (optional)…", &self.mq_pause_reason)
                     .style(theme::input_style(p))
                     .on_input(Message::MergeQueuePauseReasonChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(180.0)),
+                    .width(Length::Fixed(180.0))
+                    .into(),
             );
         }
 
-        action_row = action_row
-            .push(
-                button(
-                    text(if self.mq_show_enqueue_form {
-                        "− ENQUEUE PR"
-                    } else {
-                        "+ ENQUEUE PR"
-                    })
+        action_items.push(
+            button(
+                text(if self.mq_show_enqueue_form {
+                    "- ENQUEUE PR"
+                } else {
+                    "+ ENQUEUE PR"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(p, self.mq_show_enqueue_form))
+            .padding([6, 10])
+            .on_press_maybe(can_mutate.then_some(Message::ToggleMergeQueueEnqueueForm))
+            .into(),
+        );
+        action_items.push(
+            button(
+                text("FLUSH BATCH")
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .wrapping(text::Wrapping::None),
-                )
-                .style(theme::action_button_style(p, self.mq_show_enqueue_form))
-                .padding([6, 10])
-                .on_press_maybe(can_mutate.then_some(Message::ToggleMergeQueueEnqueueForm)),
             )
-            .push(
-                button(
-                    text("FLUSH BATCH")
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .wrapping(text::Wrapping::None),
-                )
-                .style(theme::secondary_button_style(p))
-                .padding([6, 10])
-                .on_press_maybe(can_flush.then(|| {
-                    Message::RequestMutation(PendingMutation::MergeTrainFlush {
-                        actor: actor.clone(),
-                    })
-                })),
-            );
+            .style(theme::secondary_button_style(p))
+            .padding([6, 10])
+            .on_press_maybe(can_flush.then(|| {
+                Message::RequestMutation(PendingMutation::MergeTrainFlush {
+                    actor: actor.clone(),
+                })
+            }))
+            .into(),
+        );
         let pause_resume_btn: Element<'_, Message> = if mt.paused {
             button(
                 text("RESUME TRAIN")
@@ -1240,9 +1241,14 @@ impl CockpitApp {
             )))
             .into()
         };
-        action_row = action_row.push(pause_resume_btn);
+        action_items.push(pause_resume_btn);
 
-        let mut body = column![top_row, countdown_line, chip_strip(p, action_row)].spacing(8);
+        let mut body = column![
+            top_row,
+            countdown_line,
+            wrap_row(action_items).spacing(8.0).line_spacing(6.0),
+        ]
+        .spacing(8);
         if mt.paused && (mt.paused_by.is_some() || mt.paused_reason.is_some()) {
             let by = mt.paused_by.as_deref().unwrap_or("operator");
             let reason_suffix = mt
@@ -1329,7 +1335,7 @@ impl CockpitApp {
         let row3 = row![
             button(
                 text(if form.reviewed {
-                    "REVIEWED ✓"
+                    "REVIEWED [OK]"
                 } else {
                     "REVIEWED ?"
                 })
@@ -1433,27 +1439,29 @@ impl CockpitApp {
             .on_press(Message::SetMergeQueueFilter(chip))
         };
 
-        let chips_bar = container(chip_strip(
-            p,
-            row![
-                filter_chip(format!("ALL ({count_all})"), MergeQueueFilter::All),
+        let chips_bar = container(
+            wrap_row(vec![
+                filter_chip(format!("ALL ({count_all})"), MergeQueueFilter::All).into(),
                 filter_chip(
                     format!("IN-FLIGHT ({count_in_flight})"),
-                    MergeQueueFilter::InFlight
-                ),
-                filter_chip(format!("QUEUED ({count_queued})"), MergeQueueFilter::Queued),
+                    MergeQueueFilter::InFlight,
+                )
+                .into(),
+                filter_chip(format!("QUEUED ({count_queued})"), MergeQueueFilter::Queued).into(),
                 filter_chip(
                     format!("SKIPPED ({count_skipped})"),
-                    MergeQueueFilter::Skipped
-                ),
+                    MergeQueueFilter::Skipped,
+                )
+                .into(),
                 filter_chip(
                     format!("GREEN<2H ({count_green_warn})"),
-                    MergeQueueFilter::GreenUnder2h
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        ))
+                    MergeQueueFilter::GreenUnder2h,
+                )
+                .into(),
+            ])
+            .spacing(6.0)
+            .line_spacing(6.0),
+        )
         .padding([8, 14])
         .width(Length::Fill);
 
@@ -1488,7 +1496,7 @@ impl CockpitApp {
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.muted_foreground)
-                    .width(Length::Fixed(128.0)),
+                    .width(Length::Fixed(144.0)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1619,53 +1627,73 @@ impl CockpitApp {
                 let can_down = can_mutate && pos < queue_len;
                 actions = actions
                     .push(
-                        button(text("↑").font(FONT_MONO_BOLD).size(10))
-                            .style(theme::secondary_button_style(p))
-                            .padding([4, 6])
-                            .on_press_maybe(can_up.then(|| {
-                                Message::RequestMutation(PendingMutation::MergeTrainReorder {
-                                    pr_number: pr,
-                                    new_position: pos.saturating_sub(1),
-                                    actor: actor.clone(),
-                                })
-                            })),
+                        button(
+                            text("UP")
+                                .font(FONT_MONO_BOLD)
+                                .size(9)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 5])
+                        .on_press_maybe(can_up.then(|| {
+                            Message::RequestMutation(PendingMutation::MergeTrainReorder {
+                                pr_number: pr,
+                                new_position: pos.saturating_sub(1),
+                                actor: actor.clone(),
+                            })
+                        })),
                     )
                     .push(
-                        button(text("↓").font(FONT_MONO_BOLD).size(10))
-                            .style(theme::secondary_button_style(p))
-                            .padding([4, 6])
-                            .on_press_maybe(can_down.then(|| {
-                                Message::RequestMutation(PendingMutation::MergeTrainReorder {
-                                    pr_number: pr,
-                                    new_position: pos.saturating_add(1),
-                                    actor: actor.clone(),
-                                })
-                            })),
+                        button(
+                            text("DN")
+                                .font(FONT_MONO_BOLD)
+                                .size(9)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 5])
+                        .on_press_maybe(can_down.then(|| {
+                            Message::RequestMutation(PendingMutation::MergeTrainReorder {
+                                pr_number: pr,
+                                new_position: pos.saturating_add(1),
+                                actor: actor.clone(),
+                            })
+                        })),
                     )
                     .push(
-                        button(text("TOP").font(FONT_MONO_BOLD).size(9))
-                            .style(theme::secondary_button_style(p))
-                            .padding([4, 6])
-                            .on_press_maybe(can_up.then(|| {
-                                Message::RequestMutation(PendingMutation::MergeTrainReorder {
-                                    pr_number: pr,
-                                    new_position: 1,
-                                    actor: actor.clone(),
-                                })
-                            })),
+                        button(
+                            text("TOP")
+                                .font(FONT_MONO_BOLD)
+                                .size(9)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([4, 5])
+                        .on_press_maybe(can_up.then(|| {
+                            Message::RequestMutation(PendingMutation::MergeTrainReorder {
+                                pr_number: pr,
+                                new_position: 1,
+                                actor: actor.clone(),
+                            })
+                        })),
                     );
             } else {
-                actions = actions.push(Space::with_width(Length::Fixed(78.0)));
+                actions = actions.push(Space::with_width(Length::Fixed(92.0)));
             }
 
             actions = actions.push(
-                button(text("EJ").font(FONT_MONO_BOLD).size(10))
-                    .style(theme::danger_button_style(p))
-                    .padding([4, 7])
-                    .on_press_maybe(can_mutate.then_some(Message::OpenMergeQueueEjectConfirm(pr))),
+                button(
+                    text("EJ")
+                        .font(FONT_MONO_BOLD)
+                        .size(9)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::danger_button_style(p))
+                .padding([4, 6])
+                .on_press_maybe(can_mutate.then_some(Message::OpenMergeQueueEjectConfirm(pr))),
             );
 
-            let full_row = row![select_area, container(actions).width(Length::Fixed(128.0))]
+            let full_row = row![select_area, container(actions).width(Length::Fixed(144.0))]
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .width(Length::Fill);
@@ -1769,16 +1797,17 @@ impl CockpitApp {
             None => row_item.kind.badge_label().to_owned(),
         };
 
-        let pr_badge_strip = row![
+        let pr_badge_items: Vec<Element<'_, Message>> = vec![
             text(format!("PR #{pr}"))
                 .font(FONT_MONO_BOLD)
                 .size(13)
                 .color(p.foreground)
-                .wrapping(text::Wrapping::None),
+                .wrapping(text::Wrapping::None)
+                .into(),
             signal_badge(
                 p,
                 row_item.kind.tone(),
-                row_item.kind.badge_label().to_owned()
+                row_item.kind.badge_label().to_owned(),
             ),
             signal_badge(
                 p,
@@ -1791,14 +1820,12 @@ impl CockpitApp {
                     "REVIEWED".to_owned()
                 } else {
                     "UNREVIEWED".to_owned()
-                }
+                },
             ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        ];
 
         let mut body = column![
-            chip_strip(p, pr_badge_strip),
+            wrap_row(pr_badge_items).spacing(6.0).line_spacing(4.0),
             text(format!("{pos_meta} · @{} · {short_sha}", entry.author))
                 .font(FONT_MONO)
                 .size(11)
@@ -1892,55 +1919,52 @@ impl CockpitApp {
 
         // Inline Reorder & Eject Controls
         body = body.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
-        let mut reorder_strip = row![].spacing(6).align_y(Alignment::Center);
+        let mut reorder_items: Vec<Element<'_, Message>> = Vec::new();
         if let Some(pos) = row_item.position {
-            reorder_strip = reorder_strip
-                .push(
-                    text("POS")
-                        .font(FONT_MONO)
+            reorder_items.extend([
+                text("POS")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+                text_input(&format!("{pos}"), &self.mq_reorder_pos_input)
+                    .style(theme::input_style(p))
+                    .on_input(Message::MergeQueueReorderPosChanged)
+                    .padding([4, 6])
+                    .size(11)
+                    .width(Length::Fixed(46.0))
+                    .into(),
+                button(
+                    text("REORDER")
+                        .font(FONT_MONO_BOLD)
                         .size(10)
-                        .color(p.muted_foreground)
                         .wrapping(text::Wrapping::None),
                 )
-                .push(
-                    text_input(&format!("{pos}"), &self.mq_reorder_pos_input)
-                        .style(theme::input_style(p))
-                        .on_input(Message::MergeQueueReorderPosChanged)
-                        .padding([4, 6])
-                        .size(11)
-                        .width(Length::Fixed(46.0)),
+                .style(theme::secondary_button_style(p))
+                .padding([5, 8])
+                .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueReorder(pr)))
+                .into(),
+                button(
+                    text("TOP")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
                 )
-                .push(
-                    button(
-                        text("REORDER")
-                            .font(FONT_MONO_BOLD)
-                            .size(10)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 8])
-                    .on_press_maybe(can_mutate.then_some(Message::SubmitMergeQueueReorder(pr))),
-                )
-                .push(
-                    button(
-                        text("TOP")
-                            .font(FONT_MONO_BOLD)
-                            .size(10)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .style(theme::secondary_button_style(p))
-                    .padding([5, 8])
-                    .on_press_maybe((can_mutate && pos > 1).then_some(Message::RequestMutation(
-                        PendingMutation::MergeTrainReorder {
-                            pr_number: pr,
-                            new_position: 1,
-                            actor,
-                        },
-                    ))),
-                );
+                .style(theme::secondary_button_style(p))
+                .padding([5, 8])
+                .on_press_maybe((can_mutate && pos > 1).then_some(Message::RequestMutation(
+                    PendingMutation::MergeTrainReorder {
+                        pr_number: pr,
+                        new_position: 1,
+                        actor,
+                    },
+                )))
+                .into(),
+            ]);
         }
         let ctrl_row = row![
-            chip_strip(p, reorder_strip),
+            wrap_row(reorder_items).spacing(6.0).line_spacing(6.0),
             button(
                 text("EJECT…")
                     .font(FONT_MONO_BOLD)
@@ -2054,106 +2078,113 @@ fn view_mq_kpi_strip<'a>(p: KilnPalette, mt: &'a MergeTrainStatusView) -> Elemen
                     .font(FONT_MONO_BOLD)
                     .size(14)
                     .color(val_color)
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 text(sub)
                     .font(FONT_MONO)
                     .size(9)
                     .color(p.muted_foreground)
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(2),
         )
-        .padding([8, 10])
+        .padding([8, 12])
         .width(Length::FillPortion(1))
-        .clip(true)
     };
 
-    container(
-        row![
-            kpi_cell(
-                "IN-FLIGHT / Q",
-                format!("{in_flight} RUN / {queued} WAIT"),
-                format!("{} enqueued total", m.enqueued_total),
-                if in_flight > 0 { p.info } else { p.foreground },
+    let row_top = row![
+        kpi_cell(
+            "IN-FLIGHT / Q",
+            format!("{in_flight} RUN / {queued} WAIT"),
+            format!("{} enqueued total", m.enqueued_total),
+            if in_flight > 0 { p.info } else { p.foreground },
+        ),
+        vertical_rule(1).style(theme::hairline_rule_style(p)),
+        kpi_cell(
+            "LANDED (AVG WAIT)",
+            format!(
+                "{} ({})",
+                m.landed_total,
+                format_compact_duration_ms(avg_wait_ms)
             ),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            kpi_cell(
-                "LANDED (AVG WAIT)",
-                format!(
-                    "{} ({})",
-                    m.landed_total,
-                    format_compact_duration_ms(avg_wait_ms)
-                ),
-                format!("total wait {}", format_compact_duration_ms(m.total_wait_ms)),
-                if m.landed_total > 0 {
-                    p.success
-                } else {
-                    p.foreground
-                },
+            format!("total wait {}", format_compact_duration_ms(m.total_wait_ms)),
+            if m.landed_total > 0 {
+                p.success
+            } else {
+                p.foreground
+            },
+        ),
+        vertical_rule(1).style(theme::hairline_rule_style(p)),
+        kpi_cell(
+            "CI RUNS / DRIFT",
+            format!(
+                "{} / {} drift",
+                m.batch_ci_runs_total, m.target_drift_invalidations_total
             ),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            kpi_cell(
-                "CI RUNS / DRIFT",
-                format!(
-                    "{} / {} drift",
-                    m.batch_ci_runs_total, m.target_drift_invalidations_total
-                ),
-                "speculative runs / target moves".to_owned(),
-                if m.target_drift_invalidations_total > 0 {
-                    p.warning
-                } else {
-                    p.foreground
-                },
+            "speculative runs / target moves".to_owned(),
+            if m.target_drift_invalidations_total > 0 {
+                p.warning
+            } else {
+                p.foreground
+            },
+        ),
+    ]
+    .height(Length::Fixed(64.0))
+    .width(Length::Fill);
+
+    let row_bottom = row![
+        kpi_cell(
+            "EJECTED (PAIR)",
+            format!(
+                "{ejected_total} ({} pair)",
+                m.interacting_pair_ejected_total
             ),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            kpi_cell(
-                "EJECTED (PAIR)",
-                format!(
-                    "{ejected_total} ({} pair)",
-                    m.interacting_pair_ejected_total
-                ),
-                format!(
-                    "{} bisect · {} logic",
-                    m.bisect_ejected_total, m.logic_kickback_total
-                ),
-                if ejected_total > 0 {
-                    p.danger
-                } else {
-                    p.foreground
-                },
+            format!(
+                "{} bisect · {} logic",
+                m.bisect_ejected_total, m.logic_kickback_total
             ),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            kpi_cell(
-                "AUTOFIX / ITER",
-                format!(
-                    "{} / {} iter",
-                    m.mechanical_autofix_total, m.conflict_iterations_total
-                ),
-                "allowlisted mechanical regen".to_owned(),
-                if m.mechanical_autofix_total > 0 {
-                    p.info
-                } else {
-                    p.foreground
-                },
+            if ejected_total > 0 {
+                p.danger
+            } else {
+                p.foreground
+            },
+        ),
+        vertical_rule(1).style(theme::hairline_rule_style(p)),
+        kpi_cell(
+            "AUTOFIX / ITER",
+            format!(
+                "{} / {} iter",
+                m.mechanical_autofix_total, m.conflict_iterations_total
             ),
-            vertical_rule(1).style(theme::hairline_rule_style(p)),
-            kpi_cell(
-                "REORDERS / SYNC",
-                format!(
-                    "{} / {} sync",
-                    m.conflict_aware_reorders_total, m.auto_dequeued_sync_total
-                ),
-                "conflict jumps / force-push deq".to_owned(),
-                if m.conflict_aware_reorders_total > 0 {
-                    p.info
-                } else {
-                    p.foreground
-                },
+            "allowlisted mechanical regen".to_owned(),
+            if m.mechanical_autofix_total > 0 {
+                p.info
+            } else {
+                p.foreground
+            },
+        ),
+        vertical_rule(1).style(theme::hairline_rule_style(p)),
+        kpi_cell(
+            "REORDERS / SYNC",
+            format!(
+                "{} / {} sync",
+                m.conflict_aware_reorders_total, m.auto_dequeued_sync_total
             ),
-        ]
-        .height(Length::Fixed(62.0))
-        .width(Length::Fill),
-    )
+            "conflict jumps / force-push deq".to_owned(),
+            if m.conflict_aware_reorders_total > 0 {
+                p.info
+            } else {
+                p.foreground
+            },
+        ),
+    ]
+    .height(Length::Fixed(64.0))
+    .width(Length::Fill);
+
+    container(column![
+        row_top,
+        horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        row_bottom,
+    ])
     .width(Length::Fill)
     .style(theme::framed_panel_style(p))
     .into()

@@ -17,7 +17,7 @@ use crate::rio_terminal::{HcTransportKind, RioTerminalCanvas};
 use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
 use crate::views::{
     FONT_MONO, FONT_MONO_BOLD, FONT_MONO_BOLD_ITALIC, FONT_MONO_ITALIC, RIO_VIEWPORT_HEIGHT,
-    chip_strip, panel_header, signal_badge,
+    panel_header, signal_badge, wrap_row,
 };
 use crate::{CockpitApp, Message};
 
@@ -28,7 +28,7 @@ impl CockpitApp {
         perms: CallerPermissions,
     ) -> Element<'_, Message> {
         let connections = effective_hc_connections(&self.snapshot.hc_connections);
-        let mut conn_chips = row![].spacing(6).align_y(Alignment::Center);
+        let mut conn_items: Vec<Element<'_, Message>> = Vec::with_capacity(connections.len());
 
         for conn in &connections {
             let is_active = conn.id.eq_ignore_ascii_case(&self.active_hc_connection);
@@ -47,7 +47,7 @@ impl CockpitApp {
             if is_removable_hc_connection(conn) {
                 let rem_id = conn.id.clone();
                 let rem_label = conn.label.clone();
-                conn_chips = conn_chips.push(
+                conn_items.push(
                     row![
                         chip_btn,
                         button(
@@ -65,20 +65,21 @@ impl CockpitApp {
                         ),
                     ]
                     .spacing(3)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .into(),
                 );
             } else {
-                conn_chips = conn_chips.push(chip_btn);
+                conn_items.push(chip_btn.into());
             }
         }
 
-        let chip_row = row![
+        let chip_header = row![
             text("HC CONNECTION")
                 .font(FONT_MONO_BOLD)
                 .size(11)
                 .color(p.muted_foreground)
                 .wrapping(text::Wrapping::None),
-            chip_strip(p, conn_chips),
+            horizontal_space(),
             button(
                 text(if self.hc_show_register_form {
                     "CLOSE FORM"
@@ -101,7 +102,11 @@ impl CockpitApp {
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
-        let mut bar_col = column![chip_row].spacing(8);
+        let mut bar_col = column![
+            chip_header,
+            wrap_row(conn_items).spacing(6.0).line_spacing(6.0),
+        ]
+        .spacing(8);
 
         if let Some(active_prof) =
             find_hc_connection_profile(&self.active_hc_connection, &connections)
@@ -268,9 +273,9 @@ impl CockpitApp {
                     item.meta.is_none_or(|m| m.seen),
                 );
                 match label {
-                    "● BLOCKED" => blocked_count += 1,
-                    "● WORKING" => working_count += 1,
-                    "● DONE" => done_count += 1,
+                    "BLOCKED" => blocked_count += 1,
+                    "WORKING" => working_count += 1,
+                    "DONE" => done_count += 1,
                     _ => {}
                 }
             }
@@ -359,52 +364,54 @@ impl CockpitApp {
                     .or_else(|| meta.and_then(|m| m.pane_label.clone()))
                     .unwrap_or_else(|| pane.pane_id.clone());
 
-                let mut title_row = row![
+                let mut title_items: Vec<Element<'_, Message>> = vec![
                     signal_badge(p, badge_tone, badge_label.to_owned()),
                     text(primary_label.clone())
                         .font(FONT_MONO_BOLD)
                         .size(13)
-                        .color(p.foreground),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
+                        .color(p.foreground)
+                        .wrapping(text::Wrapping::None)
+                        .into(),
+                ];
 
                 if primary_label != pane.pane_id {
-                    title_row = title_row.push(
+                    title_items.push(
                         text(&pane.pane_id)
                             .font(FONT_MONO)
                             .size(11)
-                            .color(p.muted_foreground),
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None)
+                            .into(),
                     );
                 }
 
                 if let Some(a) = item.attempt {
-                    title_row = title_row
-                        .push(signal_badge(
-                            p,
-                            classify_attempt_phase_tone(&a.phase),
-                            a.phase.to_uppercase(),
-                        ))
-                        .push(
-                            text(format!("{}  #{}", a.kind, a.fence))
-                                .font(FONT_MONO)
-                                .size(11)
-                                .color(p.muted_foreground),
-                        );
+                    title_items.push(signal_badge(
+                        p,
+                        classify_attempt_phase_tone(&a.phase),
+                        a.phase.to_uppercase(),
+                    ));
+                    title_items.push(
+                        text(format!("{}  #{}", a.kind, a.fence))
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None)
+                            .into(),
+                    );
                 }
 
                 if let Some(m) = meta {
                     if m.focused {
-                        title_row =
-                            title_row.push(signal_badge(p, SignalTone::Info, "FOCUSED".to_owned()));
+                        title_items.push(signal_badge(p, SignalTone::Info, "FOCUSED".to_owned()));
                     }
                     if let Some(scroll) = &m.scroll
                         && scroll.offset_from_bottom > 0
                     {
-                        title_row = title_row.push(signal_badge(
+                        title_items.push(signal_badge(
                             p,
                             SignalTone::Queued,
-                            format!("↑{}", scroll.offset_from_bottom),
+                            format!("UP:{}", scroll.offset_from_bottom),
                         ));
                     }
                 }
@@ -416,12 +423,18 @@ impl CockpitApp {
                     self.snapshot.whoami.as_ref(),
                 );
                 if let Some(viewing_label) = format_viewing_indicator(&other_viewers) {
-                    title_row =
-                        title_row.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
+                    title_items.push(
+                        text(viewing_label)
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.info)
+                            .wrapping(text::Wrapping::None)
+                            .into(),
+                    );
                 }
 
                 let subtitle = format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
-                let mut left_col = column![chip_strip(p, title_row)]
+                let mut left_col = column![wrap_row(title_items).spacing(8.0).line_spacing(4.0)]
                     .spacing(4)
                     .width(Length::Fill);
                 if let Some(a) = item.attempt {
@@ -544,12 +557,13 @@ impl CockpitApp {
             for a in &model.unlinked_attempts {
                 list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
                 let nudge = self.nudge_text.clone();
-                let unlinked_title = row![
+                let unlinked_title: Vec<Element<'_, Message>> = vec![
                     text(&a.agent_name)
                         .font(FONT_MONO_BOLD)
                         .size(13)
                         .color(p.foreground)
-                        .wrapping(text::Wrapping::None),
+                        .wrapping(text::Wrapping::None)
+                        .into(),
                     signal_badge(
                         p,
                         classify_attempt_phase_tone(&a.phase),
@@ -559,13 +573,12 @@ impl CockpitApp {
                         .font(FONT_MONO)
                         .size(11)
                         .color(p.muted_foreground)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
+                        .wrapping(text::Wrapping::None)
+                        .into(),
+                ];
                 let attempt_row = row![
                     column![
-                        chip_strip(p, unlinked_title),
+                        wrap_row(unlinked_title).spacing(8.0).line_spacing(4.0),
                         text(&a.repository)
                             .font(FONT_MONO)
                             .size(11)
@@ -657,7 +670,7 @@ impl CockpitApp {
                 self.snapshot.whoami.as_ref(),
                 Some(client::unix_now_ms()),
             );
-            let mut rio_left = row![
+            let mut rio_left: Vec<Element<'_, Message>> = vec![
                 text(format!(
                     "RIO · {}:{}  {}×{}",
                     session.machine, session.pane_id, session.grid.columns, session.grid.rows
@@ -665,7 +678,8 @@ impl CockpitApp {
                 .font(FONT_MONO_BOLD)
                 .size(11)
                 .color(EDITOR_FG)
-                .wrapping(text::Wrapping::None),
+                .wrapping(text::Wrapping::None)
+                .into(),
                 signal_badge(p, hc_tone, hc_badge),
                 signal_badge(
                     p,
@@ -685,13 +699,12 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, self.rio_interactive))
                 .padding([3, 8])
-                .on_press_maybe(perms.can_control_panes.then_some(Message::ToggleRioMode)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+                .on_press_maybe(perms.can_control_panes.then_some(Message::ToggleRioMode))
+                .into(),
+            ];
 
             if ctrl_ui.show_acquire {
-                rio_left = rio_left.push(
+                rio_left.push(
                     button(
                         text("ACQUIRE CTRL")
                             .font(FONT_MONO_BOLD)
@@ -700,11 +713,12 @@ impl CockpitApp {
                     )
                     .style(theme::primary_button_style(p))
                     .padding([3, 8])
-                    .on_press(Message::AcquirePaneControl(false)),
+                    .on_press(Message::AcquirePaneControl(false))
+                    .into(),
                 );
             }
             if ctrl_ui.show_release {
-                rio_left = rio_left.push(
+                rio_left.push(
                     button(
                         text("RELEASE CTRL")
                             .font(FONT_MONO_BOLD)
@@ -713,11 +727,12 @@ impl CockpitApp {
                     )
                     .style(theme::sidebar_control_button_style())
                     .padding([3, 8])
-                    .on_press(Message::ReleasePaneControl(false)),
+                    .on_press(Message::ReleasePaneControl(false))
+                    .into(),
                 );
             }
             if ctrl_ui.show_takeover {
-                rio_left = rio_left.push(
+                rio_left.push(
                     button(
                         text("TAKE CTRL")
                             .font(FONT_MONO_BOLD)
@@ -726,32 +741,32 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(p))
                     .padding([3, 8])
-                    .on_press(Message::AcquirePaneControl(true)),
+                    .on_press(Message::AcquirePaneControl(true))
+                    .into(),
                 );
             }
 
             if session.osc_summary.is_some() {
-                rio_left = rio_left.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
+                rio_left.push(signal_badge(p, SignalTone::Info, "OSC 7501".to_owned()));
             }
             if session.http_truncated {
-                rio_left =
-                    rio_left.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
+                rio_left.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
             }
             if let Some(fmt) = &session.http_format
                 && session.transport == HcTransportKind::HttpSnapshot
             {
-                rio_left = rio_left.push(
+                rio_left.push(
                     text(fmt.to_uppercase())
                         .font(FONT_MONO)
                         .size(10)
                         .color(EDITOR_MUTED)
-                        .wrapping(text::Wrapping::None),
+                        .wrapping(text::Wrapping::None)
+                        .into(),
                 );
             }
 
             if self.rio_interactive && self.rio_focused {
-                rio_left =
-                    rio_left.push(signal_badge(p, SignalTone::Success, "FOCUSED".to_owned()));
+                rio_left.push(signal_badge(p, SignalTone::Success, "FOCUSED".to_owned()));
             }
 
             let mut rio_right = row![].spacing(6).align_y(Alignment::Center);
@@ -834,7 +849,7 @@ impl CockpitApp {
                     .on_press(Message::DetachRio),
                 );
 
-            let header_row = row![chip_strip(p, rio_left), rio_right]
+            let header_row = row![wrap_row(rio_left).spacing(8.0).line_spacing(4.0), rio_right,]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .width(Length::Fill);

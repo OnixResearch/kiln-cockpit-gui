@@ -26,7 +26,7 @@ use crate::graph_editor::{
 };
 use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
 use crate::views::{
-    FONT_MONO, FONT_MONO_BOLD, FONT_SANS_BOLD, chip_strip, panel_header, signal_badge,
+    FONT_MONO, FONT_MONO_BOLD, FONT_SANS_BOLD, panel_header, signal_badge, wrap_row,
 };
 use crate::{CockpitApp, Message};
 
@@ -458,7 +458,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
             )
         } else {
             format!(
-                "{} · {} NODES · {} EDGES · ZOOM {:.0}% · DRAG NODE / DRAG CANVAS TO PAN / CLICK OUTPUT PORT TO WIRE",
+                "{} · {} NODES · {} EDGES · ZOOM {:.0}% · DRAG NODE/CANVAS",
                 self.editor.domain.label(),
                 self.editor.graph().node_count(),
                 self.editor.graph().edge_count(),
@@ -698,7 +698,7 @@ impl CockpitApp {
         }
 
         // --- Row 1: Domain switcher, layout, zoom, history, Cairn project loader ---
-        let mut toolbar_left = row![
+        let mut toolbar_left: Vec<Element<'_, Message>> = vec![
             button(
                 text("LATTICE WORKFLOW")
                     .font(FONT_MONO_BOLD)
@@ -707,10 +707,11 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(
                 p,
-                ed.domain == EditorDomain::Lattice
+                ed.domain == EditorDomain::Lattice,
             ))
             .padding([6, 10])
-            .on_press(Message::EditorSwitchDomain(EditorDomain::Lattice)),
+            .on_press(Message::EditorSwitchDomain(EditorDomain::Lattice))
+            .into(),
             button(
                 text("CAIRN PACKAGE")
                     .font(FONT_MONO_BOLD)
@@ -719,10 +720,11 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(
                 p,
-                ed.domain == EditorDomain::Cairn
+                ed.domain == EditorDomain::Cairn,
             ))
             .padding([6, 10])
-            .on_press(Message::EditorSwitchDomain(EditorDomain::Cairn)),
+            .on_press(Message::EditorSwitchDomain(EditorDomain::Cairn))
+            .into(),
             button(
                 text("AUTO-LAYOUT")
                     .font(FONT_MONO_BOLD)
@@ -731,11 +733,12 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([6, 10])
-            .on_press(Message::EditorAutoLayout),
+            .on_press(Message::EditorAutoLayout)
+            .into(),
             button(
                 text(match ed.layout_direction {
-                    LayoutDirection::LeftToRight => "DIR: L→R",
-                    LayoutDirection::TopToBottom => "DIR: T→B",
+                    LayoutDirection::LeftToRight => "DIR: L->R",
+                    LayoutDirection::TopToBottom => "DIR: T->B",
                 })
                 .font(FONT_MONO)
                 .size(10)
@@ -743,7 +746,8 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([6, 8])
-            .on_press(Message::EditorToggleLayoutDirection),
+            .on_press(Message::EditorToggleLayoutDirection)
+            .into(),
             button(
                 text("FIT VIEW")
                     .font(FONT_MONO_BOLD)
@@ -754,8 +758,9 @@ impl CockpitApp {
             .padding([6, 9])
             .on_press(Message::EditorFitView(
                 DEFAULT_FIT_WIDTH,
-                DEFAULT_FIT_HEIGHT
-            )),
+                DEFAULT_FIT_HEIGHT,
+            ))
+            .into(),
             button(
                 text("-")
                     .font(FONT_MONO_BOLD)
@@ -764,7 +769,8 @@ impl CockpitApp {
             )
             .style(theme::ghost_button_style(p))
             .padding([6, 8])
-            .on_press(Message::EditorZoomDelta(-ZOOM_STEP)),
+            .on_press(Message::EditorZoomDelta(-ZOOM_STEP))
+            .into(),
             button(
                 text(format!("{:.0}%", ed.zoom * 100.0))
                     .font(FONT_MONO)
@@ -773,7 +779,8 @@ impl CockpitApp {
             )
             .style(theme::ghost_button_style(p))
             .padding([6, 7])
-            .on_press(Message::EditorZoomSet(1.0)),
+            .on_press(Message::EditorZoomSet(1.0))
+            .into(),
             button(
                 text("+")
                     .font(FONT_MONO_BOLD)
@@ -782,7 +789,8 @@ impl CockpitApp {
             )
             .style(theme::ghost_button_style(p))
             .padding([6, 8])
-            .on_press(Message::EditorZoomDelta(ZOOM_STEP)),
+            .on_press(Message::EditorZoomDelta(ZOOM_STEP))
+            .into(),
             button(
                 text("UNDO")
                     .font(FONT_MONO_BOLD)
@@ -791,7 +799,8 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([6, 9])
-            .on_press_maybe(ed.can_undo().then_some(Message::EditorUndo)),
+            .on_press_maybe(ed.can_undo().then_some(Message::EditorUndo))
+            .into(),
             button(
                 text("REDO")
                     .font(FONT_MONO_BOLD)
@@ -800,7 +809,8 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([6, 9])
-            .on_press_maybe(ed.can_redo().then_some(Message::EditorRedo)),
+            .on_press_maybe(ed.can_redo().then_some(Message::EditorRedo))
+            .into(),
             button(
                 text("DELETE")
                     .font(FONT_MONO_BOLD)
@@ -811,11 +821,10 @@ impl CockpitApp {
             .padding([6, 9])
             .on_press_maybe(
                 (ed.selected_node().is_some() || ed.selected_edge().is_some())
-                    .then_some(Message::EditorDeleteSelected)
-            ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+                    .then_some(Message::EditorDeleteSelected),
+            )
+            .into(),
+        ];
 
         // Live Cairn project loader button when projects/changes exist in snapshot.
         let loadable_repo = self
@@ -834,7 +843,7 @@ impl CockpitApp {
                     .map(|ch| ch.repository.clone())
             });
         if let Some(repo) = loadable_repo {
-            toolbar_left = toolbar_left.push(
+            toolbar_left.push(
                 button(
                     text(format!("LOAD CAIRN PROJECT ({})", clip_text(&repo, 18)))
                         .font(FONT_MONO_BOLD)
@@ -843,7 +852,8 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([6, 10])
-                .on_press(Message::EditorLoadCairnProject(repo)),
+                .on_press(Message::EditorLoadCairnProject(repo))
+                .into(),
             );
         }
 
@@ -867,15 +877,25 @@ impl CockpitApp {
             );
         }
 
-        let toolbar_top = row![chip_strip(p, toolbar_left), export_toggles]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
+        let toolbar_top = row![
+            wrap_row(toolbar_left).spacing(6.0).line_spacing(6.0),
+            export_toggles,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         // --- Row 2: + ADD NODE palette chips + live diagnostic pill ---
-        let mut node_chips = row![].spacing(6).align_y(Alignment::Center);
+        let mut node_items: Vec<Element<'_, Message>> = vec![
+            text("+ ADD NODE")
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None)
+                .into(),
+        ];
         for kind in ed.domain.palette_kinds() {
-            node_chips = node_chips.push(
+            node_items.push(
                 button(
                     text(format!("+ {} {}", kind.badge(), kind.label()))
                         .font(FONT_MONO_BOLD)
@@ -884,7 +904,8 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 8])
-                .on_press(Message::EditorAddNode(kind)),
+                .on_press(Message::EditorAddNode(kind))
+                .into(),
             );
         }
 
@@ -899,12 +920,7 @@ impl CockpitApp {
             (SignalTone::Success, "DAG VALID · 0 ERR".to_owned())
         };
         let palette_row = row![
-            text("+ ADD NODE")
-                .font(FONT_MONO_BOLD)
-                .size(10)
-                .color(p.muted_foreground)
-                .wrapping(text::Wrapping::None),
-            chip_strip(p, node_chips),
+            wrap_row(node_items).spacing(6.0).line_spacing(6.0),
             signal_badge(p, diag_tone, diag_text),
         ]
         .spacing(8)
@@ -1031,16 +1047,8 @@ impl CockpitApp {
             let timeout_str = meta.map_or_else(|| "0".to_owned(), |m| m.timeout_ms.to_string());
 
             let mut props = column![
-                row![
-                    chip_strip(
-                        p,
-                        row![signal_badge(
-                            p,
-                            SignalTone::Info,
-                            format!("{badge_label} · {kind_label}"),
-                        )]
-                        .align_y(Alignment::Center),
-                    ),
+                wrap_row(vec![
+                    signal_badge(p, SignalTone::Info, format!("{badge_label} · {kind_label}")),
                     button(
                         text("SNAP")
                             .font(FONT_MONO_BOLD)
@@ -1049,7 +1057,8 @@ impl CockpitApp {
                     )
                     .style(theme::secondary_button_style(p))
                     .padding([4, 7])
-                    .on_press(Message::EditorSnapSelectedNode),
+                    .on_press(Message::EditorSnapSelectedNode)
+                    .into(),
                     button(
                         text("DELETE")
                             .font(FONT_MONO_BOLD)
@@ -1058,11 +1067,11 @@ impl CockpitApp {
                     )
                     .style(theme::danger_button_style(p))
                     .padding([4, 8])
-                    .on_press(Message::EditorDeleteSelected),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
+                    .on_press(Message::EditorDeleteSelected)
+                    .into(),
+                ])
+                .spacing(6.0)
+                .line_spacing(4.0),
                 text("TITLE")
                     .font(FONT_MONO)
                     .size(10)
@@ -1133,10 +1142,10 @@ impl CockpitApp {
 
             // Quick port wiring chips inside inspector.
             if !node.output_ports.is_empty() || !node.input_ports.is_empty() {
-                let mut port_chips = row![].spacing(4).align_y(Alignment::Center);
+                let mut port_items: Vec<Element<'_, Message>> = Vec::new();
                 for port in &node.output_ports {
                     let is_active = ed.wiring_source() == Some(port.id);
-                    port_chips = port_chips.push(
+                    port_items.push(
                         button(
                             text(format!("OUT:{}", port.label))
                                 .font(FONT_MONO_BOLD)
@@ -1145,24 +1154,26 @@ impl CockpitApp {
                         )
                         .style(theme::action_button_style(p, is_active))
                         .padding([3, 6])
-                        .on_press(Message::EditorStartWiring(port.id)),
+                        .on_press(Message::EditorStartWiring(port.id))
+                        .into(),
                     );
                 }
                 if ed.wiring_source().is_some() {
                     for port in &node.input_ports {
-                        port_chips = port_chips.push(
+                        port_items.push(
                             button(
-                                text(format!("→IN:{}", port.label))
+                                text(format!("->IN:{}", port.label))
                                     .font(FONT_MONO_BOLD)
                                     .size(9)
                                     .wrapping(text::Wrapping::None),
                             )
                             .style(theme::primary_button_style(p))
                             .padding([3, 6])
-                            .on_press(Message::EditorCommitWiring(port.id)),
+                            .on_press(Message::EditorCommitWiring(port.id))
+                            .into(),
                         );
                     }
-                    port_chips = port_chips.push(
+                    port_items.push(
                         button(
                             text("CANCEL WIRE")
                                 .font(FONT_MONO)
@@ -1171,7 +1182,8 @@ impl CockpitApp {
                         )
                         .style(theme::ghost_button_style(p))
                         .padding([3, 6])
-                        .on_press(Message::EditorCancelWiring),
+                        .on_press(Message::EditorCancelWiring)
+                        .into(),
                     );
                 }
                 props = props.push(
@@ -1180,7 +1192,7 @@ impl CockpitApp {
                         .size(9)
                         .color(p.muted_foreground),
                 );
-                props = props.push(chip_strip(p, port_chips));
+                props = props.push(wrap_row(port_items).spacing(4.0).line_spacing(4.0));
             }
 
             // Incident edges with UNWIRE buttons.
@@ -1200,7 +1212,7 @@ impl CockpitApp {
                 );
             } else {
                 for (is_out, edge_id, peer_label, port_desc) in incident {
-                    let dir_tag = if is_out { "OUT →" } else { "IN ←" };
+                    let dir_tag = if is_out { "OUT ->" } else { "IN <-" };
                     props = props.push(
                         row![
                             text(format!("{dir_tag} {peer_label} ({port_desc})"))
@@ -1311,7 +1323,7 @@ impl CockpitApp {
                 "CAIRN MARKDOWN (PROPOSAL / TASKS)"
             }
         };
-        let export_actions = row![
+        let export_actions: Vec<Element<'_, Message>> = vec![
             button(
                 text("COPY")
                     .font(FONT_MONO_BOLD)
@@ -1320,7 +1332,8 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([4, 8])
-            .on_press(Message::EditorCopyExport),
+            .on_press(Message::EditorCopyExport)
+            .into(),
             button(
                 text("SAVE FILE")
                     .font(FONT_MONO_BOLD)
@@ -1329,7 +1342,8 @@ impl CockpitApp {
             )
             .style(theme::primary_button_style(p))
             .padding([4, 8])
-            .on_press(Message::EditorSaveExport),
+            .on_press(Message::EditorSaveExport)
+            .into(),
             button(
                 text(if self.editor_import_open {
                     "HIDE IMPORT"
@@ -1342,11 +1356,12 @@ impl CockpitApp {
             )
             .style(theme::action_button_style(p, self.editor_import_open))
             .padding([4, 8])
-            .on_press(Message::EditorToggleImportBox),
-        ]
-        .spacing(6);
+            .on_press(Message::EditorToggleImportBox)
+            .into(),
+        ];
 
-        let mut export_body = column![chip_strip(p, export_actions)].spacing(8);
+        let mut export_body =
+            column![wrap_row(export_actions).spacing(6.0).line_spacing(4.0)].spacing(8);
 
         if self.editor_import_open {
             export_body = export_body.push(

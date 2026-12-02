@@ -8,54 +8,55 @@ use iced::{Alignment, Element, Length};
 
 use crate::core::{SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, classify_egglog_output};
 use crate::theme::{self, EDITOR_FG, EDITOR_MUTED, KilnPalette};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, chip_strip, panel_header, signal_badge};
+use crate::views::{FONT_MONO, FONT_MONO_BOLD, panel_header, signal_badge, wrap_row};
 use crate::{CockpitApp, Message};
 
 impl CockpitApp {
     pub(crate) fn view_egglog(&self, p: KilnPalette) -> Element<'_, Message> {
-        let controls = chip_strip(
-            p,
-            row![
-                button(
-                    text("RUN REMOTE PROOF")
-                        .font(FONT_MONO_BOLD)
-                        .size(11)
-                        .wrapping(text::Wrapping::None),
-                )
-                .style(theme::primary_button_style(p))
-                .padding([7, 14])
-                .on_press(Message::RunEgglogRemote),
-                button(
-                    text("OFFLINE CHECK")
-                        .font(FONT_MONO_BOLD)
-                        .size(11)
-                        .wrapping(text::Wrapping::None),
-                )
-                .style(theme::secondary_button_style(p))
-                .padding([7, 12])
-                .on_press(Message::RunEgglogOffline),
-                button(
-                    text("WORKFLOW SAMPLE")
-                        .font(FONT_MONO)
-                        .size(10)
-                        .wrapping(text::Wrapping::None),
-                )
-                .style(theme::ghost_button_style(p))
-                .padding([6, 10])
-                .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_WORKFLOW)),
-                button(
-                    text("MERGE SAMPLE")
-                        .font(FONT_MONO)
-                        .size(10)
-                        .wrapping(text::Wrapping::None),
-                )
-                .style(theme::ghost_button_style(p))
-                .padding([6, 10])
-                .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_MERGE)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
+        let controls = wrap_row(vec![
+            button(
+                text("RUN REMOTE PROOF")
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::primary_button_style(p))
+            .padding([7, 14])
+            .on_press(Message::RunEgglogRemote)
+            .into(),
+            button(
+                text("OFFLINE CHECK")
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([7, 12])
+            .on_press(Message::RunEgglogOffline)
+            .into(),
+            button(
+                text("WORKFLOW SAMPLE")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::ghost_button_style(p))
+            .padding([6, 10])
+            .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_WORKFLOW))
+            .into(),
+            button(
+                text("MERGE SAMPLE")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::ghost_button_style(p))
+            .padding([6, 10])
+            .on_press(Message::LoadEgglogSample(SAMPLE_EGGLOG_MERGE))
+            .into(),
+        ])
+        .spacing(8.0)
+        .line_spacing(6.0);
 
         let editor_widget: Element<'_, Message> = match &self.egglog_editor {
             Some(content) => text_editor(content)

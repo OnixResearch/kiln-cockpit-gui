@@ -707,43 +707,6 @@ pub fn scrollable_style(
     }
 }
 
-/// Minimal 0px square horizontal chip-strip scrollbar: invisible rail when idle/unscrolled,
-/// crisp square thumb only when overflowing.
-pub fn chip_strip_scrollable_style(
-    p: KilnPalette,
-) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
-    move |_theme, status| {
-        let engaged = matches!(
-            status,
-            scrollable::Status::Hovered {
-                is_horizontal_scrollbar_hovered: true,
-                ..
-            } | scrollable::Status::Dragged {
-                is_horizontal_scrollbar_dragged: true,
-                ..
-            }
-        );
-        let rail = scrollable::Rail {
-            background: None,
-            border: square_border(Color::TRANSPARENT, 0.0),
-            scroller: scrollable::Scroller {
-                color: if engaged {
-                    p.foreground
-                } else {
-                    p.border_emphasis
-                },
-                border: square_border(Color::TRANSPARENT, 0.0),
-            },
-        };
-        scrollable::Style {
-            container: container::Style::default(),
-            vertical_rail: rail,
-            horizontal_rail: rail,
-            gap: None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

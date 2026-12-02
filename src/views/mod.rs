@@ -13,12 +13,17 @@ pub mod merge_queue;
 pub mod panes;
 pub mod work;
 
+use iced::advanced::layout::{self, Layout, Limits};
+use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
+use iced::event::{self, Event};
 use iced::font::{Family, Style as FontStyle, Weight};
 use iced::widget::{
-    Row, button, column, container, horizontal_rule, horizontal_space, progress_bar, row,
-    scrollable, text,
+    button, column, container, horizontal_rule, horizontal_space, progress_bar, row, text,
 };
-use iced::{Alignment, Color, Element, Font, Length};
+use iced::{
+    Alignment, Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme, mouse,
+};
 
 use crate::core::{COCKPIT_MODULES, CockpitTab};
 use crate::theme::{self, KilnPalette, SignalTone};
@@ -144,35 +149,28 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
             "OFF"
         };
 
+        let chip_fg = if enabled {
+            p.primary_foreground
+        } else {
+            p.muted_foreground
+        };
         let chip = button(
             row![
                 text(hotkey_label)
                     .font(FONT_MONO)
                     .size(10)
-                    .color(if enabled {
-                        p.primary
-                    } else {
-                        p.muted_foreground
-                    })
+                    .color(chip_fg)
                     .wrapping(text::Wrapping::None),
                 text(display_name)
                     .font(if enabled { FONT_MONO_BOLD } else { FONT_MONO })
                     .size(11)
-                    .color(if enabled {
-                        p.foreground
-                    } else {
-                        p.muted_foreground
-                    })
+                    .color(chip_fg)
                     .wrapping(text::Wrapping::None),
                 horizontal_space(),
                 text(state_text)
                     .font(FONT_MONO_BOLD)
                     .size(10)
-                    .color(if enabled {
-                        p.success
-                    } else {
-                        p.muted_foreground
-                    })
+                    .color(chip_fg)
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(8)
@@ -217,29 +215,24 @@ pub(crate) fn panel_header<'a, M: 'a>(
     title: &'a str,
     subtitle: impl text::IntoFragment<'a>,
 ) -> Element<'a, M> {
-    let subtitle_strip = chip_strip(
-        p,
-        row![
-            text(subtitle)
-                .font(FONT_MONO)
-                .size(10)
-                .color(p.muted_foreground)
-                .wrapping(text::Wrapping::None),
-        ]
-        .align_y(Alignment::Center),
-    );
     container(
-        row![
+        wrap_row(vec![
             text(title)
                 .font(FONT_MONO_BOLD)
                 .size(11)
                 .color(p.foreground)
-                .wrapping(text::Wrapping::None),
-            subtitle_strip,
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .into(),
+            text(subtitle)
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .into(),
+        ])
+        .spacing(12.0)
+        .line_spacing(4.0)
+        .justify_between(true),
     )
     .padding([8, 16])
     .width(Length::Fill)
@@ -292,23 +285,258 @@ pub(crate) fn signal_badge<'a, M: 'a>(
     .into()
 }
 
-/// Wrap a variable-length horizontal strip of pills, chips, or toolbar buttons in a sleek
-/// horizontal scrollable so items never collapse into 1-char-wide vertical columns or clip
-/// past the right edge of narrow viewports.
+/// Pure multi-row wrapping horizontal layout widget for pills, chips, badges, and compact actions.
 ///
-/// Callers must pass a `Row` containing only shrink-width children (never `horizontal_space()`).
-pub(crate) fn chip_strip<'a, M: 'a>(p: KilnPalette, row_content: Row<'a, M>) -> Element<'a, M> {
-    scrollable(row_content.width(Length::Shrink))
-        .id(scrollable::Id::new("cockpit-hscroll"))
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new()
-                .width(4)
-                .scroller_width(4)
-                .spacing(2),
-        ))
-        .style(theme::chip_strip_scrollable_style(p))
-        .width(Length::Fill)
-        .into()
+/// Lays out children left-to-right at their intrinsic widths and wraps onto subsequent lines when
+/// the next item would exceed the available width, vertically centering items on each line.
+/// Eliminates horizontal scrollbar clipping, mouse-wheel hijacking, and colliding scrollable IDs.
+pub(crate) struct FlowRow<'a, M> {
+    children: Vec<Element<'a, M>>,
+    spacing: f32,
+    line_spacing: f32,
+    width: Length,
+    justify_between: bool,
+}
+
+impl<'a, M> FlowRow<'a, M> {
+    pub(crate) fn new(children: Vec<Element<'a, M>>) -> Self {
+        Self {
+            children,
+            spacing: 6.0,
+            line_spacing: 6.0,
+            width: Length::Fill,
+            justify_between: false,
+        }
+    }
+
+    pub(crate) fn spacing(mut self, spacing: f32) -> Self {
+        self.spacing = spacing.max(0.0);
+        self
+    }
+
+    pub(crate) fn line_spacing(mut self, line_spacing: f32) -> Self {
+        self.line_spacing = line_spacing.max(0.0);
+        self
+    }
+
+    pub(crate) fn justify_between(mut self, enabled: bool) -> Self {
+        self.justify_between = enabled;
+        self
+    }
+}
+
+pub(crate) fn wrap_row<'a, M: 'a>(items: Vec<Element<'a, M>>) -> FlowRow<'a, M> {
+    FlowRow::new(items)
+}
+
+impl<M> Widget<M, Theme, Renderer> for FlowRow<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: self.width,
+            height: Length::Shrink,
+        }
+    }
+
+    fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &Limits) -> layout::Node {
+        let max_width = limits.max().width;
+        let child_limits = Limits::new(Size::ZERO, Size::new(max_width, limits.max().height));
+
+        let mut placed: Vec<layout::Node> = Vec::with_capacity(self.children.len());
+        let mut current_line: Vec<(f32, layout::Node)> = Vec::new();
+        let mut cursor_x = 0.0_f32;
+        let mut cursor_y = 0.0_f32;
+        let mut line_height = 0.0_f32;
+        let mut max_line_width = 0.0_f32;
+        let mut any_line = false;
+
+        let justify_between = self.justify_between;
+        let flush_line =
+            |line: &mut Vec<(f32, layout::Node)>, y: f32, lh: f32, out: &mut Vec<layout::Node>| {
+                let line_len = line.len();
+                let last_end = line.last().map_or(0.0, |(x, node)| *x + node.size().width);
+                let extra_gap = if justify_between && line_len > 1 && max_width.is_finite() {
+                    ((max_width - last_end) / (line_len - 1) as f32).max(0.0)
+                } else {
+                    0.0
+                };
+                for (idx, (x, node)) in line.drain(..).enumerate() {
+                    let nh = node.size().height;
+                    let offset_y = ((lh - nh) * 0.5).max(0.0);
+                    let final_x = x + extra_gap * idx as f32;
+                    out.push(node.move_to(Point::new(final_x, y + offset_y)));
+                }
+            };
+
+        for (child, child_tree) in self.children.iter().zip(&mut tree.children) {
+            let node = child
+                .as_widget()
+                .layout(child_tree, renderer, &child_limits);
+            let child_size = node.size();
+
+            if !current_line.is_empty()
+                && max_width.is_finite()
+                && cursor_x + self.spacing + child_size.width > max_width + 0.5
+            {
+                flush_line(&mut current_line, cursor_y, line_height, &mut placed);
+                cursor_y += line_height + self.line_spacing;
+                cursor_x = 0.0;
+                line_height = 0.0;
+            }
+
+            let x = if current_line.is_empty() {
+                0.0
+            } else {
+                cursor_x + self.spacing
+            };
+            cursor_x = x + child_size.width;
+            line_height = line_height.max(child_size.height);
+            max_line_width = max_line_width.max(cursor_x);
+            any_line = true;
+            current_line.push((x, node));
+        }
+
+        if !current_line.is_empty() {
+            flush_line(&mut current_line, cursor_y, line_height, &mut placed);
+        }
+
+        let total_height = if any_line {
+            cursor_y + line_height
+        } else {
+            0.0
+        };
+        let intrinsic = Size::new(max_line_width, total_height);
+        let resolved = limits.resolve(self.width, Length::Shrink, intrinsic);
+        layout::Node::with_children(resolved, placed)
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operation.container(None, layout.bounds(), &mut |operation| {
+            for ((child, state), child_layout) in self
+                .children
+                .iter()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+            {
+                child
+                    .as_widget()
+                    .operate(state, child_layout, renderer, operation);
+            }
+        });
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        let mut status = event::Status::Ignored;
+        for ((child, state), child_layout) in self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+        {
+            if child.as_widget_mut().on_event(
+                state,
+                event.clone(),
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            ) == event::Status::Captured
+            {
+                status = event::Status::Captured;
+            }
+        }
+        status
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .map(|((child, state), child_layout)| {
+                child
+                    .as_widget()
+                    .mouse_interaction(state, child_layout, cursor, viewport, renderer)
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        for ((child, state), child_layout) in self
+            .children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+        {
+            child.as_widget().draw(
+                state,
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        translation: iced::Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        overlay::from_children(&mut self.children, tree, layout, renderer, translation)
+    }
+}
+
+impl<'a, M: 'a> From<FlowRow<'a, M>> for Element<'a, M> {
+    fn from(flow: FlowRow<'a, M>) -> Self {
+        Element::new(flow)
+    }
 }
 
 pub(crate) fn meter_block<'a, M: 'a>(p: KilnPalette, label: &'a str, pct: f32) -> Element<'a, M> {

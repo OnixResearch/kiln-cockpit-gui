@@ -185,6 +185,12 @@ pub const MAX_PROJECT_SLUG_CHARS: usize = 64;
 pub const MAX_PROJECT_CHECKOUT_BYTES: usize = 512;
 /// Maximum number of top repository filter chips rendered in View 5 Cairn Lifecycle.
 pub const MAX_TOP_CAIRN_REPOS: usize = 6;
+/// Number of Cairn lifecycle cards shown per page in View 5 by default.
+pub const CAIRN_PAGE_SIZE: usize = 25;
+/// Number of enrolled projects shown by default in View 5 before expanding.
+pub const PROJECTS_PREVIEW_LIMIT: usize = 4;
+/// Maximum number of quick-pick root change chips shown in the Slurm Cairn DAG panel.
+pub const MAX_SLURM_DAG_ROOT_CHIPS: usize = 10;
 /// Supported coding-agent backends selectable in the View 5 Slurm Cairn DAG launcher.
 pub const SLURM_CAIRN_DAG_AGENTS: [&str; 4] = ["omp", "claude", "codex", "agy"];
 /// Default Slurm partitions selectable in the View 5 Slurm Cairn DAG launcher.
@@ -2677,19 +2683,19 @@ pub fn format_pane_subtitle(command: &str, title: &str) -> String {
 
 /// Classify a Herdr pane's `(agent_status, seen)` pair into Herdr app's exact 5-state
 /// status dot/label and semantic tone:
-/// - `Blocked` -> `● BLOCKED` (`SignalTone::Danger`)
-/// - `Working` -> `● WORKING` (`SignalTone::Warning`)
-/// - `Idle` + `seen == false` (or `Done`) -> `● DONE` (`SignalTone::Info`)
-/// - `Idle` + `seen == true` -> `○ IDLE` (`SignalTone::Success`)
+/// - `Blocked` -> `BLOCKED` (`SignalTone::Danger`)
+/// - `Working` -> `WORKING` (`SignalTone::Warning`)
+/// - `Idle` + `seen == false` (or `Done`) -> `DONE` (`SignalTone::Info`)
+/// - `Idle` + `seen == true` -> `IDLE` (`SignalTone::Success`)
 /// - `Unknown` / shell -> `· SHELL` (`SignalTone::Queued`)
 #[must_use]
 pub fn classify_herdr_pane_badge(status: Option<&str>, seen: bool) -> (&'static str, SignalTone) {
     match normalized_herdr_status(status, seen) {
-        HerdrStatusKind::Blocked => ("● BLOCKED", SignalTone::Danger),
-        HerdrStatusKind::Working => ("● WORKING", SignalTone::Warning),
-        HerdrStatusKind::Done => ("● DONE", SignalTone::Info),
-        HerdrStatusKind::Idle => ("○ IDLE", SignalTone::Success),
-        HerdrStatusKind::Shell => ("· SHELL", SignalTone::Queued),
+        HerdrStatusKind::Blocked => ("BLOCKED", SignalTone::Danger),
+        HerdrStatusKind::Working => ("WORKING", SignalTone::Warning),
+        HerdrStatusKind::Done => ("DONE", SignalTone::Info),
+        HerdrStatusKind::Idle => ("IDLE", SignalTone::Success),
+        HerdrStatusKind::Shell => ("SHELL", SignalTone::Queued),
     }
 }
 
@@ -2819,7 +2825,7 @@ pub fn active_attempt_count(attempts: &[AttemptRow]) -> usize {
 
 /// Format a rich Herdr pane subtitle combining `terminal_title_stripped` / `pane_label`,
 /// shortened `foreground_cwd` / `cwd` (deduplicated against the title/label), `agent`
-/// kind, and `↑N` scrollback indicator.
+/// kind, and `UP:N` scrollback indicator.
 #[must_use]
 pub fn format_herdr_pane_subtitle(
     meta: Option<&HerdrPaneMeta>,
@@ -2878,7 +2884,7 @@ pub fn format_herdr_pane_subtitle(
     if let Some(scroll) = &m.scroll
         && scroll.offset_from_bottom > 0
     {
-        parts.push(format!("↑{}", scroll.offset_from_bottom));
+        parts.push(format!("UP:{}", scroll.offset_from_bottom));
     }
 
     if parts.is_empty() {
@@ -4892,6 +4898,10 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
         })
         .unwrap_or_default();
 
+    let mut claims = base.claims;
+    if let Some(raw_claims) = value.get("claims") {
+        enrich_claim_scopes(&mut claims, raw_claims);
+    }
     let claim_meta = value
         .get("claims")
         .map(parse_claim_meta_json)
@@ -4900,7 +4910,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnap
 
     Some(CockpitSnapshot {
         machines,
-        claims: base.claims,
+        claims,
         claim_meta,
         work: base.work,
         work_meta,
@@ -6794,9 +6804,62 @@ pub fn parse_autoscale_decision_json(value: &Value) -> Option<AutoscaleDecisionV
     })
 }
 
+fn extract_claim_scope_path(scope: &Value) -> Option<String> {
+    let path_val = scope.get("path")?;
+    if let Some(s) = path_val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("whole") || trimmed.eq_ignore_ascii_case("whole_repo") {
+            return Some(".".to_owned());
+        }
+        return (!trimmed.is_empty()).then(|| clean_inline_text(trimmed));
+    }
+    let obj = path_val.as_object()?;
+    let inner = obj
+        .get("path")
+        .or_else(|| obj.get("unit"))
+        .or_else(|| obj.get("subpath"))
+        .and_then(Value::as_str)?;
+    let cleaned = clean_inline_text(inner);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Enrich [`ClaimRow::scope`] with `/scope/path/path` (or `.` for `"whole"`) when
+/// `kiln-ui-core` only parsed the repository/machine target, ensuring same-repo path claims
+/// remain distinct in Claims views and filters.
+pub fn enrich_claim_scopes(claims: &mut [ClaimRow], value: &Value) {
+    let raw_claims = value
+        .get("claims")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(entries) = raw_claims else {
+        return;
+    };
+    let mut path_by_id: BTreeMap<String, String> = BTreeMap::new();
+    for entry in entries {
+        let Some(id) = entry.get("identity").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(scope) = entry.get("scope") else {
+            continue;
+        };
+        if let Some(path) = extract_claim_scope_path(scope) {
+            path_by_id.insert(id.to_owned(), path);
+        }
+    }
+    for claim in claims {
+        if let Some(path) = path_by_id.get(&claim.identity)
+            && !claim.scope.contains(' ')
+        {
+            claim.scope = format!("{} {path}", claim.scope);
+        }
+    }
+}
+
 #[must_use]
 pub fn parse_claims_json(value: &Value) -> Vec<ClaimRow> {
-    fleet_snapshot::parse_claims_json(&value.to_string())
+    let mut claims = fleet_snapshot::parse_claims_json(&value.to_string());
+    enrich_claim_scopes(&mut claims, value);
+    claims
 }
 
 #[must_use]
@@ -8152,7 +8215,7 @@ pub fn filter_cairn_changes<'a>(
             }
             let is_archived = c.archived || c.stage.eq_ignore_ascii_case("archived");
             let stage_ok = match stage {
-                CairnStageFilter::All => true,
+                CairnStageFilter::All => !is_archived,
                 CairnStageFilter::Archived => is_archived,
                 CairnStageFilter::Proposal => {
                     !is_archived && c.stage.eq_ignore_ascii_case("proposal")
@@ -9613,7 +9676,8 @@ pub struct FairnessStripSummary {
 /// Build View 3's compact Tenant Fair-Share strip summary from [`FairnessStatusDto`].
 #[must_use]
 pub fn summarize_fairness_strip(status: &FairnessStatusDto) -> FairnessStripSummary {
-    let total_label = if status.total_gpu_slots > 0 {
+    let cluster_has_gpu = status.total_gpu_slots > 0 || status.active_gpu_slots > 0;
+    let total_label = if cluster_has_gpu {
         format!(
             "SLOTS {}/{} · GPU {}/{}",
             status.active_attempts,
@@ -9641,7 +9705,7 @@ pub fn summarize_fairness_strip(status: &FairnessStatusDto) -> FairnessStripSumm
             } else {
                 SignalTone::Queued
             };
-            let gpu_label = (t.max_gpu_slots > 0 || t.active_gpu_slots > 0)
+            let gpu_label = (cluster_has_gpu && (t.max_gpu_slots > 0 || t.active_gpu_slots > 0))
                 .then(|| format!("GPU {}/{}", t.active_gpu_slots, t.max_gpu_slots));
             TenantFairnessPill {
                 tenant: clean_inline_text(&t.tenant),
@@ -10278,17 +10342,68 @@ pub fn parse_slurm_cairn_dag_launch_response_json(
     serde_json::from_value::<SlurmCairnDagLaunchResponse>(value.clone()).ok()
 }
 
+/// Compute the effective planned node count for a Slurm Cairn DAG wave.
+///
+/// On `dry_run: true`, coordinators report `submitted_count: 0` (since no jobs were
+/// submitted), so the planned count is the number of non-skipped wave nodes.
+#[must_use]
+pub fn slurm_cairn_dag_planned_count(resp: &SlurmCairnDagLaunchResponse) -> usize {
+    if resp.dry_run && resp.submitted_count == 0 {
+        resp.nodes
+            .iter()
+            .filter(|n| {
+                n.skipped_reason
+                    .as_deref()
+                    .is_none_or(|reason| reason.trim().is_empty())
+            })
+            .count()
+    } else {
+        resp.submitted_count
+    }
+}
+
+/// Extract a validated Cairn `change_id` from a queued work item's title (`cairn:<id>`) or
+/// `cairn_artifact` source metadata, if the work item originated from a Cairn change.
+#[must_use]
+pub fn extract_cairn_change_id_from_work(
+    work: &WorkRow,
+    meta: Option<&WorkItemMeta>,
+) -> Option<String> {
+    if let Some(rest) = work.title.trim().strip_prefix("cairn:") {
+        let candidate = rest.split_whitespace().next().unwrap_or("").trim();
+        if let Ok(valid) = validate_cairn_change_id(candidate) {
+            return Some(valid.into_inner());
+        }
+    }
+    if let Some(m) = meta {
+        for src in &m.sources {
+            if let Some(after) = src.strip_prefix("cairn_artifact:") {
+                let candidate = after
+                    .split(['/', ':', ' '])
+                    .find(|seg| !seg.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                if let Ok(valid) = validate_cairn_change_id(candidate) {
+                    return Some(valid.into_inner());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Format the operator notice banner for a Slurm Cairn DAG preview or launch wave.
 #[must_use]
 pub fn format_slurm_cairn_dag_launch_notice(resp: &SlurmCairnDagLaunchResponse) -> String {
     if resp.dry_run {
+        let planned = slurm_cairn_dag_planned_count(resp);
         format!(
             "Slurm DAG dry-run {} on {} ({}/{}): {} planned, {} skipped",
             resp.wave_id,
             resp.repository,
             resp.agent_kind,
             resp.partition,
-            resp.submitted_count,
+            planned,
             resp.skipped_count
         )
     } else {
@@ -12479,35 +12594,35 @@ mod tests {
     fn herdr_five_state_badges_and_attention_ranking_match_herdr_app() {
         assert_eq!(
             classify_herdr_pane_badge(Some("blocked"), true),
-            ("● BLOCKED", SignalTone::Danger)
+            ("BLOCKED", SignalTone::Danger)
         );
         assert_eq!(
             classify_herdr_pane_badge(Some("Blocked"), false),
-            ("● BLOCKED", SignalTone::Danger)
+            ("BLOCKED", SignalTone::Danger)
         );
         assert_eq!(
             classify_herdr_pane_badge(Some("working"), true),
-            ("● WORKING", SignalTone::Warning)
+            ("WORKING", SignalTone::Warning)
         );
         assert_eq!(
             classify_herdr_pane_badge(Some("idle"), false),
-            ("● DONE", SignalTone::Info)
+            ("DONE", SignalTone::Info)
         );
         assert_eq!(
             classify_herdr_pane_badge(Some("done"), true),
-            ("● DONE", SignalTone::Info)
+            ("DONE", SignalTone::Info)
         );
         assert_eq!(
             classify_herdr_pane_badge(Some("idle"), true),
-            ("○ IDLE", SignalTone::Success)
+            ("IDLE", SignalTone::Success)
         );
         assert_eq!(
             classify_herdr_pane_badge(Some("unknown"), true),
-            ("· SHELL", SignalTone::Queued)
+            ("SHELL", SignalTone::Queued)
         );
         assert_eq!(
             classify_herdr_pane_badge(None, true),
-            ("· SHELL", SignalTone::Queued)
+            ("SHELL", SignalTone::Queued)
         );
 
         let ranks = [
@@ -12597,7 +12712,7 @@ mod tests {
         assert!(subtitle.contains("codex"));
         assert!(subtitle.contains("~/…/crates/kiln-fleet"));
         assert!(!subtitle.contains("FOCUSED"));
-        assert!(subtitle.contains("↑18"));
+        assert!(subtitle.contains("UP:18"));
 
         // Label alias + unseen idle => DONE.
         let Some(second) = parsed.get(1) else {
@@ -12608,7 +12723,7 @@ mod tests {
         assert!(!second.seen);
         assert_eq!(
             classify_herdr_pane_badge(second.agent_status.as_deref(), second.seen),
-            ("● DONE", SignalTone::Info)
+            ("DONE", SignalTone::Info)
         );
 
         // Legacy 3-field fallback defaults to seen=true and SHELL badge.
@@ -12623,7 +12738,7 @@ mod tests {
         assert_eq!(legacy.agent_status, None);
         assert_eq!(
             classify_herdr_pane_badge(legacy.agent_status.as_deref(), legacy.seen),
-            ("· SHELL", SignalTone::Queued)
+            ("SHELL", SignalTone::Queued)
         );
         assert_eq!(
             format_herdr_pane_subtitle(Some(legacy), "", ""),
@@ -14689,6 +14804,61 @@ mod tests {
         let second = strip.tenant_pills.get(1).unwrap_or_else(|| unreachable!());
         assert_eq!(second.tenant, "bob@example.com");
         assert_eq!(second.tone, SignalTone::Success);
+        assert!(second.gpu_label.is_some());
+
+        // When cluster has 0 GPU slots, omit redundant GPU 0/1 suffix on tenant pills.
+        let mut no_gpu = dto;
+        no_gpu.total_gpu_slots = 0;
+        no_gpu.active_gpu_slots = 0;
+        let no_gpu_strip = summarize_fairness_strip(&no_gpu);
+        assert_eq!(no_gpu_strip.total_label, "SLOTS 5/8");
+        assert!(
+            no_gpu_strip
+                .tenant_pills
+                .iter()
+                .all(|p| p.gpu_label.is_none())
+        );
+
+        // Claims scope enrichment preserves /scope/path/path and "whole" -> ".".
+        let claims_val = serde_json::json!({
+            "claims": [
+                {
+                    "identity": "c-web",
+                    "fence": 1970,
+                    "scope": { "target": { "repository": "onixresearch/kiln" }, "path": { "path": "crates/kiln-web-service" } },
+                    "holder": { "tool": "agy", "host": "britton-desktop", "session": "s1" },
+                    "purpose": "web"
+                },
+                {
+                    "identity": "c-cli",
+                    "fence": 1971,
+                    "scope": { "target": { "repository": "onixresearch/kiln" }, "path": { "path": "crates/kiln-cli" } },
+                    "holder": { "tool": "agy", "host": "britton-desktop", "session": "s1" },
+                    "purpose": "cli"
+                },
+                {
+                    "identity": "c-whole",
+                    "fence": 1969,
+                    "scope": { "target": { "repository": "onixresearch/kiln-cockpit-gui" }, "path": "whole" },
+                    "holder": { "tool": "agy", "host": "britton-desktop", "session": "s1" },
+                    "purpose": "gui"
+                }
+            ]
+        });
+        let parsed_claims = parse_claims_json(&claims_val);
+        assert_eq!(parsed_claims.len(), 3);
+        assert_eq!(
+            parsed_claims.first().map(|c| c.scope.as_str()),
+            Some("onixresearch/kiln crates/kiln-web-service")
+        );
+        assert_eq!(
+            parsed_claims.get(1).map(|c| c.scope.as_str()),
+            Some("onixresearch/kiln crates/kiln-cli")
+        );
+        assert_eq!(
+            parsed_claims.get(2).map(|c| c.scope.as_str()),
+            Some("onixresearch/kiln-cockpit-gui .")
+        );
         assert!(parse_fairness_status_json(&serde_json::json!({"unrelated": 1})).is_none());
 
         // MINE ONLY filtering
@@ -16377,6 +16547,51 @@ mod tests {
         assert_eq!(
             format_slurm_cairn_dag_launch_notice(&dry_wave),
             "Slurm DAG dry-run wave-20261201-01 on onixresearch/kiln (omp/batch): 2 planned, 1 skipped"
+        );
+        // Live server dry-run reports submitted_count: 0 with non-skipped nodes.
+        dry_wave.submitted_count = 0;
+        assert_eq!(slurm_cairn_dag_planned_count(&dry_wave), 2);
+        assert_eq!(
+            format_slurm_cairn_dag_launch_notice(&dry_wave),
+            "Slurm DAG dry-run wave-20261201-01 on onixresearch/kiln (omp/batch): 2 planned, 1 skipped"
+        );
+
+        // Cairn change extraction from work items (positive & negative).
+        let cairn_work = WorkRow {
+            priority: 50,
+            repository: "onixresearch/noble-lang".to_owned(),
+            title: "cairn:live-reference-lifetimes".to_owned(),
+            blocked: false,
+            interactive: false,
+            ..WorkRow::default()
+        };
+        assert_eq!(
+            extract_cairn_change_id_from_work(&cairn_work, None).as_deref(),
+            Some("live-reference-lifetimes")
+        );
+        let non_cairn_work = WorkRow {
+            priority: 80,
+            repository: "onixresearch/kiln".to_owned(),
+            title: "Fix flaky unit test".to_owned(),
+            blocked: false,
+            interactive: true,
+            ..WorkRow::default()
+        };
+        assert_eq!(
+            extract_cairn_change_id_from_work(&non_cairn_work, None),
+            None
+        );
+        let bad_cairn_work = WorkRow {
+            priority: 50,
+            repository: "onixresearch/kiln".to_owned(),
+            title: "cairn:../escape".to_owned(),
+            blocked: false,
+            interactive: false,
+            ..WorkRow::default()
+        };
+        assert_eq!(
+            extract_cairn_change_id_from_work(&bad_cairn_work, None),
+            None
         );
 
         // Negative response payloads rejected.
