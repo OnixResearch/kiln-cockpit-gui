@@ -14,7 +14,7 @@ use iced::advanced::renderer::{self};
 use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::keyboard::{Key, Modifiers, key::Named};
-use iced::widget::{Space, button, scrollable, text, text_editor, text_input};
+use iced::widget::{Space, button, text, text_editor, text_input};
 use iced::{Element, Pixels, Point, Rectangle, Renderer, Size, Vector, mouse};
 use kiln_fleet_core::tokens::TokenRole;
 use kiln_fleet_core::wire_types::{
@@ -69,7 +69,6 @@ struct WidgetTags {
     text: tree::Tag,
     text_input: tree::Tag,
     text_editor: tree::Tag,
-    scrollable: tree::Tag,
 }
 
 impl WidgetTags {
@@ -79,13 +78,11 @@ impl WidgetTags {
         let ti: Element<'_, ()> = text_input("", "").into();
         let content = text_editor::Content::new();
         let te: Element<'_, ()> = text_editor(&content).into();
-        let scr: Element<'_, ()> = scrollable(Space::new(0, 0)).into();
         Self {
             button: Tree::new(&btn).tag,
             text: Tree::new(&txt).tag,
             text_input: Tree::new(&ti).tag,
             text_editor: Tree::new(&te).tag,
-            scrollable: Tree::new(&scr).tag,
         }
     }
 }
@@ -436,9 +433,8 @@ impl<'a> WalkCtx<'a> {
             let grand: Vec<Layout<'_>> = c.children().collect();
             self.is_any_scrollable_node(c.bounds(), &grand)
         });
-        let is_scrollable = !child_is_scrollable
-            && tree.is_some_and(|t| t.tag == self.tags.scrollable)
-            && self.is_any_scrollable_node(bounds, &child_layouts);
+        let is_scrollable =
+            !child_is_scrollable && self.is_any_scrollable_node(bounds, &child_layouts);
         let is_hscroll = is_scrollable && self.is_hscroll_node(bounds, &child_layouts);
 
         // `iced::widget::Container` wraps its content in a Layout::Node without adding

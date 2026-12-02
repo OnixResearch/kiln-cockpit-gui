@@ -316,14 +316,18 @@ impl CockpitApp {
                         text(group_heading)
                             .font(FONT_MONO_BOLD)
                             .size(11)
-                            .color(p.foreground),
-                        horizontal_space(),
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
                         text(group_count_label)
                             .font(FONT_MONO)
                             .size(10)
-                            .color(p.muted_foreground),
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None),
                     ]
-                    .align_y(Alignment::Center),
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 )
                 .padding([6, 16])
                 .width(Length::Fill)

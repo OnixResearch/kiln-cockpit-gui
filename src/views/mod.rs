@@ -217,6 +217,17 @@ pub(crate) fn panel_header<'a, M: 'a>(
     title: &'a str,
     subtitle: impl text::IntoFragment<'a>,
 ) -> Element<'a, M> {
+    let subtitle_strip = chip_strip(
+        p,
+        row![
+            text(subtitle)
+                .font(FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::None),
+        ]
+        .align_y(Alignment::Center),
+    );
     container(
         row![
             text(title)
@@ -224,12 +235,7 @@ pub(crate) fn panel_header<'a, M: 'a>(
                 .size(11)
                 .color(p.foreground)
                 .wrapping(text::Wrapping::None),
-            horizontal_space(),
-            text(subtitle)
-                .font(FONT_MONO)
-                .size(10)
-                .color(p.muted_foreground)
-                .wrapping(text::Wrapping::WordOrGlyph),
+            subtitle_strip,
         ]
         .spacing(12)
         .align_y(Alignment::Center)

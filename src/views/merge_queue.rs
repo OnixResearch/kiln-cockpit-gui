@@ -1154,17 +1154,14 @@ impl CockpitApp {
         };
         let can_flush = can_mutate && !mt.paused && !mt.queue.is_empty();
 
-        let mut action_row = row![
-            text(countdown_text)
-                .font(FONT_MONO_BOLD)
-                .size(11)
-                .color(countdown_color)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+        let countdown_line = text(countdown_text)
+            .font(FONT_MONO_BOLD)
+            .size(11)
+            .color(countdown_color)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill);
+
+        let mut action_row = row![].spacing(8).align_y(Alignment::Center);
 
         if can_mutate && !mt.paused {
             action_row = action_row.push(
@@ -1173,7 +1170,7 @@ impl CockpitApp {
                     .on_input(Message::MergeQueuePauseReasonChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(160.0)),
+                    .width(Length::Fixed(180.0)),
             );
         }
 
@@ -1245,7 +1242,7 @@ impl CockpitApp {
         };
         action_row = action_row.push(pause_resume_btn);
 
-        let mut body = column![top_row, action_row].spacing(8);
+        let mut body = column![top_row, countdown_line, chip_strip(p, action_row)].spacing(8);
         if mt.paused && (mt.paused_by.is_some() || mt.paused_reason.is_some()) {
             let by = mt.paused_by.as_deref().unwrap_or("operator");
             let reason_suffix = mt

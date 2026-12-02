@@ -3381,21 +3381,21 @@ impl CockpitApp {
                     .font(if active { FONT_MONO_BOLD } else { FONT_MONO })
                     .size(11)
                     .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED })
-                    .wrapping(text::Wrapping::None),
-                horizontal_space(),
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
                 text(count)
                     .font(FONT_MONO)
                     .size(11)
                     .color(if active { SIDEBAR_FG } else { SIDEBAR_MUTED })
                     .wrapping(text::Wrapping::None),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
             let item_btn = button(label_row)
                 .style(theme::sidebar_nav_button_style(active))
-                .padding([8, 10])
+                .padding([7, 8])
                 .width(Length::Fill)
                 .on_press(Message::SelectTab(tab));
 
@@ -3490,21 +3490,31 @@ impl CockpitApp {
         ]
         .spacing(6);
 
+        let nav_scroll = scrollable(nav.width(Length::Fill))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(4)
+                    .spacing(2),
+            ))
+            .style(theme::scrollable_style(p))
+            .width(Length::Fill)
+            .height(Length::Fill);
+
         let rail = column![
             brand,
             horizontal_rule(1).style(theme::sidebar_rule_style()),
-            nav,
-            Space::with_height(Length::Fill),
+            nav_scroll,
             horizontal_rule(1).style(theme::sidebar_rule_style()),
             controls,
         ]
-        .spacing(14)
-        .padding([18, 14])
-        .width(Length::Fixed(224.0))
+        .spacing(12)
+        .padding([16, 12])
+        .width(Length::Fixed(240.0))
         .height(Length::Fill);
 
         container(rail)
-            .width(Length::Fixed(224.0))
+            .width(Length::Fixed(240.0))
             .height(Length::Fill)
             .style(theme::sidebar_style())
             .into()
@@ -3514,13 +3524,35 @@ impl CockpitApp {
         let mut content = column![self.view_page_header(p), theme::title_rule(p),]
             .spacing(14)
             .width(Length::Fill);
+
+        let mut scroll_body = column![].spacing(14).width(Length::Fill);
         if self.modules_drawer_open {
-            content = content.push(views::render_modules_drawer(self, p));
+            scroll_body = scroll_body.push(views::render_modules_drawer(self, p));
         }
-        content = content.push(self.view_metrics_strip(p));
+        let metrics_strip = self.view_metrics_strip(p);
+
+        let editor_needs_scroll = self.tab == CockpitTab::Editor
+            && (self.modules_drawer_open
+                || self.pending.is_some()
+                || self.conflict_banner.is_some()
+                || self.snapshot.error.is_some()
+                || self.notice.is_some());
+
+        if self.tab == CockpitTab::Editor && !editor_needs_scroll {
+            content = content.push(metrics_strip);
+            let body = views::render_active_view(self, p);
+            content = content.push(container(body).width(Length::Fill).height(Length::Fill));
+            return container(content.padding([18, 20]))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::canvas_style(p))
+                .into();
+        }
+
+        scroll_body = scroll_body.push(metrics_strip);
 
         if let Some(pending) = &self.pending {
-            content = content.push(
+            scroll_body = scroll_body.push(
                 container(
                     row![
                         text("CONFIRM ACTION")
@@ -3563,7 +3595,7 @@ impl CockpitApp {
         }
 
         if let Some(conflict) = &self.conflict_banner {
-            content = content.push(
+            scroll_body = scroll_body.push(
                 container(
                     row![
                         text(&conflict.title)
@@ -3606,7 +3638,7 @@ impl CockpitApp {
         }
 
         if let Some(err) = &self.snapshot.error {
-            content = content.push(
+            scroll_body = scroll_body.push(
                 container(
                     text(format!("ERR  {err}"))
                         .font(FONT_MONO)
@@ -3620,7 +3652,7 @@ impl CockpitApp {
             );
         }
         if let Some(notice) = &self.notice {
-            content = content.push(
+            scroll_body = scroll_body.push(
                 container(
                     row![
                         text(notice)
@@ -3699,34 +3731,24 @@ impl CockpitApp {
                     .on_press(Message::FilterChanged(String::new())),
                 );
             }
-            content = content.push(filter_row);
+            scroll_body = scroll_body.push(filter_row);
         }
-
-        let editor_needs_scroll = self.tab == CockpitTab::Editor
-            && (self.modules_drawer_open
-                || self.pending.is_some()
-                || self.conflict_banner.is_some()
-                || self.snapshot.error.is_some()
-                || self.notice.is_some());
 
         let body = views::render_active_view(self, p);
+        scroll_body = scroll_body.push(body);
 
-        if self.tab == CockpitTab::Editor && !editor_needs_scroll {
-            content = content.push(container(body).width(Length::Fill).height(Length::Fill));
-        } else {
-            content = content.push(
-                scrollable(body)
-                    .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::new()
-                            .width(6)
-                            .scroller_width(6)
-                            .spacing(4),
-                    ))
-                    .style(theme::scrollable_style(p))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            );
-        }
+        content = content.push(
+            scrollable(scroll_body)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(6)
+                        .scroller_width(6)
+                        .spacing(4),
+                ))
+                .style(theme::scrollable_style(p))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
 
         container(content.padding([18, 20]))
             .width(Length::Fill)

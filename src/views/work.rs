@@ -444,7 +444,7 @@ impl CockpitApp {
                             .font(FONT_MONO_BOLD)
                             .size(10)
                             .color(p.muted_foreground)
-                            .width(Length::Fixed(276.0)),
+                            .width(Length::Fixed(296.0)),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center)
@@ -508,8 +508,7 @@ impl CockpitApp {
                 .on_press(Message::ToggleInspectWork(item_key.clone())),
             ]
             .spacing(5)
-            .align_y(Alignment::Center)
-            .width(Length::Fixed(276.0));
+            .align_y(Alignment::Center);
 
             if has_id {
                 if status == "LAT" {
@@ -602,7 +601,7 @@ impl CockpitApp {
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .width(Length::FillPortion(2)),
                 title_col,
-                quick_actions,
+                container(chip_strip(p, quick_actions)).width(Length::Fixed(296.0)),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -962,19 +961,24 @@ impl CockpitApp {
 
             let mut appr_row = row![
                 column![
-                    row![
-                        text(format!("{}#{}", appr.repository, appr.pull_request_number))
-                            .font(FONT_MONO_BOLD)
-                            .size(13)
-                            .color(p.foreground),
-                        signal_badge(p, status_tone, appr.status.to_uppercase()),
-                        text(abbreviate_id(&appr.approval_id, 14))
-                            .font(FONT_MONO)
-                            .size(11)
-                            .color(p.muted_foreground),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    chip_strip(
+                        p,
+                        row![
+                            text(format!("{}#{}", appr.repository, appr.pull_request_number))
+                                .font(FONT_MONO_BOLD)
+                                .size(13)
+                                .color(p.foreground)
+                                .wrapping(text::Wrapping::None),
+                            signal_badge(p, status_tone, appr.status.to_uppercase()),
+                            text(abbreviate_id(&appr.approval_id, 14))
+                                .font(FONT_MONO)
+                                .size(11)
+                                .color(p.muted_foreground)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ),
                     text(detail)
                         .font(FONT_MONO)
                         .size(11)
