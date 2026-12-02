@@ -1,0 +1,211 @@
+//! Dense realistic snapshot and populated-app fixtures for headless UI tests.
+
+pub(super) mod fleet;
+pub(super) mod lifecycle;
+pub(super) mod queue;
+pub(super) mod terminal;
+pub(super) mod train;
+
+pub(super) const REPOS: [(&str, &str); 15] = [
+    ("onixresearch/kiln", "kiln"),
+    ("onixresearch/kiln-cockpit-gui", "kiln-cockpit-gui"),
+    ("onixresearch/onix-core", "onix-core"),
+    ("onixresearch/herdr-core", "herdr-core"),
+    ("onixresearch/lattice-ci", "lattice-ci"),
+    ("onixresearch/aspen-microvm", "aspen-microvm"),
+    ("onixresearch/mantle-storage", "mantle-storage"),
+    ("onixresearch/cairn-lifecycle", "cairn-lifecycle"),
+    ("onixresearch/noble-lang", "noble-lang"),
+    ("onixresearch/rsi-lab", "rsi-lab"),
+    ("onixresearch/rat-nodegraph", "rat-nodegraph"),
+    ("onixresearch/meteorite-ui", "meteorite-ui"),
+    ("onixresearch/egglog-verifier", "egglog-verifier"),
+    ("onixresearch/nix-factory-infra", "nix-factory-infra"),
+    (
+        "onixresearch/ultra-long-repository-name-stress-test",
+        "ultra-long-repo",
+    ),
+];
+
+pub(super) fn repo_at(idx: usize) -> (&'static str, &'static str) {
+    let Some(slot) = idx.checked_rem(REPOS.len()) else {
+        return ("onixresearch/kiln", "kiln");
+    };
+    REPOS
+        .get(slot)
+        .copied()
+        .unwrap_or(("onixresearch/kiln", "kiln"))
+}
+
+pub(crate) fn dense_cockpit_snapshot() -> Result<crate::core::CockpitSnapshot, String> {
+    let now_ms = crate::client::unix_now_ms();
+    let (claims, claim_meta) = fleet::build_claims_and_meta(now_ms);
+    let (work, work_meta) = queue::build_work_and_meta();
+    let (attempts, panes, pane_meta) = terminal::build_panes_and_attempts();
+    let (finalizers, finalizer_pending_keys) = fleet::build_finalizers();
+    Ok(crate::core::CockpitSnapshot {
+        machines: fleet::build_machines(),
+        claims,
+        claim_meta,
+        work,
+        work_meta,
+        work_summary: crate::core::WorkQueueSummary {
+            ready_unclaimed: 148,
+            total_ranked: 220,
+            total_blocked: 25,
+            truncated: true,
+        },
+        attempts,
+        panes,
+        pane_meta,
+        dispatch_state: "running".to_owned(),
+        error: None,
+        observed_at_ms: now_ms,
+        head_rv: 48_921,
+        finalizers,
+        finalizer_pending_keys,
+        reconcile_plan: Some(build_reconcile_plan()),
+        tokens: fleet::build_tokens(now_ms),
+        approvals: queue::build_approvals(),
+        merge_train: Some(train::build_merge_status(now_ms)),
+        workload_identity: Some(crate::core::WorkloadIdentityView {
+            issuer: "https://kiln.blr.dev/oidc".to_owned(),
+            jwks_uri: "https://kiln.blr.dev/.well-known/jwks.json".to_owned(),
+            key_count: 2,
+            active_kid: Some("kid-2026-12-ed25519-primary".to_owned()),
+        }),
+        projects: fleet::build_projects(now_ms),
+        cairn_changes: lifecycle::build_cairn_changes(now_ms),
+        whoami: Some(fleet::build_whoami()),
+        fairness: Some(queue::build_fairness()?),
+        presence: terminal::build_presence(now_ms),
+        slurm_status: Some(terminal::build_slurm_status(now_ms)?),
+        hc_connections: terminal::build_hc_connections(now_ms)?,
+        hc_connections_rv: 14,
+    })
+}
+
+fn build_reconcile_plan() -> crate::core::ReconcilePlanSummary {
+    crate::core::ReconcilePlanSummary {
+        dry_run: true,
+        drift_action_count: 2,
+        halted: false,
+        halt_reason: None,
+        finalizer_action_count: 2,
+        terminating_attempts: 2,
+        stuck_attempts: 1,
+        in_sync_count: 1,
+        drifted_count: 1,
+        degraded_count: 1,
+    }
+}
+
+pub(crate) fn build_populated_app(
+    tab: crate::core::CockpitTab,
+) -> Result<crate::shell::CockpitApp, String> {
+    let mut modules = crate::core::CockpitModuleConfig::default();
+    modules.enable(crate::core::CockpitTab::Egglog);
+    let (mut app, _) =
+        crate::shell::CockpitApp::new("http://127.0.0.1:8095".to_owned(), modules, tab);
+    app.loading = false;
+    app.apply_loaded_snapshot(dense_cockpit_snapshot()?);
+    app.live_policy = Some(crate::core::LivePolicyView {
+        generation: 17,
+        autonomous_reconcile: true,
+        auto_remediate: false,
+        machine_slot_overrides: std::collections::BTreeMap::from([(
+            "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+            12,
+        )]),
+    });
+    app.remediation_preview = Some(crate::core::RemediationPreview {
+        fingerprint: "fp_0196f8e2aabbccddeeff".to_owned(),
+        action: "retry_with_clean_nix_store".to_owned(),
+        reason: "matched transient nix-eval cache miss signature".to_owned(),
+    });
+    app.autoscale_decision = Some(crate::core::AutoscaleDecisionView {
+        pool_id: "nix-builders".to_owned(),
+        action: "scale_up".to_owned(),
+        delta: 2,
+        current_workers: 4,
+        target_workers: 6,
+        reason: "queue depth 148 exceeds target 2/worker under 92% pressure".to_owned(),
+    });
+    app.egglog_editor = Some(iced::widget::text_editor::Content::with_text(
+        crate::core::SAMPLE_EGGLOG_WORKFLOW,
+    ));
+    app.egglog_output =
+        Some("EQUIVALENT: workflow e-graphs saturated in 3 iterations (0 diffs)".to_owned());
+    super::engine::dispatch(&mut app, crate::shell::Message::Noop);
+    Ok(app)
+}
+
+pub(crate) fn attach_headless_rio(app: &mut crate::shell::CockpitApp) -> Result<(), String> {
+    let now_ms = crate::client::unix_now_ms();
+    let session =
+        crate::tty::HcRioSession::new_headless_http_snapshot(&crate::tty::HeadlessSnapshotSpec {
+            machine: "aspen3-gpu-cluster-node-us-east-01",
+            pane_id: "pane-00",
+            connection_id: "hc-aspen3-gpu",
+            cols: 110,
+            rows: 25,
+            sample_output: "\x1b[32m✓\x1b[0m cargo test --offline: 73 passed; 0 failed\r\n$ ",
+        })?;
+    app.rio_session = Some(session);
+    app.pane_control = Some(kiln_fleet_core::wire_types::PaneControlStateDto {
+        machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+        pane_id: "pane-00".to_owned(),
+        controller: Some("alice@onix.dev".to_owned()),
+        controller_machine: Some("alice-laptop".to_owned()),
+        fence: 42,
+        expires_ms: Some(now_ms.saturating_add(45_000)),
+        observers: vec!["britton@onix.dev".to_owned(), "bob@onix.dev".to_owned()],
+        observer_count: 2,
+    });
+    Ok(())
+}
+
+pub(crate) fn attach_cairn_inspector(app: &mut crate::shell::CockpitApp) {
+    let repo = "onixresearch/kiln".to_owned();
+    let change_id = "add-kiln-deterministic-fuzzer-pipeline-00".to_owned();
+    app.cairn_inspected = Some((repo.clone(), change_id.clone(), false));
+    app.cairn_detail = Some(crate::core::CairnChangeDetailView {
+        repository: repo.clone(),
+        change_id: change_id.clone(),
+        stage: "tasks".to_owned(),
+        archived: false,
+        proposal: "# Proposal\nBuild Bombadil-style layout fuzzer.".to_owned(),
+        design: "# Design\nHeadless iced layout + tiny-skia text check.".to_owned(),
+        tasks: "- [x] Inspect layout\n- [ ] Fix every overflow".to_owned(),
+        proposal_blake3: Some("aaaabbbbccccdddd1111222233334444".to_owned()),
+        design_blake3: Some("bbbbccccddddeeee2222333344445555".to_owned()),
+        tasks_blake3: Some("ccccddddeeeeffff3333444455556666".to_owned()),
+        task_items: vec![
+            crate::core::CairnTaskItemView {
+                index: 0,
+                done: true,
+                text: "Construct dense realistic Kiln Factory snapshot fixture".to_owned(),
+            },
+            crate::core::CairnTaskItemView {
+                index: 1,
+                done: false,
+                text: "Verify zero right-edge clipping across 900x700 through 1920x1080".to_owned(),
+            },
+        ],
+        depends_on: vec!["dep-base-00".to_owned(), "dep-schema-01".to_owned()],
+        specs: vec!["specs/ui-layout-invariants.md".to_owned()],
+    });
+    app.cairn_artifact_editor = iced::widget::text_editor::Content::with_text(
+        "# Proposal\nBuild Bombadil-style layout fuzzer.",
+    );
+    app.cairn_validation = Some(crate::core::CairnValidationResultView {
+        repository: repo,
+        change_id,
+        passed: false,
+        stage: "tasks".to_owned(),
+        errors: vec!["tasks.md has 1 unchecked verification item".to_owned()],
+        warnings: vec!["consider adding 900x700 narrow viewport coverage".to_owned()],
+        task_done: 1,
+        task_total: 2,
+    });
+}

@@ -1,0 +1,8 @@
+//! Software RGBA rasterizer, PNG encoder, and live visual audit screenshot harness.
+
+pub(super) mod bitmap;
+pub(super) mod blit;
+pub(super) mod deck;
+pub(super) mod film;
+pub(super) mod reel;
+pub(super) mod snap;
