@@ -174,8 +174,8 @@ impl RgbaCanvas {
         let zlib = encode_uncompressed_zlib(&raw);
         let mut png = Vec::with_capacity(zlib.len() + 64);
         png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-        let w_u32 = u32::try_from(self.width).expect("canvas width fits in u32");
-        let h_u32 = u32::try_from(self.height).expect("canvas height fits in u32");
+        let w_u32 = u32::try_from(self.width).unwrap_or(u32::MAX);
+        let h_u32 = u32::try_from(self.height).unwrap_or(u32::MAX);
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&w_u32.to_be_bytes());
         ihdr.extend_from_slice(&h_u32.to_be_bytes());
@@ -196,7 +196,7 @@ fn encode_uncompressed_zlib(raw: &[u8]) -> Vec<u8> {
         let chunk_len = (raw.len() - offset).min(65_535);
         let is_final = offset + chunk_len >= raw.len();
         zlib.push(u8::from(is_final));
-        let len_u16 = u16::try_from(chunk_len).expect("chunk_len <= 65535");
+        let len_u16 = u16::try_from(chunk_len).unwrap_or(u16::MAX);
         let nlen_u16 = !len_u16;
         zlib.extend_from_slice(&len_u16.to_le_bytes());
         zlib.extend_from_slice(&nlen_u16.to_le_bytes());

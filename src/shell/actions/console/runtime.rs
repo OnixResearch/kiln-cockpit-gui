@@ -24,8 +24,8 @@ impl crate::shell::CockpitApp {
             let ep_gen = self.endpoint_gen;
             self.pane_capture_inflight = true;
             self.capture_in_flight = Some((machine.clone(), pane_id.clone()));
-            return crate::shell::entry::off_thread_task(
-                move || crate::client::capture_pane(&url, &machine, &pane_id, &conn),
+            return crate::shell::entry::async_task(
+                async move { crate::client::capture_pane(&url, &machine, &pane_id, &conn).await },
                 move |res| crate::shell::Message::PaneCaptured(ep_gen, false, res),
             );
         }
@@ -165,8 +165,8 @@ impl crate::shell::CockpitApp {
         let conn = session.connection_id.clone();
         let ep_gen = self.endpoint_gen;
         self.pane_capture_inflight = true;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::capture_pane(&url, &machine, &pane_id, &conn),
+        crate::shell::entry::async_task(
+            async move { crate::client::capture_pane(&url, &machine, &pane_id, &conn).await },
             move |res| crate::shell::Message::PaneCaptured(ep_gen, true, res),
         )
     }

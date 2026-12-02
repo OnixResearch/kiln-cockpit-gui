@@ -1,12 +1,13 @@
 //! Core HTTP agent pool, bearer auth, ETag cache, clock, and shared client types.
 
+#[cfg(not(target_arch = "wasm32"))]
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 4;
+#[cfg(not(target_arch = "wasm32"))]
 const SSE_READ_TIMEOUT_SECS: u64 = 20;
 const TEST_FALLBACK_UNIX_MS: u64 = 1_700_000_000_000;
 const MILLIS_PER_SECOND: u64 = 1_000;
 
 pub(crate) struct FetchContext<'a> {
-    pub(crate) agent: &'a ureq::Agent,
     pub(crate) base_url: &'a str,
     pub(crate) prefix: &'a str,
     pub(crate) now_ms: u64,
@@ -31,6 +32,7 @@ pub fn auth_header_value() -> Option<String> {
     configured_bearer_token().map(|token| format!("Bearer {token}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn apply_auth(req: ureq::Request) -> ureq::Request {
     match auth_header_value() {
         Some(value) => req.set("Authorization", &value),
@@ -94,6 +96,7 @@ impl From<String> for MutationError {
 }
 
 /// Persistent keep-alive HTTP/TLS connection pool (avoids per-poll TLS handshakes).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
@@ -107,6 +110,7 @@ pub(crate) fn agent() -> &'static ureq::Agent {
 }
 
 /// Persistent SSE agent with longer read timeout.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sse_agent() -> &'static ureq::Agent {
     static SSE_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     SSE_AGENT.get_or_init(|| {
@@ -123,7 +127,7 @@ pub fn unix_now_ms() -> u64 {
     let Some(now) = crate::boot::now_system_time() else {
         return TEST_FALLBACK_UNIX_MS;
     };
-    let Ok(elapsed) = now.duration_since(std::time::UNIX_EPOCH) else {
+    let Ok(elapsed) = now.duration_since(web_time::UNIX_EPOCH) else {
         return 1;
     };
     elapsed
@@ -134,6 +138,7 @@ pub fn unix_now_ms() -> u64 {
 }
 
 /// Auto-select local loopback `http://127.0.0.1:8095` if reachable, else `https://kiln.blr.dev`.
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn resolve_default_url() -> String {
     let url = format!("{}/v1/health", crate::core::DEFAULT_LOCAL_URL);
@@ -142,4 +147,15 @@ pub fn resolve_default_url() -> String {
     } else {
         crate::core::DEFAULT_REMOTE_URL.to_owned()
     }
+}
+
+/// Browser default coordinator URL from `window.location.origin`.
+#[cfg(target_arch = "wasm32")]
+#[must_use]
+pub fn resolve_default_url() -> String {
+    web_sys::window()
+        .and_then(|win| win.location().origin().ok())
+        .map(|origin| origin.trim().trim_end_matches('/').to_owned())
+        .filter(|origin| !origin.is_empty() && origin != "null")
+        .unwrap_or_else(|| crate::core::DEFAULT_REMOTE_URL.to_owned())
 }

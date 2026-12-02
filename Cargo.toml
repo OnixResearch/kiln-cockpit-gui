@@ -14,19 +14,49 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Native iced desktop GUI Steering Cockpit for Kiln Factory"
 
+[lib]
+name = "kiln_cockpit_gui"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
-iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "advanced", "canvas"] }
 kiln-fleet-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "454f77455e3b6f03446945a497dadb6f8df09a00" }
 kiln-rio-terminal = { git = "https://github.com/OnixResearch/kiln.git", rev = "454f77455e3b6f03446945a497dadb6f8df09a00" }
 kiln-ui-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "454f77455e3b6f03446945a497dadb6f8df09a00" }
-portable-pty = "0.8"
 rat-nodegraph = { path = "vendor/rat-nodegraph" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "advanced", "canvas"] }
+portable-pty = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 
-[dev-dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+iced = { version = "0.13", default-features = false, features = ["wgpu", "webgl", "fira-sans", "advanced", "canvas"] }
+instant = { version = "0.1", features = ["wasm-bindgen"] }
+js-sys = "0.3"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Location",
+    "Storage",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "RequestCredentials",
+    "Headers",
+    "Response",
+    "Performance",
+    "Document",
+    "HtmlElement",
+    "console",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 iced_tiny_skia = { version = "0.13", features = ["geometry"] }
 tiny-skia = "0.11"
 

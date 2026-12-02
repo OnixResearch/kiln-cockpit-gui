@@ -5,6 +5,41 @@ const SSE_CONNECT_TIMEOUT_SECS: u64 = 4;
 const SSE_READ_TIMEOUT_SECS: u64 = 60;
 const SSE_DATA_INITIAL_CAPACITY: usize = 1_024;
 
+pub(super) struct NativeSessionState {
+    pub(super) socket_path: Option<String>,
+    pub(super) stream_url: Option<String>,
+    pub(super) auth_header: Option<String>,
+    pub(super) has_tried_coordinator_stream: bool,
+    pub(super) pty_master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+    pub(super) pty_writer: Option<Box<dyn std::io::Write + Send>>,
+    pub(super) pty_child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    pub(super) rx: Option<std::sync::mpsc::Receiver<crate::tty::model::PtyEvent>>,
+    pub(super) stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) reader_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NativeSessionState {
+    pub(super) fn new(
+        socket_path: Option<String>,
+        stream_url: Option<String>,
+        auth_header: Option<String>,
+        is_stopped: bool,
+    ) -> Self {
+        Self {
+            socket_path,
+            stream_url,
+            auth_header,
+            has_tried_coordinator_stream: is_stopped,
+            pty_master: None,
+            pty_writer: None,
+            pty_child: None,
+            rx: None,
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(is_stopped)),
+            reader_thread: None,
+        }
+    }
+}
+
 static REAPED_STREAM_HANDLES: std::sync::OnceLock<
     std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 > = std::sync::OnceLock::new();
@@ -17,7 +52,7 @@ pub(super) struct StreamSpawn {
 
 pub(super) fn reap_or_park_handle(handle: std::thread::JoinHandle<()>) {
     if handle.is_finished() {
-        if handle.join().is_err() {}
+        let _joined = handle.join().is_ok();
         return;
     }
     let registry = REAPED_STREAM_HANDLES

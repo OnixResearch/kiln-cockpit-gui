@@ -27,9 +27,10 @@ impl crate::shell::CockpitApp {
         let map_repo = repository.clone();
         let map_id = change_id.clone();
         iced::Task::batch([
-            crate::shell::entry::off_thread_task(
-                move || {
+            crate::shell::entry::async_task(
+                async move {
                     crate::client::fetch_cairn_detail(&url, &repository, &change_id, is_archived)
+                        .await
                 },
                 move |res| {
                     crate::shell::Message::CairnDetailLoaded(
@@ -162,13 +163,14 @@ impl crate::shell::CockpitApp {
         let ep_gen = self.endpoint_gen;
         let mutation = crate::core::PendingMutation::CairnValidate { witness };
         self.notice = Some("Running Cairn gate validation...".to_owned());
-        crate::shell::entry::off_thread_task(
-            move || {
+        crate::shell::entry::async_task(
+            async move {
                 crate::client::execute_mutation_for_connection(
                     &url,
                     &mutation,
                     crate::core::HC_ALL_CONNECTION_ID,
                 )
+                .await
             },
             move |res| crate::shell::Message::CairnValidatedNow(ep_gen, res),
         )
@@ -191,8 +193,10 @@ impl crate::shell::CockpitApp {
                 self.loading = true;
                 let url = self.url.clone();
                 let conn = self.active_hc_connection.clone();
-                crate::shell::entry::off_thread_task(
-                    move || Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn)),
+                crate::shell::entry::async_task(
+                    async move {
+                        Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn).await)
+                    },
                     move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
                 )
             }
@@ -236,8 +240,8 @@ impl crate::shell::CockpitApp {
         self.notice = Some("Syncing Cairn changes across enrolled projects...".to_owned());
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::sync_project_cairns(&url, &witness, false),
+        crate::shell::entry::async_task(
+            async move { crate::client::sync_project_cairns(&url, &witness, false).await },
             move |res| crate::shell::Message::CairnsSynced(ep_gen, res),
         )
     }
@@ -262,14 +266,16 @@ impl crate::shell::CockpitApp {
                 let conn = self.active_hc_connection.clone();
                 let mut tasks = Vec::with_capacity(3);
                 tasks.push(self.invalidate_cairn_archived_cache());
-                tasks.push(crate::shell::entry::off_thread_task(
-                    move || Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn)),
+                tasks.push(crate::shell::entry::async_task(
+                    async move {
+                        Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn).await)
+                    },
                     move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
                 ));
                 if self.work_mine_only {
                     let work_url = self.url.clone();
-                    tasks.push(crate::shell::entry::off_thread_task(
-                        move || crate::client::fetch_work_scoped(&work_url, true),
+                    tasks.push(crate::shell::entry::async_task(
+                        async move { crate::client::fetch_work_scoped(&work_url, true).await },
                         move |work_res| crate::shell::Message::WorkScopedLoaded(ep_gen, work_res),
                     ));
                 }

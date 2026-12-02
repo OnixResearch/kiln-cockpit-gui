@@ -79,8 +79,9 @@ fn capture_live_audit_screenshots() -> Result<(), String> {
 
 fn build_live_audit_ctx(out_dir: std::path::PathBuf) -> Result<LiveAuditCtx, String> {
     let base_url = "http://127.0.0.1:8095";
-    let snapshot =
-        crate::client::fetch_snapshot_for_connection(base_url, crate::core::HC_ALL_CONNECTION_ID);
+    let snapshot = iced::futures::executor::block_on(
+        crate::client::fetch_snapshot_for_connection(base_url, crate::core::HC_ALL_CONNECTION_ID),
+    );
     print_live_snapshot_summary(&snapshot);
     let live_cairn_detail = snapshot
         .cairn_changes
@@ -88,12 +89,12 @@ fn build_live_audit_ctx(out_dir: std::path::PathBuf) -> Result<LiveAuditCtx, Str
         .find(|chg| !chg.archived)
         .or_else(|| snapshot.cairn_changes.first())
         .and_then(|chg| {
-            crate::client::fetch_cairn_detail(
+            iced::futures::executor::block_on(crate::client::fetch_cairn_detail(
                 base_url,
                 &chg.repository,
                 &chg.change_id,
                 chg.archived,
-            )
+            ))
             .ok()
             .map(|detail| {
                 (
@@ -105,7 +106,8 @@ fn build_live_audit_ctx(out_dir: std::path::PathBuf) -> Result<LiveAuditCtx, Str
             })
         });
     let live_archived =
-        crate::client::fetch_archived_cairn_changes(base_url).unwrap_or_else(|_| Vec::new());
+        iced::futures::executor::block_on(crate::client::fetch_archived_cairn_changes(base_url))
+            .unwrap_or_else(|_| Vec::new());
     let dense_fallback = super::super::seed::dense_cockpit_snapshot()?;
     println!(
         "LIVE EXTRA: tokens={} approvals={} mq_queue={} live_archived={}",

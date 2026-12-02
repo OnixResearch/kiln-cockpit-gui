@@ -3,7 +3,7 @@
 impl crate::shell::CockpitApp {
     pub(crate) fn on_frame(
         &mut self,
-        now: std::time::Instant,
+        now: web_time::Instant,
     ) -> iced::Task<crate::shell::Message> {
         let dt = self
             .last_frame
@@ -31,15 +31,15 @@ impl crate::shell::CockpitApp {
         self.reset_state_for_endpoint(next_url);
         let url = self.url.clone();
         let mut tasks = Vec::with_capacity(2);
-        tasks.push(crate::shell::entry::off_thread_task(
-            move || Box::new(crate::client::fetch_snapshot(&url)),
+        tasks.push(crate::shell::entry::async_task(
+            async move { Box::new(crate::client::fetch_snapshot(&url).await) },
             move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
         ));
-        if self.url.starts_with("https://") {
+        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") {
             self.sse_listening = true;
             let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::wait_next_sse_event(&sse_url),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::wait_next_sse_event(&sse_url).await },
                 move |res| crate::shell::Message::SseEventArrived(ep_gen, res),
             ));
         }
@@ -97,8 +97,10 @@ impl crate::shell::CockpitApp {
         self.loading = true;
         let mut tasks = Vec::with_capacity(4);
         tasks.push(self.invalidate_cairn_archived_cache());
-        tasks.push(crate::shell::entry::off_thread_task(
-            move || Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn)),
+        tasks.push(crate::shell::entry::async_task(
+            async move {
+                Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn).await)
+            },
             move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
         ));
         if let Some((repo, change_id, is_archived)) = &self.cairn_inspected {
@@ -108,14 +110,15 @@ impl crate::shell::CockpitApp {
             let map_repo = repo.clone();
             let map_id = change_id.clone();
             let is_detail_archived = *is_archived;
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || {
+            tasks.push(crate::shell::entry::async_task(
+                async move {
                     crate::client::fetch_cairn_detail(
                         &detail_url,
                         &detail_repo,
                         &detail_id,
                         is_detail_archived,
                     )
+                    .await
                 },
                 move |r| {
                     crate::shell::Message::CairnDetailLoaded(
@@ -131,8 +134,10 @@ impl crate::shell::CockpitApp {
             let ctrl_url = self.url.clone();
             let machine = session.machine.clone();
             let pane_id = session.pane_id.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::fetch_pane_control(&ctrl_url, &machine, &pane_id),
+            tasks.push(crate::shell::entry::async_task(
+                async move {
+                    crate::client::fetch_pane_control(&ctrl_url, &machine, &pane_id).await
+                },
                 move |res| crate::shell::Message::PaneControlLoaded(ep_gen, res),
             ));
         }

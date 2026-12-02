@@ -2,19 +2,14 @@
 
 /// Register a dynamic per-user `hc` connection via `POST {prefix}/hc/connections/register`,
 /// requiring a sealed [`crate::core::VerifiedHcConnectionRegister`] witness.
-pub fn register_hc_connection(
+pub async fn register_hc_connection(
     base_url: &str,
     _witness: &crate::core::VerifiedHcConnectionRegister,
     request: &kiln_fleet_core::wire_types::HcConnectionRegisterRequest,
 ) -> Result<kiln_fleet_core::wire_types::HcConnectionProfileDto, crate::client::base::MutationError>
 {
     let url = crate::client::base::endpoint_url(base_url, "/hc/connections/register");
-    let val = crate::client::wire::post_json_value(
-        crate::client::base::agent(),
-        base_url,
-        &url,
-        request,
-    )?;
+    let val = crate::client::wire::post_json_value(base_url, &url, request).await?;
     crate::core::parse_hc_connection_profile_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected hc connection profile"
@@ -24,13 +19,13 @@ pub fn register_hc_connection(
 
 /// Remove a dynamic per-user `hc` connection via `POST {prefix}/hc/connections/remove`,
 /// requiring a sealed [`crate::core::VerifiedHcConnectionRemove`] witness.
-pub fn remove_hc_connection(
+pub async fn remove_hc_connection(
     base_url: &str,
     witness: &crate::core::VerifiedHcConnectionRemove,
     request: &kiln_fleet_core::wire_types::HcConnectionRemoveRequest,
 ) -> Result<String, crate::client::base::MutationError> {
     let url = crate::client::base::endpoint_url(base_url, "/hc/connections/remove");
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, request)?;
+    crate::client::wire::post_json(base_url, &url, request).await?;
     Ok(format!(
         "Removed hc connection '{}'.",
         witness.as_inner().connection_id
@@ -38,20 +33,20 @@ pub fn remove_hc_connection(
 }
 
 /// Send a viewer presence heartbeat to `POST {prefix}/presence`.
-pub fn send_presence_heartbeat(
+pub async fn send_presence_heartbeat(
     base_url: &str,
     request: &kiln_fleet_core::wire_types::PresenceHeartbeatRequest,
 ) -> Result<kiln_fleet_core::wire_types::PresenceEntryDto, String> {
     let url = crate::client::base::endpoint_url(base_url, "/presence");
-    let val =
-        crate::client::wire::post_json_value(crate::client::base::agent(), base_url, &url, request)
-            .map_err(crate::client::base::MutationError::into_message)?;
+    let val = crate::client::wire::post_json_value(base_url, &url, request)
+        .await
+        .map_err(crate::client::base::MutationError::into_message)?;
     serde_json::from_value::<kiln_fleet_core::wire_types::PresenceEntryDto>(val)
         .map_err(|err| format!("decode {url}: {err}"))
 }
 
 /// Acquire (or admin force-takeover) floor control for a verified `(machine, pane_id)`.
-pub fn acquire_pane_control(
+pub async fn acquire_pane_control(
     base_url: &str,
     witness: &crate::core::VerifiedPaneControlAcquire,
     ttl_ms: Option<u64>,
@@ -64,8 +59,7 @@ pub fn acquire_pane_control(
         p.force,
     )?;
     let url = crate::client::base::endpoint_url(base_url, &subpath);
-    let val =
-        crate::client::wire::post_json_value(crate::client::base::agent(), base_url, &url, &req)?;
+    let val = crate::client::wire::post_json_value(base_url, &url, &req).await?;
     crate::core::parse_pane_control_state_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected pane control"
@@ -74,20 +68,19 @@ pub fn acquire_pane_control(
 }
 
 /// Release floor control for a verified `(machine, pane_id)`.
-pub fn release_pane_control(
+pub async fn release_pane_control(
     base_url: &str,
     witness: &crate::core::VerifiedPaneControlRelease,
-    force: bool,
+    is_forced: bool,
 ) -> Result<kiln_fleet_core::wire_types::PaneControlStateDto, crate::client::base::MutationError> {
     let p = witness.as_inner();
     let (subpath, req) = crate::core::build_pane_control_release_request(
         p.machine.as_str(),
         p.pane_id.as_str(),
-        force,
+        is_forced,
     )?;
     let url = crate::client::base::endpoint_url(base_url, &subpath);
-    let val =
-        crate::client::wire::post_json_value(crate::client::base::agent(), base_url, &url, &req)?;
+    let val = crate::client::wire::post_json_value(base_url, &url, &req).await?;
     crate::core::parse_pane_control_state_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected pane control"
@@ -96,7 +89,7 @@ pub fn release_pane_control(
 }
 
 /// Batch-renew all live claims held by a verified session via `POST {prefix}/claims/renew-session`.
-pub fn renew_session_claims(
+pub async fn renew_session_claims(
     base_url: &str,
     witness: &crate::core::VerifiedSessionRenew,
     tool: Option<&str>,
@@ -105,8 +98,7 @@ pub fn renew_session_claims(
     let req =
         crate::core::build_renew_session_request(&witness.as_inner().session, tool, lease_minutes)?;
     let url = crate::client::base::endpoint_url(base_url, "/claims/renew-session");
-    let val =
-        crate::client::wire::post_json_value(crate::client::base::agent(), base_url, &url, &req)?;
+    let val = crate::client::wire::post_json_value(base_url, &url, &req).await?;
     crate::core::parse_renew_session_response_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected renew-session payload"
@@ -116,7 +108,7 @@ pub fn renew_session_claims(
 
 /// Submit a bounded Slurm batch job via `POST {prefix}/slurm/submit` using a sealed
 /// [`crate::core::VerifiedSlurmSubmit`] witness.
-pub fn submit_slurm_job(
+pub async fn submit_slurm_job(
     base_url: &str,
     witness: &crate::core::VerifiedSlurmSubmit,
     expected_rv: Option<u64>,
@@ -139,12 +131,7 @@ pub fn submit_slurm_job(
         change_id: None,
     };
     let url = crate::client::base::endpoint_url(base_url, "/slurm/submit");
-    let val = crate::client::wire::post_json_value(
-        crate::client::base::agent(),
-        base_url,
-        &url,
-        &request,
-    )?;
+    let val = crate::client::wire::post_json_value(base_url, &url, &request).await?;
     crate::core::parse_slurm_job_summary_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected slurm job payload"
@@ -154,7 +141,7 @@ pub fn submit_slurm_job(
 
 /// Cancel a non-terminal Slurm batch job via `POST {prefix}/slurm/jobs/{id}/cancel` using a sealed
 /// [`crate::core::VerifiedSlurmCancel`] witness.
-pub fn cancel_slurm_job(
+pub async fn cancel_slurm_job(
     base_url: &str,
     witness: &crate::core::VerifiedSlurmCancel,
     reason: Option<&str>,
@@ -162,7 +149,7 @@ pub fn cancel_slurm_job(
     let id = witness.as_inner().job_id.as_str();
     let (subpath, validated_req) = crate::core::build_slurm_cancel_request(id, reason)?;
     let url = crate::client::base::endpoint_url(base_url, &subpath);
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, &validated_req)?;
+    crate::client::wire::post_json(base_url, &url, &validated_req).await?;
     Ok(format!(
         "Cancelled Slurm job {}.",
         crate::core::abbreviate_id(id, 12)
@@ -171,25 +158,20 @@ pub fn cancel_slurm_job(
 
 /// Auto-import Cairn changes across enrolled projects via `POST {prefix}/projects/sync-cairns`
 /// using a sealed [`crate::core::VerifiedProjectsSyncCairns`] witness.
-pub fn sync_project_cairns(
+pub async fn sync_project_cairns(
     base_url: &str,
     witness: &crate::core::VerifiedProjectsSyncCairns,
-    include_incomplete: bool,
+    should_include_incomplete: bool,
 ) -> Result<
     kiln_fleet_core::wire_types::ProjectsSyncCairnsResponse,
     crate::client::base::MutationError,
 > {
     let request = crate::core::build_projects_sync_cairns_request(
         witness.as_inner().repository.as_ref().map(|r| r.as_str()),
-        include_incomplete,
+        should_include_incomplete,
     )?;
     let url = crate::client::base::endpoint_url(base_url, "/projects/sync-cairns");
-    let val = crate::client::wire::post_json_value(
-        crate::client::base::agent(),
-        base_url,
-        &url,
-        &request,
-    )?;
+    let val = crate::client::wire::post_json_value(base_url, &url, &request).await?;
     crate::core::parse_projects_sync_cairns_response_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected sync-cairns payload"
@@ -199,7 +181,7 @@ pub fn sync_project_cairns(
 
 /// Preview (dry-run) a Slurm coding-agent Cairn DAG wave via `POST {prefix}/slurm/cairn-dag/launch`
 /// using a sealed [`crate::core::VerifiedSlurmCairnDagPlan`] witness.
-pub fn plan_slurm_cairn_dag(
+pub async fn plan_slurm_cairn_dag(
     base_url: &str,
     witness: &crate::core::VerifiedSlurmCairnDagPlan,
 ) -> Result<
@@ -218,12 +200,7 @@ pub fn plan_slurm_cairn_dag(
         dry_run: true,
     };
     let url = crate::client::base::endpoint_url(base_url, "/slurm/cairn-dag/launch");
-    let val = crate::client::wire::post_json_value(
-        crate::client::base::agent(),
-        base_url,
-        &url,
-        &request,
-    )?;
+    let val = crate::client::wire::post_json_value(base_url, &url, &request).await?;
     crate::core::parse_slurm_cairn_dag_launch_response_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected slurm cairn-dag payload"
@@ -233,7 +210,7 @@ pub fn plan_slurm_cairn_dag(
 
 /// Launch a live (`dry_run: false`) Slurm coding-agent Cairn DAG wave via
 /// `POST {prefix}/slurm/cairn-dag/launch` using a sealed [`crate::core::VerifiedSlurmCairnDagLaunch`] witness.
-pub fn launch_slurm_cairn_dag(
+pub async fn launch_slurm_cairn_dag(
     base_url: &str,
     witness: &crate::core::VerifiedSlurmCairnDagLaunch,
 ) -> Result<
@@ -252,12 +229,7 @@ pub fn launch_slurm_cairn_dag(
         dry_run: false,
     };
     let url = crate::client::base::endpoint_url(base_url, "/slurm/cairn-dag/launch");
-    let val = crate::client::wire::post_json_value(
-        crate::client::base::agent(),
-        base_url,
-        &url,
-        &request,
-    )?;
+    let val = crate::client::wire::post_json_value(base_url, &url, &request).await?;
     crate::core::parse_slurm_cairn_dag_launch_response_json(&val).ok_or_else(|| {
         crate::client::base::MutationError::Message(format!(
             "decode {url}: unexpected slurm cairn-dag payload"

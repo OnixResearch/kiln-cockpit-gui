@@ -1,7 +1,9 @@
 //! Local `hc attach` PTY process spawning, binary resolution, and hostname lookup.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct LocalPtyHandles {
     pub(super) master: Box<dyn portable_pty::MasterPty + Send>,
     pub(super) writer: Box<dyn std::io::Write + Send>,
@@ -11,6 +13,7 @@ pub(super) struct LocalPtyHandles {
     pub(super) reader_thread: std::thread::JoinHandle<()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_local_pty(
     target_address: &str,
     is_interactive: bool,
@@ -58,16 +61,17 @@ pub(super) fn open_local_pty(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type PtyIoPair = (
+    Box<dyn std::io::Read + Send>,
+    Box<dyn std::io::Write + Send>,
+);
+
+#[cfg(not(target_arch = "wasm32"))]
 fn clone_pty_io(
     master: &(dyn portable_pty::MasterPty + Send),
     child: &mut (dyn portable_pty::Child + Send + Sync),
-) -> Result<
-    (
-        Box<dyn std::io::Read + Send>,
-        Box<dyn std::io::Write + Send>,
-    ),
-    String,
-> {
+) -> Result<PtyIoPair, String> {
     let reader = match master.try_clone_reader() {
         Ok(r) => r,
         Err(err) => {
@@ -85,12 +89,14 @@ fn clone_pty_io(
     Ok((reader, writer))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn cleanup_child(child: &mut (dyn portable_pty::Child + Send + Sync)) {
     // Only terminates our local `hc attach` client process, leaving the remote hc terminal intact.
-    if child.kill().is_err() {}
-    if child.wait().is_err() {}
+    let _killed = child.kill().is_ok();
+    let _waited = child.wait().is_ok();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_pty_reader(
     mut reader: Box<dyn std::io::Read + Send>,
     tx: std::sync::mpsc::SyncSender<crate::tty::model::PtyEvent>,
@@ -99,18 +105,16 @@ fn run_pty_reader(
     let mut buf = vec![0u8; crate::tty::model::PTY_READ_BUF_BYTES];
     loop {
         if thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
-            if tx
+            let _sent = tx
                 .try_send(crate::tty::model::PtyEvent::Closed(None))
-                .is_err()
-            {}
+                .is_ok();
             break;
         }
         match reader.read(&mut buf) {
             Ok(0) => {
-                if tx
+                let _sent = tx
                     .try_send(crate::tty::model::PtyEvent::Closed(None))
-                    .is_err()
-                {}
+                    .is_ok();
                 break;
             }
             Ok(n) => {
@@ -123,10 +127,9 @@ fn run_pty_reader(
                 }
             }
             Err(err) => {
-                if tx
+                let _sent = tx
                     .try_send(crate::tty::model::PtyEvent::Closed(Some(err.to_string())))
-                    .is_err()
-                {}
+                    .is_ok();
                 break;
             }
         }
@@ -135,6 +138,7 @@ fn run_pty_reader(
 
 /// Build the `portable-pty` [`portable_pty::CommandBuilder`] for local `hc attach`, injecting
 /// `HERDR_SOCKET=<socket_path>` when the selected per-user `hc` connection specifies a local socket.
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub(crate) fn build_local_hc_attach_command(
     hc_bin: std::path::PathBuf,
@@ -158,6 +162,14 @@ pub(crate) fn build_local_hc_attach_command(
 }
 
 /// Resolve the local `hc` executable from captured `PATH`, `~/.local/bin/hc`, or NixOS system profile.
+#[cfg(target_arch = "wasm32")]
+#[must_use]
+pub fn resolve_hc_binary() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Resolve the local `hc` executable from captured `PATH`, `~/.local/bin/hc`, or NixOS system profile.
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn resolve_hc_binary() -> Option<std::path::PathBuf> {
     if let Some(path_var) = crate::boot::current_env().and_then(|env| env.path_var.as_deref()) {
@@ -181,6 +193,12 @@ pub fn resolve_hc_binary() -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn read_local_hostname() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn read_local_hostname() -> Option<String> {
     if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
         let trimmed = raw.trim();

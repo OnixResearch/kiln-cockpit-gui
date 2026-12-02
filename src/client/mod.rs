@@ -2,10 +2,14 @@
 
 mod act;
 mod base;
+#[cfg(not(target_arch = "wasm32"))]
+mod nativewire;
 mod query;
+#[cfg(target_arch = "wasm32")]
+mod webwire;
 mod wire;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod suite;
 
 pub use act::{

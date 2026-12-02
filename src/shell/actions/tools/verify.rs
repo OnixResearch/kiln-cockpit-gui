@@ -60,8 +60,8 @@ impl crate::shell::CockpitApp {
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
         self.notice = Some("Verifying via /api/verify/egglog...".to_owned());
-        crate::shell::entry::off_thread_task(
-            move || crate::client::verify_egglog(&url, &proof),
+        crate::shell::entry::async_task(
+            async move { crate::client::verify_egglog(&url, &proof).await },
             move |res| crate::shell::Message::EgglogFinished(ep_gen, res),
         )
     }

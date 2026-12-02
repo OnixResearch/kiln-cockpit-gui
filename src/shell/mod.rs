@@ -2,7 +2,7 @@
 //! the Kiln Steering Cockpit desktop GUI.
 
 mod actions;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod checks;
 mod entry;
 mod events;
@@ -12,6 +12,10 @@ mod layout;
 mod model;
 mod route;
 
-pub use entry::{live_scale_observation, run_cli};
+#[cfg(target_arch = "wasm32")]
+pub use entry::{browser_origin_url, load_persisted_modules};
+#[cfg(not(target_arch = "wasm32"))]
+pub use entry::run_cli;
+pub use entry::live_scale_observation;
 pub use events::Message;
 pub use model::CockpitApp;

@@ -8,11 +8,11 @@ impl crate::shell::CockpitApp {
         if let Some(fetch_task) = self.next_tick_snapshot_task(ep_gen) {
             tasks.push(fetch_task);
         }
-        if self.url.starts_with("https://") && !self.sse_listening {
+        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") && !self.sse_listening {
             self.sse_listening = true;
             let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::wait_next_sse_event(&sse_url),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::wait_next_sse_event(&sse_url).await },
                 move |res| crate::shell::Message::SseEventArrived(ep_gen, res),
             ));
         }
@@ -35,22 +35,23 @@ impl crate::shell::CockpitApp {
             .tick_count
             .is_multiple_of(crate::shell::entry::FULL_SYNC_EVERY_TICKS);
         if current_rv > 0 && self.snapshot.observed_at_ms > 0 && !is_periodic_full {
-            Some(crate::shell::entry::off_thread_task(
-                move || crate::client::poll_watch_or_resync_for_connection(&url, current_rv, &conn),
+            Some(crate::shell::entry::async_task(
+                async move { crate::client::poll_watch_or_resync_for_connection(&url, current_rv, &conn).await },
                 move |outcome| crate::shell::Message::WatchChecked(ep_gen, outcome),
             ))
         } else if self.snapshot.observed_at_ms > 0 {
             let prev = self.snapshot.clone();
-            Some(crate::shell::entry::off_thread_task(
-                move || {
+            Some(crate::shell::entry::async_task(
+                async move {
                     crate::client::fetch_snapshot_cached_for_connection(&url, Some(&prev), &conn)
+                        .await
                         .map(Box::new)
                 },
                 move |outcome| crate::shell::Message::SnapshotChecked(ep_gen, outcome),
             ))
         } else {
-            Some(crate::shell::entry::off_thread_task(
-                move || Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn)),
+            Some(crate::shell::entry::async_task(
+                async move { Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn).await) },
                 move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
             ))
         }
@@ -92,8 +93,8 @@ impl crate::shell::CockpitApp {
             let url = self.url.clone();
             let map_machine = machine.clone();
             let map_pane = pane_id.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::acquire_pane_control(&url, &witness, None),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::acquire_pane_control(&url, &witness, None).await },
                 move |res| {
                     crate::shell::Message::PaneControlAutoRenewed(
                         ep_gen,
@@ -106,8 +107,8 @@ impl crate::shell::CockpitApp {
         }
         if self.tick_count.is_multiple_of(3) {
             let url = self.url.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::fetch_pane_control(&url, &machine, &pane_id),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::fetch_pane_control(&url, &machine, &pane_id).await },
                 move |res| crate::shell::Message::PaneControlLoaded(ep_gen, res),
             ));
             tasks.push(self.presence_heartbeat_task());
@@ -123,16 +124,18 @@ impl crate::shell::CockpitApp {
             self.loading = true;
             let url = self.url.clone();
             let conn = self.active_hc_connection.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn)),
+            tasks.push(crate::shell::entry::async_task(
+                async move {
+                    Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn).await)
+                },
                 move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
             ));
         }
-        if self.url.starts_with("https://") && !self.sse_listening {
+        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") && !self.sse_listening {
             self.sse_listening = true;
             let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::wait_next_sse_event(&sse_url),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::wait_next_sse_event(&sse_url).await },
                 move |res| crate::shell::Message::SseEventArrived(ep_gen, res),
             ));
         }
@@ -207,9 +210,11 @@ impl crate::shell::CockpitApp {
                         self.loading = true;
                         let url = self.url.clone();
                         let conn = self.active_hc_connection.clone();
-                        crate::shell::entry::off_thread_task(
-                            move || {
-                                Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn))
+                        crate::shell::entry::async_task(
+                            async move {
+                                Box::new(
+                                    crate::client::fetch_snapshot_for_connection(&url, &conn).await,
+                                )
                             },
                             move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
                         )
@@ -257,24 +262,27 @@ impl crate::shell::CockpitApp {
             let conn = self.active_hc_connection.clone();
             let current_rv = self.last_watch_rv.max(self.snapshot.head_rv);
             if current_rv > 0 && self.snapshot.observed_at_ms > 0 {
-                tasks.push(crate::shell::entry::off_thread_task(
-                    move || {
+                tasks.push(crate::shell::entry::async_task(
+                    async move {
                         crate::client::poll_watch_or_resync_for_connection(&url, current_rv, &conn)
+                            .await
                     },
                     move |outcome| crate::shell::Message::WatchChecked(ep_gen, outcome),
                 ));
             } else {
-                tasks.push(crate::shell::entry::off_thread_task(
-                    move || Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn)),
+                tasks.push(crate::shell::entry::async_task(
+                    async move {
+                        Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn).await)
+                    },
                     move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
                 ));
             }
         }
-        if self.url.starts_with("https://") {
+        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") {
             self.sse_listening = true;
             let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::wait_next_sse_event(&sse_url),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::wait_next_sse_event(&sse_url).await },
                 move |ev| crate::shell::Message::SseEventArrived(ep_gen, ev),
             ));
         }

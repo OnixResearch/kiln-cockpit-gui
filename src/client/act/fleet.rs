@@ -1,6 +1,6 @@
 //! Host, claim, attempt, governance, remediation, and compute-scale mutation handlers.
 
-pub(crate) fn exec_host_or_claim(
+pub(crate) async fn exec_host_or_claim(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     mutation: &crate::core::PendingMutation,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
@@ -13,14 +13,14 @@ pub(crate) fn exec_host_or_claim(
         } else {
             format!("Undrained host {}.", p.machine)
         };
-        return ctx.post_text(&path, &body, label);
+        return ctx.post_text(&path, &body, label).await;
     }
     if let crate::core::PendingMutation::PauseMachine { witness, reason } = mutation {
-        let msg = crate::client::pause_machine(ctx.base, witness, reason)?;
+        let msg = crate::client::pause_machine(ctx.base, witness, reason).await?;
         return Ok(crate::client::act::ops::MutationOutcome::text(msg));
     }
     if let crate::core::PendingMutation::ResumeMachine { witness } = mutation {
-        let msg = crate::client::resume_machine(ctx.base, witness)?;
+        let msg = crate::client::resume_machine(ctx.base, witness).await?;
         return Ok(crate::client::act::ops::MutationOutcome::text(msg));
     }
     if let crate::core::PendingMutation::DispatchPause { witness } = mutation {
@@ -35,20 +35,22 @@ pub(crate) fn exec_host_or_claim(
         } else {
             "Fleet dispatch resumed.".to_owned()
         };
-        return ctx.post_text(
-            path,
-            &serde_json::json!({ "reason": "kiln-cockpit-gui operator action" }),
-            label,
-        );
+        return ctx
+            .post_text(
+                path,
+                &serde_json::json!({ "reason": "kiln-cockpit-gui operator action" }),
+                label,
+            )
+            .await;
     }
     if let crate::core::PendingMutation::RenewClaim { witness, scope } = mutation {
-        return exec_renew_claim(ctx, witness, scope);
+        return exec_renew_claim(ctx, witness, scope).await;
     }
     if let crate::core::PendingMutation::ReleaseClaim { witness, scope } = mutation {
-        return exec_release_claim(ctx, witness, scope);
+        return exec_release_claim(ctx, witness, scope).await;
     }
     if let crate::core::PendingMutation::ForceClearFinalizer { witness } = mutation {
-        let msg = crate::client::force_clear_finalizer(ctx.base, witness)?;
+        let msg = crate::client::force_clear_finalizer(ctx.base, witness).await?;
         return Ok(crate::client::act::ops::MutationOutcome::text(msg));
     }
     Err(crate::client::base::MutationError::Message(
@@ -56,7 +58,7 @@ pub(crate) fn exec_host_or_claim(
     ))
 }
 
-fn exec_renew_claim(
+async fn exec_renew_claim(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     witness: &crate::core::VerifiedClaimRenew,
     scope: &str,
@@ -65,7 +67,7 @@ fn exec_renew_claim(
     let (path, body, renew_minutes) =
         crate::core::build_renew_claim_request(p.identity.as_str(), p.fence, scope)?;
     let url = ctx.url(&path);
-    let val = crate::client::wire::post_json_value(ctx.agent, ctx.base, &url, &body)?;
+    let val = crate::client::wire::post_json_value(ctx.base, &url, &body).await?;
     crate::core::check_claim_mutation_outcome("renewed", &val)?;
     let bumped = crate::core::parse_renew_claim_bumped_fence(&val);
     Ok(crate::client::act::ops::MutationOutcome::text(
@@ -73,7 +75,7 @@ fn exec_renew_claim(
     ))
 }
 
-fn exec_release_claim(
+async fn exec_release_claim(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     witness: &crate::core::VerifiedClaimRelease,
     scope: &str,
@@ -81,14 +83,14 @@ fn exec_release_claim(
     let p = witness.as_inner();
     let (path, body) = crate::core::build_release_claim_request(p.identity.as_str(), p.fence)?;
     let url = ctx.url(&path);
-    let val = crate::client::wire::post_json_value(ctx.agent, ctx.base, &url, &body)?;
+    let val = crate::client::wire::post_json_value(ctx.base, &url, &body).await?;
     crate::core::check_claim_mutation_outcome("released", &val)?;
     Ok(crate::client::act::ops::MutationOutcome::text(format!(
         "Released claim {scope}."
     )))
 }
 
-pub(crate) fn exec_attempt_or_gate(
+pub(crate) async fn exec_attempt_or_gate(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     mutation: &crate::core::PendingMutation,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
@@ -99,7 +101,9 @@ pub(crate) fn exec_attempt_or_gate(
     {
         let p = witness.as_inner();
         let (path, body) = crate::core::build_attempt_prompt_request(&p.attempt_id, &p.text)?;
-        return ctx.post_text(&path, &body, format!("Sent prompt to {agent_name}."));
+        return ctx
+            .post_text(&path, &body, format!("Sent prompt to {agent_name}."))
+            .await;
     }
     if let crate::core::PendingMutation::InterruptAttempt {
         witness,
@@ -108,12 +112,16 @@ pub(crate) fn exec_attempt_or_gate(
     {
         let (path, body) =
             crate::core::build_attempt_interrupt_request(&witness.as_inner().attempt_id)?;
-        return ctx.post_text(&path, &body, format!("Interrupted agent {agent_name}."));
+        return ctx
+            .post_text(&path, &body, format!("Interrupted agent {agent_name}."))
+            .await;
     }
     if let crate::core::PendingMutation::RevokeToken { witness } = mutation {
         let token_id = &witness.as_inner().token_id;
         let (path, body) = crate::core::build_revoke_token_request(token_id)?;
-        return ctx.post_text(&path, &body, format!("Revoked API token {token_id}."));
+        return ctx
+            .post_text(&path, &body, format!("Revoked API token {token_id}."))
+            .await;
     }
     if let crate::core::PendingMutation::DecidePrApproval { witness } = mutation {
         let p = witness.as_inner();
@@ -128,14 +136,14 @@ pub(crate) fn exec_attempt_or_gate(
         } else {
             format!("Rejected PR gate {}.", p.approval_id)
         };
-        return ctx.post_text(&path, &body, label);
+        return ctx.post_text(&path, &body, label).await;
     }
     Err(crate::client::base::MutationError::Message(
         "Unexpected attempt or gate mutation variant".to_owned(),
     ))
 }
 
-pub(crate) fn exec_policy_or_scale(
+pub(crate) async fn exec_policy_or_scale(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     mutation: &crate::core::PendingMutation,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
@@ -153,7 +161,8 @@ pub(crate) fn exec_policy_or_scale(
             *autonomous_reconcile,
             *auto_remediate,
             *reload_from_disk,
-        );
+        )
+        .await;
     }
     if let crate::core::PendingMutation::ApplyRemediation {
         witness: _,
@@ -175,7 +184,8 @@ pub(crate) fn exec_policy_or_scale(
                 gate_name,
                 error_summary,
             },
-        );
+        )
+        .await;
     }
     if let crate::core::PendingMutation::ApplyComputeScale {
         witness,
@@ -198,28 +208,28 @@ pub(crate) fn exec_policy_or_scale(
             idle_workers: *idle_workers,
             pressure_permille: *pressure_permille,
         };
-        return crate::client::act::extra::exec_compute_scale(ctx, &input);
+        return crate::client::act::extra::exec_compute_scale(ctx, &input).await;
     }
     Err(crate::client::base::MutationError::Message(
         "Unexpected policy or scale mutation variant".to_owned(),
     ))
 }
 
-fn exec_reload_config(
+async fn exec_reload_config(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     machine_slot: Option<&(String, u32)>,
     autonomous_reconcile: Option<bool>,
     auto_remediate: Option<bool>,
-    reload_from_disk: bool,
+    should_reload_from_disk: bool,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
     let body = crate::core::build_reload_config_payload(
         machine_slot,
         autonomous_reconcile,
         auto_remediate,
-        reload_from_disk,
+        should_reload_from_disk,
     )?;
     let url = ctx.url("/config/reload");
-    let val = crate::client::wire::post_json_value(ctx.agent, ctx.base, &url, &body)?;
+    let val = crate::client::wire::post_json_value(ctx.base, &url, &body).await?;
     let live_policy = crate::core::parse_live_policy_json(&val);
     let message = match &live_policy {
         Some(policy) => format!(
@@ -237,13 +247,13 @@ fn exec_reload_config(
     })
 }
 
-fn exec_remediation(
+async fn exec_remediation(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     spec: &crate::core::RemediateApplySpec<'_>,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
     let payload = crate::core::build_remediate_apply_payload(spec)?;
     let url = ctx.url("/remediate/apply");
-    let val = crate::client::wire::post_json_value(ctx.agent, ctx.base, &url, &payload)?;
+    let val = crate::client::wire::post_json_value(ctx.base, &url, &payload).await?;
     let is_enqueued = val
         .get("enqueued")
         .and_then(serde_json::Value::as_bool)

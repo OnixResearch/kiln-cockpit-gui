@@ -2,6 +2,7 @@
 
 mod ops;
 pub(crate) mod proc;
+#[cfg(not(target_arch = "wasm32"))]
 mod wire;
 
 pub use proc::resolve_hc_binary;
@@ -25,16 +26,8 @@ pub struct HcRioSession {
     pub http_truncated: bool,
     pub http_format: Option<String>,
     terminal: Option<kiln_rio_terminal::RioTerminal>,
-    socket_path: Option<String>,
-    stream_url: Option<String>,
-    auth_header: Option<String>,
-    has_tried_coordinator_stream: bool,
-    pty_master: Option<Box<dyn portable_pty::MasterPty + Send>>,
-    pty_writer: Option<Box<dyn std::io::Write + Send>>,
-    pty_child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
-    rx: Option<std::sync::mpsc::Receiver<crate::tty::model::PtyEvent>>,
-    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    reader_thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    native: wire::NativeSessionState,
 }
 
 impl Drop for HcRioSession {
@@ -46,7 +39,7 @@ impl Drop for HcRioSession {
 impl HcRioSession {
     /// Construct an in-memory HTTP-snapshot Rio session for headless layout/UI tests
     /// without spawning any PTY or background network thread.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn new_headless_http_snapshot(
         spec: &crate::tty::model::HeadlessSnapshotSpec<'_>,
     ) -> Result<Self, String> {
@@ -83,24 +76,13 @@ impl HcRioSession {
             http_truncated: false,
             http_format: Some("ansi".to_owned()),
             terminal: Some(terminal),
-            socket_path: None,
-            stream_url: None,
-            auth_header: None,
-            has_tried_coordinator_stream: true,
-            pty_master: None,
-            pty_writer: None,
-            pty_child: None,
-            rx: None,
-            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            reader_thread: None,
+            native: wire::NativeSessionState::new(None, None, None, true),
         })
     }
 
     /// Attach to `(machine, pane_id)` via local `hc attach [--observe] --history 500 <addr>`
-    /// (passing `HERDR_SOCKET=<socket_path>` when a per-user local socket is configured),
-    /// automatically falling back to the coordinator SSE stream when local `hc` fails
-    /// or coordinator streaming is preferred, and to HTTP snapshot only if coordinator
-    /// streaming is also unavailable.
+    /// on native (falling back to coordinator SSE stream and HTTP snapshot) or directly via
+    /// coordinator HTTP capture in browser WebAssembly builds.
     pub fn open_with_transport(spec: crate::tty::OpenTransportSpec<'_>) -> Self {
         let cols = spec
             .cols
@@ -142,16 +124,13 @@ impl HcRioSession {
             http_truncated: false,
             http_format: None,
             terminal,
-            socket_path: normalize_socket_path(spec.socket_path),
-            stream_url: spec.stream_url,
-            auth_header: spec.auth_header,
-            has_tried_coordinator_stream: false,
-            pty_master: None,
-            pty_writer: None,
-            pty_child: None,
-            rx: None,
-            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            reader_thread: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            native: wire::NativeSessionState::new(
+                normalize_socket_path(spec.socket_path),
+                spec.stream_url,
+                spec.auth_header,
+                false,
+            ),
         };
         if session.terminal.is_some() {
             session.start_initial_transport(cols, rows, spec.prefer_coordinator_stream);
@@ -159,6 +138,13 @@ impl HcRioSession {
         session
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn start_initial_transport(&mut self, _cols: u16, _rows: u16, _prefer_coordinator_stream: bool) {
+        self.transport = crate::tty::model::HcTransportKind::HttpSnapshot;
+        self.needs_http_fallback = true;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn start_initial_transport(&mut self, cols: u16, rows: u16, prefer_coordinator_stream: bool) {
         if prefer_coordinator_stream {
             if let Err(err) = self.try_start_coordinator_stream() {
@@ -168,7 +154,7 @@ impl HcRioSession {
             }
             return;
         }
-        let sock = self.socket_path.clone();
+        let sock = self.native.socket_path.clone();
         if let Err(pty_err) = self.spawn_local_hc_pty(cols, rows, sock.as_deref())
             && let Err(stream_err) = self.try_start_coordinator_stream()
         {
@@ -178,25 +164,27 @@ impl HcRioSession {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn try_start_coordinator_stream(&mut self) -> Result<(), String> {
-        let Some(url) = self.stream_url.clone() else {
+        let Some(url) = self.native.stream_url.clone() else {
             return Err("coordinator stream URL unavailable".to_owned());
         };
         self.stop_pty();
-        self.has_tried_coordinator_stream = true;
-        let spawned = wire::spawn_coordinator_stream(url, self.auth_header.clone());
-        self.pty_master = None;
-        self.pty_writer = None;
-        self.pty_child = None;
-        self.rx = Some(spawned.rx);
-        self.stop_flag = spawned.stop_flag;
-        self.reader_thread = Some(spawned.reader_thread);
+        self.native.has_tried_coordinator_stream = true;
+        let spawned = wire::spawn_coordinator_stream(url, self.native.auth_header.clone());
+        self.native.pty_master = None;
+        self.native.pty_writer = None;
+        self.native.pty_child = None;
+        self.native.rx = Some(spawned.rx);
+        self.native.stop_flag = spawned.stop_flag;
+        self.native.reader_thread = Some(spawned.reader_thread);
         self.transport = crate::tty::model::HcTransportKind::CoordinatorStream;
         self.needs_http_fallback = false;
         self.last_error = None;
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_local_hc_pty(
         &mut self,
         cols: u16,
@@ -210,31 +198,35 @@ impl HcRioSession {
             rows,
             socket_path,
         )?;
-        self.pty_master = Some(handles.master);
-        self.pty_writer = Some(handles.writer);
-        self.pty_child = Some(handles.child);
-        self.rx = Some(handles.rx);
-        self.stop_flag = handles.stop_flag;
-        self.reader_thread = Some(handles.reader_thread);
+        self.native.pty_master = Some(handles.master);
+        self.native.pty_writer = Some(handles.writer);
+        self.native.pty_child = Some(handles.child);
+        self.native.rx = Some(handles.rx);
+        self.native.stop_flag = handles.stop_flag;
+        self.native.reader_thread = Some(handles.reader_thread);
         self.transport = crate::tty::model::HcTransportKind::LivePty;
         self.needs_http_fallback = false;
         self.last_error = None;
         Ok(())
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn stop_pty(&mut self) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn stop_pty(&mut self) {
-        self.stop_flag
+        self.native
+            .stop_flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        // Drop receiver first so any blocked bounded channel send unblocks immediately.
-        self.rx = None;
-        self.pty_writer = None;
-        self.pty_master = None;
-        if let Some(mut child) = self.pty_child.take() {
+        self.native.rx = None;
+        self.native.pty_writer = None;
+        self.native.pty_master = None;
+        if let Some(mut child) = self.native.pty_child.take() {
             proc::cleanup_child(&mut *child);
         }
-        if let Some(handle) = self.reader_thread.take() {
+        if let Some(handle) = self.native.reader_thread.take() {
             if self.transport == crate::tty::model::HcTransportKind::LivePty {
-                if handle.join().is_err() {}
+                let _joined = handle.join().is_ok();
             } else {
                 wire::reap_or_park_handle(handle);
             }
@@ -274,6 +266,7 @@ fn normalize_connection_id(connection_id: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn normalize_socket_path(socket_path: Option<&str>) -> Option<String> {
     socket_path
         .map(str::trim)

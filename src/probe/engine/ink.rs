@@ -161,7 +161,7 @@ fn build_paragraph_sample(
                 .collect::<Vec<_>>()
                 .join("\n")
         })
-        .unwrap_or_else(String::new);
+        .unwrap_or_default();
     super::model::DrawnTextSample {
         content,
         bounds: iced::Rectangle::new(pos, min_bounds),

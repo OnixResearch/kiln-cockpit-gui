@@ -6,7 +6,7 @@ mod history;
 mod intake;
 mod pkg;
 
-pub(self) fn find_output_port(
+fn find_output_port(
     ed: &super::store::GraphEditorState,
     node_id: rat_nodegraph::model::NodeId,
     label: &str,
@@ -18,7 +18,7 @@ pub(self) fn find_output_port(
         .ok_or_else(|| format!("missing output port '{label}' on node {node_id}"))
 }
 
-pub(self) fn find_input_port(
+fn find_input_port(
     ed: &super::store::GraphEditorState,
     node_id: rat_nodegraph::model::NodeId,
     label: &str,
@@ -30,7 +30,7 @@ pub(self) fn find_input_port(
         .ok_or_else(|| format!("missing input port '{label}' on node {node_id}"))
 }
 
-pub(self) fn make_change_summary(
+fn make_change_summary(
     id: &str,
     deps: &[&str],
     is_archived: bool,

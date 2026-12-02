@@ -96,8 +96,8 @@ impl crate::shell::CockpitApp {
                     self.notice = Some("Previewing Slurm Cairn DAG wave (dry-run)...".to_owned());
                     let url = self.url.clone();
                     let ep_gen = self.endpoint_gen;
-                    crate::shell::entry::off_thread_task(
-                        move || crate::client::plan_slurm_cairn_dag(&url, &witness),
+                    crate::shell::entry::async_task(
+                        async move { crate::client::plan_slurm_cairn_dag(&url, &witness).await },
                         move |res| crate::shell::Message::SlurmCairnDagLaunched(ep_gen, res),
                     )
                 }

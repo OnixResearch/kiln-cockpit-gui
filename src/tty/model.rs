@@ -8,13 +8,18 @@ pub const CELL_HEIGHT: f32 = 17.0;
 pub const CANVAS_PADDING_X: f32 = 10.0;
 pub const CANVAS_PADDING_Y: f32 = 8.0;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PTY_READ_BUF_BYTES: usize = 8_192;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PTY_EVENT_CHANNEL_CAPACITY: usize = 256;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_PTY_CHUNKS_PER_TICK: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_SSE_DATA_BUF_BYTES: usize = 256 * 1_024;
 pub(crate) const FALLBACK_SCROLLBACK_LINES: usize = 2_000;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) const HEADLESS_SCROLLBACK_LINES: usize = 256;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const HC_HISTORY_LINES: &str = "500";
 pub(crate) const SCROLLBAR_GUTTER_WIDTH: f32 = 10.0;
 pub(crate) const SCROLLBAR_TRACK_WIDTH: f32 = 4.0;
@@ -55,7 +60,7 @@ impl HcTransportKind {
 }
 
 /// Configuration for constructing an in-memory HTTP-snapshot Rio session in headless tests.
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[derive(Clone, Copy, Debug)]
 pub struct HeadlessSnapshotSpec<'a> {
     pub machine: &'a str,
@@ -93,6 +98,7 @@ pub struct HttpSnapshotUpdate<'a> {
     pub format: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum PtyEvent {
     Data(Vec<u8>),
     Closed(Option<String>),

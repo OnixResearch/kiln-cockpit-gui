@@ -34,7 +34,7 @@ pub(super) fn build_panes_and_attempts() -> (
             );
         }
         if i < 5 {
-            let i_u64 = u64::try_from(i).expect("idx fits u64");
+            let i_u64 = u64::try_from(i).unwrap_or(0);
             attempts.push(crate::core::AttemptRow {
                 attempt_id: format!("att_0196f8_{i:02}"),
                 repository: repo.to_owned(),
@@ -64,7 +64,7 @@ fn build_pane_meta_item(
     scope: (&str, &str, &str),
 ) -> crate::core::HerdrPaneMeta {
     let (ws, tab, repo) = scope;
-    let i_u64 = u64::try_from(i).expect("idx fits u64");
+    let i_u64 = u64::try_from(i).unwrap_or(0);
     crate::core::HerdrPaneMeta {
         machine: host.to_owned(),
         pane_id: pane_id.to_owned(),

@@ -74,8 +74,10 @@ impl crate::shell::CockpitApp {
         let ctrl_machine = machine.clone();
         let ctrl_pane = pane_id.clone();
         let mut tasks = Vec::with_capacity(3);
-        tasks.push(crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_pane_control(&ctrl_url, &ctrl_machine, &ctrl_pane),
+        tasks.push(crate::shell::entry::async_task(
+            async move {
+                crate::client::fetch_pane_control(&ctrl_url, &ctrl_machine, &ctrl_pane).await
+            },
             move |res| crate::shell::Message::PaneControlLoaded(ep_gen, res),
         ));
         tasks.push(self.presence_heartbeat_task());
@@ -84,8 +86,8 @@ impl crate::shell::CockpitApp {
             self.pane_capture_inflight = true;
             self.capture_in_flight = Some((machine.clone(), pane_id.clone()));
             self.notice = Some(format!("Rio HTTP capture {machine}:{pane_id}..."));
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::capture_pane(&url, &machine, &pane_id, &conn),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::capture_pane(&url, &machine, &pane_id, &conn).await },
                 move |res| crate::shell::Message::PaneCaptured(ep_gen, false, res),
             ));
         } else {
@@ -146,8 +148,8 @@ impl crate::shell::CockpitApp {
         };
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::acquire_pane_control(&url, &witness, None),
+        crate::shell::entry::async_task(
+            async move { crate::client::acquire_pane_control(&url, &witness, None).await },
             move |res| crate::shell::Message::PaneControlMutated(ep_gen, res),
         )
     }
@@ -182,8 +184,8 @@ impl crate::shell::CockpitApp {
         };
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::release_pane_control(&url, &witness, is_forced),
+        crate::shell::entry::async_task(
+            async move { crate::client::release_pane_control(&url, &witness, is_forced).await },
             move |res| crate::shell::Message::PaneControlMutated(ep_gen, res),
         )
     }

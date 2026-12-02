@@ -1,29 +1,30 @@
 //! Process environment, clock injection, and bounded off-thread job handles.
 //!
-//! Captured once at the binary composition root (`src/main.rs::main`) so every
-//! other module remains free of ambient environment and system clock reads.
+//! Captured once at the composition root (`src/main.rs::main` on native or
+//! `src/lib.rs::wasm_main` on wasm32) so every other module remains free of
+//! ambient environment and system clock reads.
 
 /// Captured process environment values read once at startup.
-#[derive(Clone, Debug)]
-pub(crate) struct ProcessEnv {
-    pub(crate) xdg_config_home: Option<String>,
-    pub(crate) xdg_state_home: Option<String>,
-    pub(crate) home: Option<String>,
-    pub(crate) path_var: Option<std::ffi::OsString>,
-    pub(crate) hostname: Option<String>,
-    pub(crate) kiln_fleet_token: Option<String>,
-    pub(crate) kiln_cockpit_modules: Option<String>,
+#[derive(Clone, Debug, Default)]
+pub struct ProcessEnv {
+    pub xdg_config_home: Option<String>,
+    pub xdg_state_home: Option<String>,
+    pub home: Option<String>,
+    pub path_var: Option<std::ffi::OsString>,
+    pub hostname: Option<String>,
+    pub kiln_fleet_token: Option<String>,
+    pub kiln_cockpit_modules: Option<String>,
 }
 
-pub(crate) type SystemClockFn = fn() -> std::time::SystemTime;
+pub type SystemClockFn = fn() -> web_time::SystemTime;
 
 static PROCESS_ENV: std::sync::OnceLock<ProcessEnv> = std::sync::OnceLock::new();
 static SYSTEM_CLOCK: std::sync::OnceLock<SystemClockFn> = std::sync::OnceLock::new();
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 const MAX_TRACKED_JOB_HANDLES: usize = 64;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 static JOB_HANDLES: std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>> =
     std::sync::OnceLock::new();
 
@@ -41,13 +42,13 @@ pub(crate) fn current_env() -> Option<&'static ProcessEnv> {
 
 /// Read the current system time through the injected startup clock handle.
 #[must_use]
-pub(crate) fn now_system_time() -> Option<std::time::SystemTime> {
+pub(crate) fn now_system_time() -> Option<web_time::SystemTime> {
     SYSTEM_CLOCK.get().map(|clock| clock())
 }
 
 /// Spawn a bounded background OS thread and track its join handle so completed
 /// threads are reaped without discarding `JoinHandle`s.
-#[cfg(not(test))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 pub(crate) fn spawn_background_job<F>(job: F)
 where
     F: FnOnce() + Send + 'static,
@@ -71,5 +72,25 @@ where
     if handles.len() < MAX_TRACKED_JOB_HANDLES {
         handles.push(handle);
     } else if handle.join().is_err() {
+    }
+}
+
+/// Run a blocking native I/O closure off the UI/async executor thread without
+/// stalling frame rendering or Tokio workers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn run_blocking_io<T, F>(work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    #[cfg(test)]
+    {
+        Some(work())
+    }
+    #[cfg(not(test))]
+    {
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        spawn_background_job(move || if tx.send(work()).is_err() {});
+        rx.await.ok()
     }
 }

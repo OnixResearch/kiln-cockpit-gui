@@ -18,53 +18,52 @@ struct LegacyAuxData {
     hc_connections_rv: u64,
 }
 
-fn fetch_legacy_aux(
+async fn fetch_legacy_aux(
     ctx: &crate::client::base::FetchContext<'_>,
     prev: Option<&crate::core::CockpitSnapshot>,
 ) -> LegacyAuxData {
     let dispatch_val =
-        crate::client::query::aux::fetch_dispatch_status(ctx.agent, ctx.base_url, ctx.prefix);
+        crate::client::query::aux::fetch_dispatch_status(ctx.base_url, ctx.prefix).await;
     let dispatch_state =
         crate::client::query::aux::dispatch_state_from_value(dispatch_val.as_ref())
             .unwrap_or_else(|| "unknown".to_owned());
-    let reconcile_plan = crate::client::fetch_reconcile_plan(ctx.base_url).ok();
-    let tokens = crate::client::query::aux::fetch_tokens(ctx.agent, ctx.base_url, ctx.prefix)
+    let reconcile_plan = crate::client::fetch_reconcile_plan(ctx.base_url).await.ok();
+    let tokens = crate::client::query::aux::fetch_tokens(ctx.base_url, ctx.prefix)
+        .await
         .unwrap_or_default();
-    let approvals = crate::client::query::aux::fetch_approvals(ctx.agent, ctx.base_url, ctx.prefix)
+    let approvals = crate::client::query::aux::fetch_approvals(ctx.base_url, ctx.prefix)
+        .await
         .unwrap_or_default();
     let merge_train = match crate::client::query::aux::fetch_merge_train_status_conditional(
-        ctx.agent,
         ctx.base_url,
         ctx.prefix,
-    ) {
+    )
+    .await
+    {
         Some(crate::core::FetchOutcome::Modified(mt)) => Some(mt),
         Some(crate::core::FetchOutcome::NotModified) => prev.and_then(|s| s.merge_train.clone()),
         None => None,
     };
-    let workload_identity =
-        crate::client::query::aux::fetch_workload_identity(ctx.agent, ctx.base_url);
-    let projects = match crate::client::query::aux::fetch_projects_conditional(
-        ctx.agent,
-        ctx.base_url,
-        ctx.prefix,
-    ) {
-        Some(crate::core::FetchOutcome::Modified(p)) => p,
-        Some(crate::core::FetchOutcome::NotModified) => {
-            prev.map(|s| s.projects.clone()).unwrap_or_default()
-        }
-        None => Vec::new(),
-    };
-    let cairn_changes = match crate::client::query::aux::fetch_cairn_changes_conditional(
-        ctx.agent,
-        ctx.base_url,
-        ctx.prefix,
-    ) {
-        Some(crate::core::FetchOutcome::Modified(c)) => c,
-        Some(crate::core::FetchOutcome::NotModified) => {
-            prev.map(|s| s.cairn_changes.clone()).unwrap_or_default()
-        }
-        None => Vec::new(),
-    };
+    let workload_identity = crate::client::query::aux::fetch_workload_identity(ctx.base_url).await;
+    let projects =
+        match crate::client::query::aux::fetch_projects_conditional(ctx.base_url, ctx.prefix).await
+        {
+            Some(crate::core::FetchOutcome::Modified(p)) => p,
+            Some(crate::core::FetchOutcome::NotModified) => {
+                prev.map(|s| s.projects.clone()).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+    let cairn_changes =
+        match crate::client::query::aux::fetch_cairn_changes_conditional(ctx.base_url, ctx.prefix)
+            .await
+        {
+            Some(crate::core::FetchOutcome::Modified(c)) => c,
+            Some(crate::core::FetchOutcome::NotModified) => {
+                prev.map(|s| s.cairn_changes.clone()).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
     fetch_legacy_aux_tail(
         ctx,
         prev,
@@ -86,28 +85,33 @@ fn fetch_legacy_aux(
             hc_connections_rv: 0,
         },
     )
+    .await
 }
 
-fn fetch_legacy_aux_tail(
+async fn fetch_legacy_aux_tail(
     ctx: &crate::client::base::FetchContext<'_>,
     prev: Option<&crate::core::CockpitSnapshot>,
     mut aux: LegacyAuxData,
 ) -> LegacyAuxData {
-    aux.whoami =
-        crate::client::query::aux::fetch_whoami_with_agent(ctx.agent, ctx.base_url, ctx.prefix)
-            .or_else(|| prev.and_then(|s| s.whoami.clone()));
-    aux.fairness = crate::client::query::aux::fetch_fairness(ctx.agent, ctx.base_url, ctx.prefix)
+    aux.whoami = crate::client::query::aux::fetch_whoami(ctx.base_url, ctx.prefix)
+        .await
+        .or_else(|| prev.and_then(|s| s.whoami.clone()));
+    aux.fairness = crate::client::query::aux::fetch_fairness(ctx.base_url, ctx.prefix)
+        .await
         .or_else(|| prev.and_then(|s| s.fairness.clone()));
-    aux.presence = crate::client::query::aux::fetch_presence(ctx.agent, ctx.base_url, ctx.prefix)
+    aux.presence = crate::client::query::aux::fetch_presence(ctx.base_url, ctx.prefix)
+        .await
         .unwrap_or_else(|| prev.map(|s| s.presence.clone()).unwrap_or_default());
-    aux.slurm_status = match crate::client::query::queue::fetch_slurm_status_global(ctx.base_url) {
+    aux.slurm_status = match crate::client::query::queue::fetch_slurm_status_global(ctx.base_url)
+        .await
+    {
         Some(crate::core::FetchOutcome::Modified(s)) => s,
         Some(crate::core::FetchOutcome::NotModified) | None => {
             prev.and_then(|s| s.slurm_status.clone())
         }
     };
     let (hc_connections, hc_connections_rv) =
-        match crate::client::query::nodes::fetch_hc_connections_global(ctx.base_url) {
+        match crate::client::query::nodes::fetch_hc_connections_global(ctx.base_url).await {
             Some(crate::core::FetchOutcome::Modified(list)) => (list.connections, list.rv),
             Some(crate::core::FetchOutcome::NotModified) | None => prev.map_or_else(
                 || {
@@ -171,22 +175,18 @@ struct LegacyCoreData {
     pane_meta: std::collections::BTreeMap<String, crate::core::HerdrPaneMeta>,
 }
 
-fn fetch_legacy_core(
+async fn fetch_legacy_core(
     ctx: &crate::client::base::FetchContext<'_>,
     prev: Option<&crate::core::CockpitSnapshot>,
     machines_val: &serde_json::Value,
     dispatch_val: Option<&serde_json::Value>,
 ) -> LegacyCoreData {
-    let claims_res = crate::client::wire::fetch_json(
-        ctx.agent,
-        &format!("{}{}/claims", ctx.base_url, ctx.prefix),
-    );
+    let claims_res =
+        crate::client::wire::fetch_json(&format!("{}{}/claims", ctx.base_url, ctx.prefix)).await;
     let work_url = format!("{}{}/work", ctx.base_url, ctx.prefix);
-    let work_res = crate::client::wire::fetch_json_conditional(ctx.agent, &work_url);
-    let attempts_res = crate::client::wire::fetch_json(
-        ctx.agent,
-        &format!("{}{}/attempts", ctx.base_url, ctx.prefix),
-    );
+    let work_res = crate::client::wire::fetch_json_conditional(&work_url).await;
+    let attempts_res =
+        crate::client::wire::fetch_json(&format!("{}{}/attempts", ctx.base_url, ctx.prefix)).await;
     let machines = crate::core::parse_machines_json(machines_val);
     let claims = claims_res
         .as_ref()
@@ -208,12 +208,13 @@ fn fetch_legacy_core(
         .map(crate::core::parse_attempts_json)
         .unwrap_or_default();
     let (panes, pane_meta) = match crate::client::query::nodes::fetch_windows(
-        ctx.agent,
         ctx.base_url,
         ctx.prefix,
         &machines,
         ctx.connection,
-    ) {
+    )
+    .await
+    {
         crate::core::FetchOutcome::Modified(pair) => pair,
         crate::core::FetchOutcome::NotModified => prev.map_or_else(
             || (Vec::new(), std::collections::BTreeMap::new()),
@@ -270,18 +271,16 @@ fn assemble_legacy_snapshot(
     }
 }
 
-pub(crate) fn fetch_legacy_snapshot(
+pub(crate) async fn fetch_legacy_snapshot(
     ctx: &crate::client::base::FetchContext<'_>,
     prev: Option<&crate::core::CockpitSnapshot>,
 ) -> crate::core::CockpitSnapshot {
-    let machines_res = crate::client::wire::fetch_json(
-        ctx.agent,
-        &format!("{}{}/machines", ctx.base_url, ctx.prefix),
-    );
-    let aux = fetch_legacy_aux(ctx, prev);
+    let machines_res =
+        crate::client::wire::fetch_json(&format!("{}{}/machines", ctx.base_url, ctx.prefix)).await;
+    let aux = fetch_legacy_aux(ctx, prev).await;
     match machines_res {
         Ok(machines_val) => {
-            let core = fetch_legacy_core(ctx, prev, &machines_val, aux.dispatch_val.as_ref());
+            let core = fetch_legacy_core(ctx, prev, &machines_val, aux.dispatch_val.as_ref()).await;
             assemble_legacy_snapshot(ctx.now_ms, core, aux)
         }
         Err(err) => crate::core::CockpitSnapshot {

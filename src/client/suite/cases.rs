@@ -12,14 +12,14 @@ fn verify_trailing_slash_renew(auth: &crate::core::CallerAuthContext<'_>) -> Res
     let renew_witness =
         crate::core::prove_claim_renew(auth, SAMPLE_HEX_ID, 42, true, Some(20_000), 10_000, None)
             .map_err(|b| b.reason())?;
-    let outcome = crate::client::execute_mutation_for_connection(
+    let outcome = iced::futures::executor::block_on(crate::client::execute_mutation_for_connection(
         &trailing_base,
         &crate::core::PendingMutation::RenewClaim {
             witness: renew_witness,
             scope: "aspen3 .".to_owned(),
         },
         crate::core::HC_ALL_CONNECTION_ID,
-    );
+    ));
     let req_raw = handle.join().unwrap_or_default();
     assert!(
         req_raw.starts_with(&format!("POST /v1/claims/{SAMPLE_HEX_ID}/renew HTTP/1.1")),
@@ -51,14 +51,14 @@ fn verify_stale_fence_rejected(auth: &crate::core::CallerAuthContext<'_>) -> Res
     let renew_witness2 =
         crate::core::prove_claim_renew(auth, SAMPLE_HEX_ID, 42, true, Some(20_000), 10_000, None)
             .map_err(|b| b.reason())?;
-    let err = crate::client::execute_mutation_for_connection(
+    let err = iced::futures::executor::block_on(crate::client::execute_mutation_for_connection(
         &base2,
         &crate::core::PendingMutation::RenewClaim {
             witness: renew_witness2,
             scope: "onixresearch/kiln .".to_owned(),
         },
         crate::core::HC_ALL_CONNECTION_ID,
-    );
+    ));
     assert!(handle2.join().is_ok());
     assert!(err.is_err());
     if let Err(e) = err {
@@ -76,7 +76,11 @@ fn verify_http_400_clean_error(auth: &crate::core::CallerAuthContext<'_>) -> Res
     let pause_witness =
         crate::core::prove_machine_pause(auth, "aspen3", &[], &std::collections::BTreeSet::new())
             .map_err(|b| b.reason())?;
-    let err_400 = crate::client::pause_machine(&base3, &pause_witness, "maintenance");
+    let err_400 = iced::futures::executor::block_on(crate::client::pause_machine(
+        &base3,
+        &pause_witness,
+        "maintenance",
+    ));
     assert!(handle3.join().is_ok());
     assert!(err_400.is_err());
     if let Err(e) = err_400 {
@@ -99,7 +103,7 @@ fn verify_http_409_conflict(auth: &crate::core::CallerAuthContext<'_>) -> Result
     let reprio_witness =
         crate::core::prove_work_reprioritize(auth, SAMPLE_HEX_ID, "onixresearch/kiln", 50, 80)
             .map_err(|b| b.reason())?;
-    let err_409 = crate::client::execute_mutation_for_connection(
+    let err_409 = iced::futures::executor::block_on(crate::client::execute_mutation_for_connection(
         &base4,
         &crate::core::PendingMutation::ReprioritizeWork {
             witness: reprio_witness,
@@ -107,7 +111,7 @@ fn verify_http_409_conflict(auth: &crate::core::CallerAuthContext<'_>) -> Result
             expected_rv: Some(90),
         },
         crate::core::HC_ALL_CONNECTION_ID,
-    );
+    ));
     assert!(handle4.join().is_ok());
     assert!(matches!(
         err_409,
@@ -133,7 +137,7 @@ fn pass5_watch_410_400_304_etag_and_offline_recovery() -> Result<(), String> {
         "",
         r#"{"code":"resync_required","current_head_rv":500}"#,
     )?;
-    let batch_410 = crate::client::poll_watch(&base1, 10)?;
+    let batch_410 = iced::futures::executor::block_on(crate::client::poll_watch(&base1, 10))?;
     assert!(h1.join().is_ok());
     assert!(batch_410.resync_required);
     assert_eq!(batch_410.head_rv, 500);
@@ -143,7 +147,7 @@ fn pass5_watch_410_400_304_etag_and_offline_recovery() -> Result<(), String> {
         "",
         r#"{"error":"cursor rv 9999 exceeds current head rv 12","code":"fleet_watch_cursor_ahead"}"#,
     )?;
-    let batch_400 = crate::client::poll_watch(&base2, 9999)?;
+    let batch_400 = iced::futures::executor::block_on(crate::client::poll_watch(&base2, 9999))?;
     assert!(h2.join().is_ok());
     assert!(batch_400.resync_required);
 
@@ -151,7 +155,8 @@ fn pass5_watch_410_400_304_etag_and_offline_recovery() -> Result<(), String> {
         crate::client::suite::spawn_one_shot_http("304 Not Modified", "ETag: \"hc-rv-1\"\r\n", "")?;
     let mut cache = crate::core::EtagCache::new();
     cache.record(format!("{base3}/v1/hc/connections"), "\"hc-rv-1\"");
-    let res_304 = crate::client::fetch_hc_connections(&base3, &mut cache)?;
+    let res_304 =
+        iced::futures::executor::block_on(crate::client::fetch_hc_connections(&base3, &mut cache))?;
     let req3 = h3.join().unwrap_or_default();
     assert!(
         req3.to_ascii_lowercase()
@@ -162,7 +167,9 @@ fn pass5_watch_410_400_304_etag_and_offline_recovery() -> Result<(), String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
     let closed_addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
     drop(listener);
-    let offline = crate::client::fetch_snapshot(&format!("http://{closed_addr}"));
+    let offline = iced::futures::executor::block_on(crate::client::fetch_snapshot(&format!(
+        "http://{closed_addr}"
+    )));
     assert_eq!(offline.dispatch_state, "unreachable");
     assert!(offline.error.is_some());
     assert_eq!(offline.observed_at_ms, 0);

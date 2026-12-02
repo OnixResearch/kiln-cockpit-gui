@@ -173,7 +173,7 @@ pub(crate) fn png_crc32(data: &[u8]) -> u32 {
 }
 
 pub(crate) fn push_png_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
-    let len_u32 = u32::try_from(data.len()).expect("png chunk fits u32");
+    let len_u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len_u32.to_be_bytes());
     out.extend_from_slice(&tag);
     out.extend_from_slice(data);

@@ -8,20 +8,20 @@ impl crate::shell::CockpitApp {
     ) -> (Self, iced::Task<crate::shell::Message>) {
         let url = url.trim().trim_end_matches('/').to_owned();
         let initial_url = url.clone();
-        let should_start_sse = url.starts_with("https://");
+        let should_start_sse = cfg!(not(target_arch = "wasm32")) && url.starts_with("https://");
         let ep_gen = 1u64;
         let app =
             Self::build_initial_state(url.clone(), ep_gen, modules, initial_tab, should_start_sse);
-        let fetch_task = crate::shell::entry::off_thread_task(
-            move || Box::new(crate::client::fetch_snapshot(&initial_url)),
+        let fetch_task = crate::shell::entry::async_task(
+            async move { Box::new(crate::client::fetch_snapshot(&initial_url).await) },
             move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
         );
         let initial_task = if should_start_sse {
             let sse_url = url;
             iced::Task::batch([
                 fetch_task,
-                crate::shell::entry::off_thread_task(
-                    move || crate::client::wait_next_sse_event(&sse_url),
+                crate::shell::entry::async_task(
+                    async move { crate::client::wait_next_sse_event(&sse_url).await },
                     move |res| crate::shell::Message::SseEventArrived(ep_gen, res),
                 ),
             ])

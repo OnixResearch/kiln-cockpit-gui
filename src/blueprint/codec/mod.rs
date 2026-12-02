@@ -33,7 +33,7 @@ impl super::store::GraphEditorState {
     }
 }
 
-pub(self) fn build_workflow_wires(
+fn build_workflow_wires(
     graph: &rat_nodegraph::model::Graph,
     id_to_slug: &std::collections::BTreeMap<rat_nodegraph::model::NodeId, String>,
 ) -> Vec<dto::WorkflowWireJson> {
@@ -58,7 +58,7 @@ pub(self) fn build_workflow_wires(
     wires
 }
 
-pub(self) fn wire_imported_edges(
+fn wire_imported_edges(
     ed: &mut super::store::GraphEditorState,
     wires: &[dto::WorkflowWireJson],
     slug_to_id: &std::collections::BTreeMap<String, rat_nodegraph::model::NodeId>,

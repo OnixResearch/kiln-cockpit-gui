@@ -16,7 +16,7 @@ pub(super) fn build_work_and_meta() -> (
         let is_blocked = i % 9 == 0;
         let is_exhausted = !is_blocked && i % 7 == 0;
         let is_interactive = i % 4 != 0;
-        let i_u64 = u64::try_from(i).expect("index fits in u64");
+        let i_u64 = u64::try_from(i).unwrap_or(0);
         let priority = (10 + (i_u64 * 17) % 120).max(1);
         work.push(crate::core::WorkRow {
             repository: repo.to_owned(),
@@ -43,11 +43,11 @@ fn build_work_meta_item(
     flags: (bool, bool, bool),
 ) -> crate::core::WorkItemMeta {
     let (is_blocked, is_exhausted, is_interactive) = flags;
-    let i_u64 = u64::try_from(i).expect("index fits in u64");
+    let i_u64 = u64::try_from(i).unwrap_or(0);
     let attempt_count = if is_exhausted {
         3
     } else {
-        u32::try_from(i % 3).expect("remainder fits in u32")
+        u32::try_from(i % 3).unwrap_or(0)
     };
     crate::core::WorkItemMeta {
         identity: format!("work-{i:04}-abcdef123456"),
@@ -82,12 +82,12 @@ fn build_work_meta_item(
             Vec::new()
         },
         has_server_budget: true,
-        tenant: Some(if i % 2 == 0 {
+        tenant: Some(if i.is_multiple_of(2) {
             "britton".to_owned()
         } else {
             "onix-core-team".to_owned()
         }),
-        owner: Some(if i % 3 == 0 {
+        owner: Some(if i.is_multiple_of(3) {
             "britton".to_owned()
         } else {
             "swarm-worker".to_owned()

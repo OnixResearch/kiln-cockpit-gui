@@ -1,9 +1,5 @@
 //! Pane capture, floor-control reads, watch polling, and SSE event probing.
 
-use std::io::BufRead;
-
-const MAX_SSE_EVENT_LINES: usize = 128;
-
 /// Build the full coordinator SSE terminal stream URL for `(machine, pane_id)`,
 /// appending `&connection=<id>` when `connection != "all"`.
 #[must_use]
@@ -27,43 +23,38 @@ pub fn build_pane_stream_url(
 
 /// Fetch live floor-control state for `(machine, pane_id)` via
 /// `GET {prefix}/machines/{m}/windows/{p}/control`.
-pub fn fetch_pane_control(
+pub async fn fetch_pane_control(
     base_url: &str,
     machine: &str,
     pane_id: &str,
 ) -> Result<kiln_fleet_core::wire_types::PaneControlStateDto, String> {
     let subpath = crate::core::build_pane_control_subpath(machine, pane_id)?;
     let url = crate::client::base::endpoint_url(base_url, &subpath);
-    let val = crate::client::wire::fetch_json(crate::client::base::agent(), &url)?;
+    let val = crate::client::wire::fetch_json(&url).await?;
     crate::core::parse_pane_control_state_json(&val)
         .ok_or_else(|| format!("decode {url}: unexpected pane control payload"))
 }
 
 /// Poll `GET /v1/watch?since=<rv>` (or `/api/fleet/watch?since=<rv>`),
 /// surfacing `410 Gone` (and `400` stale/ahead cursor) as `WatchPollBatch { resync_required: true, .. }`.
-pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<crate::core::WatchPollBatch, String> {
-    let agent = crate::client::base::agent();
+pub async fn poll_watch(
+    base_url: &str,
+    since_rv: u64,
+) -> Result<crate::core::WatchPollBatch, String> {
     let url = crate::client::base::endpoint_url(base_url, &format!("/watch?since={since_rv}"));
-    match crate::client::base::apply_auth(agent.get(&url)).call() {
-        Ok(resp) => {
-            let body = resp
-                .into_string()
-                .map_err(|err| format!("decode {url}: {err}"))?;
+    match crate::client::wire::fetch_watch_text(&url).await? {
+        crate::client::wire::WatchHttpResponse::Body(body) => {
             crate::core::parse_watch_poll_batch(&body)
                 .ok_or_else(|| format!("decode {url}: malformed watch payload"))
         }
-        Err(ureq::Error::Status(410 | 400, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
-            Ok(
-                crate::core::parse_watch_poll_batch(&body).unwrap_or(crate::core::WatchPollBatch {
-                    head_rv: 0,
-                    bookmark_rv: 0,
-                    events: Vec::new(),
-                    resync_required: true,
-                }),
-            )
-        }
-        Err(err) => Err(crate::client::wire::format_ureq_error("GET", &url, err)),
+        crate::client::wire::WatchHttpResponse::ResyncBody(body) => Ok(
+            crate::core::parse_watch_poll_batch(&body).unwrap_or(crate::core::WatchPollBatch {
+                head_rv: 0,
+                bookmark_rv: 0,
+                events: Vec::new(),
+                resync_required: true,
+            }),
+        ),
     }
 }
 
@@ -79,8 +70,7 @@ pub enum WatchStepOutcome {
 /// Poll `/v1/watch?since=<rv>` and return the incremental [`crate::core::WatchPollBatch`] directly
 /// for in-place application, falling back to a full `/v1/snapshot` fetch (scoped to
 /// `connection`) only on `410 Gone` / `resync_required` / stale RV or transport error.
-#[must_use]
-pub fn poll_watch_or_resync_for_connection(
+pub async fn poll_watch_or_resync_for_connection(
     base_url: &str,
     current_rv: u64,
     connection: &str,
@@ -88,59 +78,37 @@ pub fn poll_watch_or_resync_for_connection(
     if current_rv == 0 {
         return WatchStepOutcome::Resynced {
             reason: "initial snapshot sync".to_owned(),
-            snapshot: Box::new(crate::client::query::state::fetch_snapshot_for_connection(
-                base_url, connection,
-            )),
+            snapshot: Box::new(
+                crate::client::query::state::fetch_snapshot_for_connection(base_url, connection)
+                    .await,
+            ),
         };
     }
-    match crate::client::poll_watch(base_url, current_rv) {
+    match poll_watch(base_url, current_rv).await {
         Ok(batch) if !batch.resync_required => WatchStepOutcome::Batch(batch),
         Ok(_) => WatchStepOutcome::Resynced {
             reason: "410 resync_required".to_owned(),
-            snapshot: Box::new(crate::client::query::state::fetch_snapshot_for_connection(
-                base_url, connection,
-            )),
+            snapshot: Box::new(
+                crate::client::query::state::fetch_snapshot_for_connection(base_url, connection)
+                    .await,
+            ),
         },
         Err(err) => WatchStepOutcome::Resynced {
             reason: format!("watch fallback: {err}"),
-            snapshot: Box::new(crate::client::query::state::fetch_snapshot_for_connection(
-                base_url, connection,
-            )),
+            snapshot: Box::new(
+                crate::client::query::state::fetch_snapshot_for_connection(base_url, connection)
+                    .await,
+            ),
         },
     }
 }
 
 /// Probe the live `/api/events` SSE stream on `base_url` and return `Ok(event_name)`
 /// once one live SSE event frame arrives (used by the SSE push listener).
-pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
+pub async fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
     let base = crate::core::normalize_base_url(base_url);
     let url = format!("{base}/api/events");
-    let resp = crate::client::base::apply_auth(
-        crate::client::base::sse_agent()
-            .get(&url)
-            .set("Accept", "text/event-stream"),
-    )
-    .call()
-    .map_err(|err| crate::client::wire::format_ureq_error("SSE", &url, err))?;
-    let mut reader = std::io::BufReader::new(resp.into_reader());
-    let mut line = String::new();
-    let mut event_name = "message".to_owned();
-    for _ in 0..MAX_SSE_EVENT_LINES {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|err| format!("SSE read: {err}"))?;
-        if n == 0 {
-            return Err("SSE stream closed".to_owned());
-        }
-        let trimmed = line.trim();
-        if let Some(ev) = trimmed.strip_prefix("event:") {
-            event_name = ev.trim().to_owned();
-        } else if trimmed.starts_with("data:") {
-            return Ok(event_name);
-        }
-    }
-    Err("SSE frame cap exceeded".to_owned())
+    crate::client::wire::wait_next_sse_event(&url).await
 }
 
 #[derive(Clone, Debug)]
@@ -205,14 +173,13 @@ fn decode_pane_capture(
     }
 }
 
-pub fn capture_pane(
+pub async fn capture_pane(
     base_url: &str,
     machine: &str,
     pane_id: &str,
     connection: &str,
 ) -> Result<PaneCaptureResult, String> {
     let base = crate::core::normalize_base_url(base_url);
-    let agent = crate::client::base::agent();
     let ansi_subpath = crate::core::build_pane_capture_ansi_subpath_for_connection(
         machine,
         pane_id,
@@ -221,11 +188,12 @@ pub fn capture_pane(
     )?;
     let ansi_url = crate::client::base::endpoint_url(base, &ansi_subpath);
     let (val, is_ansi_request) = match crate::client::wire::post_json_value_allow_400_404(
-        agent,
         base,
         &ansi_url,
         serde_json::json!({}),
-    ) {
+    )
+    .await
+    {
         crate::client::wire::PostJsonFallbackOutcome::Ok(val) => (val, true),
         crate::client::wire::PostJsonFallbackOutcome::Unsupported => {
             let legacy_subpath = crate::core::build_pane_capture_subpath_for_connection(
@@ -235,13 +203,10 @@ pub fn capture_pane(
                 connection,
             )?;
             let legacy_url = crate::client::base::endpoint_url(base, &legacy_subpath);
-            let val = crate::client::wire::post_json_value(
-                agent,
-                base,
-                &legacy_url,
-                &serde_json::json!({}),
-            )
-            .map_err(crate::client::base::MutationError::into_message)?;
+            let val =
+                crate::client::wire::post_json_value(base, &legacy_url, &serde_json::json!({}))
+                    .await
+                    .map_err(crate::client::base::MutationError::into_message)?;
             (val, false)
         }
         crate::client::wire::PostJsonFallbackOutcome::Err(err) => return Err(err),

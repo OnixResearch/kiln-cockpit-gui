@@ -46,9 +46,10 @@ impl crate::shell::CockpitApp {
         };
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || {
+        crate::shell::entry::async_task(
+            async move {
                 crate::client::execute_mutation_for_connection(&url, &mutation, &conn)
+                    .await
                     .map(|o| o.message)
             },
             move |res| crate::shell::Message::RioWindowOpFinished(ep_gen, res),

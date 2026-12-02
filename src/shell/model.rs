@@ -16,7 +16,7 @@ pub struct CockpitApp {
     pub(crate) sse_listening: bool,
     pub(crate) snapshot: crate::core::CockpitSnapshot,
     pub(crate) gauges: crate::core::GaugeAnimator,
-    pub(crate) last_frame: Option<std::time::Instant>,
+    pub(crate) last_frame: Option<web_time::Instant>,
     pub(crate) fps_estimate: f32,
     pub(crate) pending: Option<crate::core::PendingMutation>,
     pub(crate) conflict_banner: Option<crate::core::ConflictBanner>,

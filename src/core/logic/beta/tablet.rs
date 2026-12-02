@@ -56,7 +56,7 @@ fn consume_osc_or_st_string<I: Iterator<Item = char>>(iter: &mut std::iter::Peek
             break;
         }
         if ch == '\x1b' && iter.peek().copied() == Some('\\') {
-            if iter.next().is_none() {}
+            let _consumed = iter.next();
             break;
         }
     }
@@ -94,8 +94,13 @@ fn consume_escape_sequence<I: Iterator<Item = char>>(
                 consume_osc_or_st_string(chars);
             }
         }
-        Some('(' | ')' | '*' | '+') => if chars.next().is_some() && chars.next().is_none() {},
-        Some(_) => if chars.next().is_none() {},
+        Some('(' | ')' | '*' | '+') => {
+            let _first = chars.next();
+            let _second = chars.next();
+        }
+        Some(_) => {
+            let _consumed = chars.next();
+        }
         None => {}
     }
 }

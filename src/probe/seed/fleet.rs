@@ -151,7 +151,7 @@ pub(super) fn build_claims_and_meta(
             _ => 55 * 60 * 1_000,
         };
         let exp = now_ms.saturating_add(ttl_offset_ms);
-        let fence_offset = u64::try_from(i).expect("index fits in u64");
+        let fence_offset = u64::try_from(i).unwrap_or(0);
         claims.push(crate::core::ClaimRow {
             identity: id.clone(),
             fence: 1900 + fence_offset,
@@ -228,7 +228,7 @@ pub(super) fn build_projects(now_ms: u64) -> Vec<crate::core::ProjectRecordView>
             enabled: idx != 13,
             cairn_detected: idx % 3 != 2,
             added_at_ms: now_ms
-                .saturating_sub(u64::try_from(idx).expect("idx fits u64") * 3_600_000),
+                .saturating_sub(u64::try_from(idx).unwrap_or(0) * 3_600_000),
         })
         .collect()
 }

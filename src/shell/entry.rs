@@ -1,4 +1,4 @@
-//! CLI entry point, module persistence, bounded background task bridge,
+//! CLI/WASM entry helpers, module persistence, async task bridge,
 //! and live autoscale observation helper for `CockpitApp`.
 
 pub(crate) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -14,6 +14,9 @@ pub(crate) const RIO_DEFAULT_ROWS: u16 = 25;
 pub(crate) const FULL_SYNC_EVERY_TICKS: u64 = 5;
 pub(crate) const UNBOUNDED_PANE_LEASE_EXPIRY_MS: u64 = 9_999_999_999_999;
 
+#[cfg(target_arch = "wasm32")]
+const LOCAL_STORAGE_MODULES_KEY: &str = "kiln-cockpit-modules-v1";
+
 const MAX_SCALE_IDLE_WORKERS: u32 = 1_000_000;
 const MAX_CPU_PCT: u64 = 100;
 const MAX_PRESSURE_PERMILLE: u16 = 1_000;
@@ -22,17 +25,34 @@ pub(crate) fn filter_input_id() -> iced::widget::text_input::Id {
     iced::widget::text_input::Id::new("cockpit-filter-input")
 }
 
+#[cfg(target_arch = "wasm32")]
+#[must_use]
+pub fn browser_origin_url() -> String {
+    crate::client::resolve_default_url()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn module_config_path() -> Option<std::path::PathBuf> {
     let env = crate::boot::current_env()?;
     crate::core::resolve_module_config_path(env.xdg_config_home.as_deref(), env.home.as_deref())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn load_persisted_modules() -> Option<crate::core::CockpitModuleConfig> {
     let path = module_config_path()?;
     let raw = std::fs::read_to_string(path).ok()?;
     crate::core::CockpitModuleConfig::from_json(&raw).ok()
 }
 
+#[cfg(target_arch = "wasm32")]
+#[must_use]
+pub fn load_persisted_modules() -> Option<crate::core::CockpitModuleConfig> {
+    let storage = web_sys::window()?.local_storage().ok()??;
+    let raw = storage.get_item(LOCAL_STORAGE_MODULES_KEY).ok()??;
+    crate::core::CockpitModuleConfig::from_json(&raw).ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn save_persisted_modules(config: &crate::core::CockpitModuleConfig) {
     #[cfg(test)]
     {
@@ -53,12 +73,23 @@ pub(crate) fn save_persisted_modules(config: &crate::core::CockpitModuleConfig) 
     }
 }
 
-/// Run a blocking operation on an OS thread without stalling the 60 FPS UI
-/// loop or Tokio worker threads.
-pub(crate) fn off_thread_task<T, F, M>(work: F, map: M) -> iced::Task<crate::shell::Message>
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn save_persisted_modules(config: &crate::core::CockpitModuleConfig) {
+    let Ok(payload) = config.to_json_pretty() else {
+        return;
+    };
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+        && storage.set_item(LOCAL_STORAGE_MODULES_KEY, &payload).is_err()
+    {}
+}
+
+/// Schedule an asynchronous client operation onto the `iced` executor (native Tokio
+/// or wasm32 browser microtask queue), returning `Task::none()` in unit tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn async_task<T, F, M>(work: F, map: M) -> iced::Task<crate::shell::Message>
 where
     T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
     M: Fn(T) -> crate::shell::Message + Send + 'static,
 {
     #[cfg(test)]
@@ -68,17 +99,24 @@ where
     }
     #[cfg(not(test))]
     {
-        let (tx, rx) = iced::futures::channel::oneshot::channel();
-        crate::boot::spawn_background_job(move || if tx.send(work()).is_err() {});
-        iced::Task::perform(async move { rx.await.ok() }, move |opt| match opt {
-            Some(value) => map(value),
-            None => crate::shell::Message::Noop,
-        })
+        iced::Task::perform(work, map)
     }
 }
 
+/// Schedule an asynchronous browser `fetch` operation onto the wasm32 `iced` executor.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn async_task<T, F, M>(work: F, map: M) -> iced::Task<crate::shell::Message>
+where
+    T: 'static,
+    F: std::future::Future<Output = T> + 'static,
+    M: Fn(T) -> crate::shell::Message + 'static,
+{
+    iced::Task::perform(work, map)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_cli(args: Vec<String>) -> iced::Result {
-    let cli = match crate::core::parse_cli_args(args.into_iter()) {
+    let cli = match crate::core::parse_cli_args(args) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("error: {err}");
@@ -94,7 +132,7 @@ pub fn run_cli(args: Vec<String>) -> iced::Result {
         .clone()
         .unwrap_or_else(crate::client::resolve_default_url);
     if cli.once {
-        let snap = crate::client::fetch_snapshot(&initial_url);
+        let snap = iced::futures::executor::block_on(crate::client::fetch_snapshot(&initial_url));
         print!(
             "{}",
             crate::core::format_plain_snapshot(&initial_url, &snap)
@@ -126,6 +164,7 @@ pub fn run_cli(args: Vec<String>) -> iced::Result {
     .run_with(move || crate::shell::CockpitApp::new(initial_url, modules, initial_tab))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn print_cli_help() {
     println!(
         "usage: kiln-cockpit-gui [--url URL] [--once] [--view MODULE] [--modules CSV] [--enable-module MODULE] [--disable-module MODULE]\n\n\

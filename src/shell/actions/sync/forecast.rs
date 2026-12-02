@@ -15,8 +15,8 @@ impl crate::shell::CockpitApp {
                 "error_summary": "cockpit dry-run remediation probe"
             }
         });
-        crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_remediation_plan(&url, payload),
+        crate::shell::entry::async_task(
+            async move { crate::client::fetch_remediation_plan(&url, payload).await },
             move |res| crate::shell::Message::RemediationPreviewed(ep_gen, res),
         )
     }
@@ -64,8 +64,8 @@ impl crate::shell::CockpitApp {
             idle_workers,
             pressure_permille,
         });
-        crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_compute_scale_plan(&url, payload),
+        crate::shell::entry::async_task(
+            async move { crate::client::fetch_compute_scale_plan(&url, payload).await },
             move |res| crate::shell::Message::ComputeScalePlanned(ep_gen, res),
         )
     }

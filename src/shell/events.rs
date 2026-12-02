@@ -3,7 +3,7 @@
 #[derive(Debug, Clone)]
 pub enum Message {
     Noop,
-    Frame(std::time::Instant),
+    Frame(web_time::Instant),
     Tick,
     RefreshNow,
     SnapshotLoaded(u64, Box<crate::core::CockpitSnapshot>),

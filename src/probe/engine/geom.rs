@@ -148,7 +148,7 @@ impl XorShift64 {
         let Some(rem_u64) = self.next_u64().checked_rem(len_u64) else {
             return 0;
         };
-        usize::try_from(rem_u64).expect("remainder fits in usize")
+        usize::try_from(rem_u64).unwrap_or(0)
     }
 }
 

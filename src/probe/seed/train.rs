@@ -93,7 +93,7 @@ fn build_active_entries(now_ms: u64) -> Vec<crate::core::MergeTrainEntryView> {
 fn build_queued_entries(now_ms: u64) -> Vec<crate::core::MergeTrainEntryView> {
     let mut mq_queue = Vec::with_capacity(QUEUED_PR_COUNT);
     for idx in 0..QUEUED_PR_COUNT {
-        let idx_u64 = u64::try_from(idx).expect("idx fits u64");
+        let idx_u64 = u64::try_from(idx).unwrap_or(0);
         let pr = 705 + idx_u64;
         mq_queue.push(crate::core::MergeTrainEntryView {
             position: idx + 1,

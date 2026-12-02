@@ -128,7 +128,7 @@ pub(crate) fn render_modules_drawer(
     let mut chip_items: Vec<iced::Element<'_, crate::shell::Message>> =
         Vec::with_capacity(crate::core::COCKPIT_MODULES.len());
     for spec in crate::core::COCKPIT_MODULES {
-        chip_items.push(module_chip(app, p, spec, &enabled_tabs));
+        chip_items.push(module_chip(app, p, spec, enabled_tabs));
     }
     let rows = crate::views::wrap_row(chip_items)
         .spacing(8.0)

@@ -55,8 +55,8 @@ impl crate::shell::CockpitApp {
         self.cairn_archived_loading = true;
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_archived_cairn_changes(&url),
+        crate::shell::entry::async_task(
+            async move { crate::client::fetch_archived_cairn_changes(&url).await },
             move |res| crate::shell::Message::CairnArchivedLoaded(ep_gen, res),
         )
     }
@@ -94,8 +94,10 @@ impl crate::shell::CockpitApp {
         let conn_resp = conn.clone();
         let machines = self.snapshot.machines.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_panes_for_connection_fresh(&url, &conn, &machines),
+        crate::shell::entry::async_task(
+            async move {
+                crate::client::fetch_panes_for_connection_fresh(&url, &conn, &machines).await
+            },
             move |res| crate::shell::Message::HcWindowsLoaded(ep_gen, conn_resp.clone(), res),
         )
     }
@@ -155,8 +157,8 @@ impl crate::shell::CockpitApp {
             crate::core::build_presence_heartbeat_request(self.tab, active_pane, active_cairn);
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::send_presence_heartbeat(&url, &req),
+        crate::shell::entry::async_task(
+            async move { crate::client::send_presence_heartbeat(&url, &req).await },
             move |res| crate::shell::Message::PresenceHeartbeatSent(ep_gen, res),
         )
     }

@@ -34,8 +34,10 @@ impl crate::shell::CockpitApp {
         let url = self.url.clone();
         let conn = self.active_hc_connection.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::execute_mutation_for_connection(&url, &mutation, &conn),
+        crate::shell::entry::async_task(
+            async move {
+                crate::client::execute_mutation_for_connection(&url, &mutation, &conn).await
+            },
             move |res| crate::shell::Message::MutationFinished(ep_gen, res),
         )
     }
@@ -72,8 +74,10 @@ impl crate::shell::CockpitApp {
         let url = self.url.clone();
         let conn = self.active_hc_connection.clone();
         let mut tasks = Vec::with_capacity(3);
-        tasks.push(crate::shell::entry::off_thread_task(
-            move || Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn)),
+        tasks.push(crate::shell::entry::async_task(
+            async move {
+                Box::new(crate::client::fetch_snapshot_for_connection(&url, &conn).await)
+            },
             move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
         ));
         if has_invalidated_archived {
@@ -86,14 +90,15 @@ impl crate::shell::CockpitApp {
             let map_repo = repo.clone();
             let map_id = change_id.clone();
             let is_detail_archived = *is_archived;
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || {
+            tasks.push(crate::shell::entry::async_task(
+                async move {
                     crate::client::fetch_cairn_detail(
                         &detail_url,
                         &detail_repo,
                         &detail_id,
                         is_detail_archived,
                     )
+                    .await
                 },
                 move |r| {
                     crate::shell::Message::CairnDetailLoaded(

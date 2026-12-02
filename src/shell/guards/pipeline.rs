@@ -94,7 +94,7 @@ impl crate::shell::CockpitApp {
         pr_number: u64,
     ) -> Result<crate::core::PendingMutation, String> {
         let auth = self.caller_auth_context();
-        let actor = self.active_actor_label().unwrap_or_else(String::new);
+        let actor = self.active_actor_label().unwrap_or_default();
         let new_pos = self
             .mq_reorder_pos_input
             .trim()
@@ -126,7 +126,7 @@ impl crate::shell::CockpitApp {
         pr_number: u64,
     ) -> Result<crate::core::PendingMutation, String> {
         let auth = self.caller_auth_context();
-        let actor = self.active_actor_label().unwrap_or_else(String::new);
+        let actor = self.active_actor_label().unwrap_or_default();
         let reason = crate::core::normalize_merge_train_dequeue_reason(&self.mq_eject_reason)?;
         let witness = crate::core::prove_merge_train_dequeue(&auth, &actor, pr_number)
             .map_err(|b| b.reason())?;
@@ -157,7 +157,7 @@ impl crate::shell::CockpitApp {
             .egglog_editor
             .as_ref()
             .map(iced::widget::text_editor::Content::text)
-            .unwrap_or_else(String::new);
+            .unwrap_or_default();
         crate::core::prove_egglog_remote_proof(&self.url, &payload, self.egglog_inflight)
             .map_err(|b| b.reason())
     }

@@ -35,7 +35,7 @@ impl crate::shell::CockpitApp {
     ) -> iced::Task<crate::shell::Message> {
         self.graph_editor.select_node(node_id, false);
         self.graph_editor.push_undo_checkpoint();
-        if self.graph_editor.move_node_live(node_id, x, y).is_err() {}
+        let _ok = self.graph_editor.move_node_live(node_id, x, y).is_ok();
         iced::Task::none()
     }
 
@@ -45,7 +45,7 @@ impl crate::shell::CockpitApp {
         x: i32,
         y: i32,
     ) -> iced::Task<crate::shell::Message> {
-        if self.graph_editor.move_node_live(node_id, x, y).is_err() {}
+        let _ok = self.graph_editor.move_node_live(node_id, x, y).is_ok();
         iced::Task::none()
     }
 
@@ -53,7 +53,7 @@ impl crate::shell::CockpitApp {
         &mut self,
         port_id: rat_nodegraph::model::PortId,
     ) -> iced::Task<crate::shell::Message> {
-        if self.graph_editor.start_wiring(port_id).is_err() {}
+        let _ok = self.graph_editor.start_wiring(port_id).is_ok();
         iced::Task::none()
     }
 
@@ -61,7 +61,7 @@ impl crate::shell::CockpitApp {
         &mut self,
         port_id: rat_nodegraph::model::PortId,
     ) -> iced::Task<crate::shell::Message> {
-        if self.graph_editor.commit_wiring(port_id).is_err() {}
+        let _ok = self.graph_editor.commit_wiring(port_id).is_ok();
         iced::Task::none()
     }
 
@@ -69,7 +69,7 @@ impl crate::shell::CockpitApp {
         &mut self,
         edge_id: crate::blueprint::EdgeId,
     ) -> iced::Task<crate::shell::Message> {
-        if self.graph_editor.disconnect_edge(edge_id).is_err() {}
+        let _ok = self.graph_editor.disconnect_edge(edge_id).is_ok();
         iced::Task::none()
     }
 
@@ -210,35 +210,48 @@ impl crate::shell::CockpitApp {
             .normalize_for_domain(self.graph_editor.domain);
         self.graph_editor.export_format = active_fmt;
         let content = self.graph_editor.render_export_preview();
-        let env = crate::boot::current_env();
-        let xdg = env.and_then(|e| e.xdg_state_home.as_deref());
-        let home = env.and_then(|e| e.home.as_deref());
-        let Some(path) = crate::blueprint::resolve_export_file_path(
-            xdg,
-            home,
-            &self.graph_editor.workflow_name,
-            active_fmt,
-        ) else {
-            self.notice = Some("Cannot resolve export directory ($HOME unset).".to_owned());
-            return iced::Task::none();
-        };
-        if let Some(parent) = path.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
+        #[cfg(target_arch = "wasm32")]
         {
-            self.notice = Some(format!("Failed to create export dir: {err}"));
-            return iced::Task::none();
+            let msg = format!(
+                "Browser mode: local file export is unavailable; use Copy Export ({} bytes ready).",
+                content.len()
+            );
+            self.graph_editor.last_status = Some(msg.clone());
+            self.notice = Some(msg);
+            iced::Task::none()
         }
-        match std::fs::write(&path, &content) {
-            Ok(()) => {
-                let msg = format!("Saved export to {}", path.display());
-                self.graph_editor.last_status = Some(msg.clone());
-                self.notice = Some(msg);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let env = crate::boot::current_env();
+            let xdg = env.and_then(|e| e.xdg_state_home.as_deref());
+            let home = env.and_then(|e| e.home.as_deref());
+            let Some(path) = crate::blueprint::resolve_export_file_path(
+                xdg,
+                home,
+                &self.graph_editor.workflow_name,
+                active_fmt,
+            ) else {
+                self.notice = Some("Cannot resolve export directory ($HOME unset).".to_owned());
+                return iced::Task::none();
+            };
+            if let Some(parent) = path.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                self.notice = Some(format!("Failed to create export dir: {err}"));
+                return iced::Task::none();
             }
-            Err(err) => {
-                self.notice = Some(format!("Failed to write export: {err}"));
+            match std::fs::write(&path, &content) {
+                Ok(()) => {
+                    let msg = format!("Saved export to {}", path.display());
+                    self.graph_editor.last_status = Some(msg.clone());
+                    self.notice = Some(msg);
+                }
+                Err(err) => {
+                    self.notice = Some(format!("Failed to write export: {err}"));
+                }
             }
+            iced::Task::none()
         }
-        iced::Task::none()
     }
 
     pub(crate) fn on_editor_apply_import_json(&mut self) -> iced::Task<crate::shell::Message> {

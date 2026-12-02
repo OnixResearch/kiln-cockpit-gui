@@ -20,7 +20,7 @@ impl crate::shell::CockpitApp {
                     .next()
                     .map(|(sess, _)| sess)
             })
-            .unwrap_or_else(String::new);
+            .unwrap_or_default();
         let witness =
             crate::core::prove_session_renew(&auth, &session_candidate).map_err(|b| b.reason())?;
         let req = crate::core::build_renew_session_request(

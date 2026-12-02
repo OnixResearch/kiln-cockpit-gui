@@ -58,7 +58,7 @@ fn classify_lane(mutation: &crate::core::PendingMutation) -> MutationLane {
     }
 }
 
-fn exec_session_or_slurm(
+async fn exec_session_or_slurm(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     mutation: &crate::core::PendingMutation,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
@@ -73,7 +73,8 @@ fn exec_session_or_slurm(
             witness,
             tool.as_deref(),
             *lease_minutes,
-        )?;
+        )
+        .await?;
         return Ok(crate::client::act::ops::MutationOutcome::text(
             crate::core::format_renew_session_notice(&resp),
         ));
@@ -83,7 +84,7 @@ fn exec_session_or_slurm(
         expected_rv,
     } = mutation
     {
-        let job = crate::client::submit_slurm_job(ctx.base, witness, *expected_rv)?;
+        let job = crate::client::submit_slurm_job(ctx.base, witness, *expected_rv).await?;
         return Ok(crate::client::act::ops::MutationOutcome::text(format!(
             "Submitted Slurm job {} ({}) on {}.",
             crate::core::abbreviate_id(&job.correlation_id, 12),
@@ -92,17 +93,17 @@ fn exec_session_or_slurm(
         )));
     }
     if let crate::core::PendingMutation::LaunchSlurmCairnDag { witness } = mutation {
-        let wave = crate::client::launch_slurm_cairn_dag(ctx.base, witness)?;
+        let wave = crate::client::launch_slurm_cairn_dag(ctx.base, witness).await?;
         let message = crate::core::format_slurm_cairn_dag_launch_notice(&wave);
         return Ok(crate::client::act::ops::MutationOutcome {
             slurm_cairn_dag_wave: Some(wave),
             ..crate::client::act::ops::MutationOutcome::text(message)
         });
     }
-    exec_cancel_or_hc(ctx, mutation)
+    exec_cancel_or_hc(ctx, mutation).await
 }
 
-fn exec_cancel_or_hc(
+async fn exec_cancel_or_hc(
     ctx: &crate::client::act::ops::MutationCtx<'_>,
     mutation: &crate::core::PendingMutation,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
@@ -112,18 +113,14 @@ fn exec_cancel_or_hc(
         reason,
     } = mutation
     {
-        drop(crate::client::cancel_slurm_job(
-            ctx.base,
-            witness,
-            Some(reason.as_str()),
-        )?);
+        drop(crate::client::cancel_slurm_job(ctx.base, witness, Some(reason.as_str())).await?);
         return Ok(crate::client::act::ops::MutationOutcome::text(format!(
             "Cancelled Slurm job {} ({external_ref}).",
             crate::core::abbreviate_id(&witness.as_inner().job_id, 12),
         )));
     }
     if let crate::core::PendingMutation::RegisterHcConnection { witness, request } = mutation {
-        let profile = crate::client::register_hc_connection(ctx.base, witness, request)?;
+        let profile = crate::client::register_hc_connection(ctx.base, witness, request).await?;
         let msg = format!(
             "Registered hc connection '{}' (@{}).",
             profile.label, profile.owner
@@ -139,9 +136,7 @@ fn exec_cancel_or_hc(
         label,
     } = mutation
     {
-        drop(crate::client::remove_hc_connection(
-            ctx.base, witness, request,
-        )?);
+        drop(crate::client::remove_hc_connection(ctx.base, witness, request).await?);
         let msg = format!("Removed hc connection '{label}' ({}).", request.id);
         return Ok(crate::client::act::ops::MutationOutcome {
             removed_hc_connection_id: Some(request.id.as_str().to_owned()),
@@ -153,32 +148,35 @@ fn exec_cancel_or_hc(
     ))
 }
 
-pub fn execute_mutation_for_connection(
+pub async fn execute_mutation_for_connection(
     base_url: &str,
     mutation: &crate::core::PendingMutation,
     connection: &str,
 ) -> Result<crate::client::act::ops::MutationOutcome, crate::client::base::MutationError> {
     let base = crate::core::normalize_base_url(base_url);
     let ctx = crate::client::act::ops::MutationCtx {
-        agent: crate::client::base::agent(),
         base,
         prefix: crate::core::api_prefix(base),
         connection,
     };
     match classify_lane(mutation) {
-        MutationLane::HostClaim => crate::client::act::fleet::exec_host_or_claim(&ctx, mutation),
+        MutationLane::HostClaim => {
+            crate::client::act::fleet::exec_host_or_claim(&ctx, mutation).await
+        }
         MutationLane::AttemptGate => {
-            crate::client::act::fleet::exec_attempt_or_gate(&ctx, mutation)
+            crate::client::act::fleet::exec_attempt_or_gate(&ctx, mutation).await
         }
         MutationLane::PolicyScale => {
-            crate::client::act::fleet::exec_policy_or_scale(&ctx, mutation)
+            crate::client::act::fleet::exec_policy_or_scale(&ctx, mutation).await
         }
-        MutationLane::MergeTrain => crate::client::act::track::exec_merge_train(&ctx, mutation),
-        MutationLane::Work => crate::client::act::track::exec_work_op(&ctx, mutation),
+        MutationLane::MergeTrain => {
+            crate::client::act::track::exec_merge_train(&ctx, mutation).await
+        }
+        MutationLane::Work => crate::client::act::track::exec_work_op(&ctx, mutation).await,
         MutationLane::PaneProject => {
-            crate::client::act::track::exec_pane_or_project(&ctx, mutation)
+            crate::client::act::track::exec_pane_or_project(&ctx, mutation).await
         }
-        MutationLane::Cairn => crate::client::act::extra::exec_cairn_op(&ctx, mutation),
-        MutationLane::SessionCluster => exec_session_or_slurm(&ctx, mutation),
+        MutationLane::Cairn => crate::client::act::extra::exec_cairn_op(&ctx, mutation).await,
+        MutationLane::SessionCluster => exec_session_or_slurm(&ctx, mutation).await,
     }
 }

@@ -1,4 +1,4 @@
-//! Low-level HTTP JSON/text GET and POST helpers with ETag and 409 conflict handling.
+//! Platform-neutral async HTTP JSON/text GET and POST transport facade.
 
 pub(crate) enum ConditionalGetError {
     NotFound,
@@ -11,171 +11,155 @@ pub(crate) enum PostJsonFallbackOutcome {
     Err(String),
 }
 
-pub(crate) fn format_ureq_error(method: &str, url: &str, err: ureq::Error) -> String {
-    match err {
-        ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
-            crate::core::format_http_status_error(method, url, code, &body)
-        }
-        ureq::Error::Transport(transport) => {
-            crate::core::format_transport_error_message(method, url, &transport.to_string())
-        }
+pub(crate) struct EtagJsonResponse {
+    pub(crate) outcome: crate::core::FetchOutcome<serde_json::Value>,
+    pub(crate) new_etag: Option<String>,
+}
+
+pub(crate) enum WatchHttpResponse {
+    Body(String),
+    ResyncBody(String),
+}
+
+pub(crate) async fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::client::webwire::fetch_json(url).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::fetch_json(url).await
     }
 }
 
-pub(crate) fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String> {
-    let resp = crate::client::base::apply_auth(agent.get(url))
-        .call()
-        .map_err(|err| format_ureq_error("GET", url, err))?;
-    resp.into_json::<serde_json::Value>()
-        .map_err(|err| format!("decode {url}: {err}"))
+pub(crate) async fn fetch_json_optional_404(
+    url: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::client::webwire::fetch_json_optional_404(url).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::fetch_json_optional_404(url).await
+    }
 }
 
-pub(crate) fn fetch_text_conditional(
-    agent: &ureq::Agent,
+pub(crate) async fn fetch_text_conditional(
     url: &str,
 ) -> Result<crate::core::FetchOutcome<String>, ConditionalGetError> {
-    let mut req = crate::client::base::apply_auth(agent.get(url));
-    if let Some(etag) = crate::client::base::cached_etag_for(url) {
-        req = req.set("If-None-Match", &etag);
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::client::webwire::fetch_text_conditional(url).await
     }
-    match req.call() {
-        Ok(resp) => {
-            if let Some(etag) = resp.header("ETag") {
-                crate::client::base::store_etag_for(url, etag);
-            }
-            if resp.status() == 304 {
-                return Ok(crate::core::FetchOutcome::NotModified);
-            }
-            resp.into_string()
-                .map(crate::core::FetchOutcome::Modified)
-                .map_err(|err| ConditionalGetError::Other(format!("decode {url}: {err}")))
-        }
-        Err(ureq::Error::Status(304, resp)) => {
-            if let Some(etag) = resp.header("ETag") {
-                crate::client::base::store_etag_for(url, etag);
-            }
-            Ok(crate::core::FetchOutcome::NotModified)
-        }
-        Err(ureq::Error::Status(404, _)) => Err(ConditionalGetError::NotFound),
-        Err(err) => Err(ConditionalGetError::Other(format_ureq_error(
-            "GET", url, err,
-        ))),
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::fetch_text_conditional(url).await
     }
 }
 
-pub(crate) fn fetch_json_conditional(
-    agent: &ureq::Agent,
+pub(crate) async fn fetch_json_with_etag(
+    url: &str,
+    etag: Option<&str>,
+) -> Result<EtagJsonResponse, ConditionalGetError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::client::webwire::fetch_json_with_etag(url, etag).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::fetch_json_with_etag(url, etag).await
+    }
+}
+
+pub(crate) async fn fetch_json_conditional(
     url: &str,
 ) -> Result<crate::core::FetchOutcome<serde_json::Value>, ConditionalGetError> {
-    let mut req = crate::client::base::apply_auth(agent.get(url));
-    if let Some(etag) = crate::client::base::cached_etag_for(url) {
-        req = req.set("If-None-Match", &etag);
+    let cached = crate::client::base::cached_etag_for(url);
+    let reply = fetch_json_with_etag(url, cached.as_deref()).await?;
+    if let Some(tag) = &reply.new_etag {
+        crate::client::base::store_etag_for(url, tag);
     }
-    match req.call() {
-        Ok(resp) => {
-            if let Some(etag) = resp.header("ETag") {
-                crate::client::base::store_etag_for(url, etag);
-            }
-            if resp.status() == 304 {
-                return Ok(crate::core::FetchOutcome::NotModified);
-            }
-            resp.into_json::<serde_json::Value>()
-                .map(crate::core::FetchOutcome::Modified)
-                .map_err(|err| ConditionalGetError::Other(format!("decode {url}: {err}")))
-        }
-        Err(ureq::Error::Status(304, resp)) => {
-            if let Some(etag) = resp.header("ETag") {
-                crate::client::base::store_etag_for(url, etag);
-            }
-            Ok(crate::core::FetchOutcome::NotModified)
-        }
-        Err(ureq::Error::Status(404, _)) => Err(ConditionalGetError::NotFound),
-        Err(err) => Err(ConditionalGetError::Other(format_ureq_error(
-            "GET", url, err,
-        ))),
+    Ok(reply.outcome)
+}
+
+pub(crate) async fn fetch_watch_text(url: &str) -> Result<WatchHttpResponse, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::client::webwire::fetch_watch_text(url).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::fetch_watch_text(url).await
     }
 }
 
-fn map_post_status_error(
-    url: &str,
-    code: u16,
-    resp: ureq::Response,
-) -> crate::client::base::MutationError {
-    let detail = resp.into_string().unwrap_or_default();
-    if let Some(banner) = crate::core::classify_conflict_response(code, &detail) {
-        return crate::client::base::MutationError::Conflict(banner);
-    }
-    crate::client::base::MutationError::Message(crate::core::format_http_status_error(
-        "POST", url, code, &detail,
-    ))
-}
-
-pub(crate) fn post_json_value<T: serde::Serialize>(
-    agent: &ureq::Agent,
+pub(crate) async fn post_json_value<T: serde::Serialize>(
     base_url: &str,
     url: &str,
     payload: &T,
 ) -> Result<serde_json::Value, crate::client::base::MutationError> {
-    let origin = crate::core::extract_origin(base_url);
-    let req = crate::client::base::apply_auth(
-        agent
-            .post(url)
-            .set("Content-Type", "application/json")
-            .set("Origin", &origin),
-    );
-    match req.send_json(payload) {
-        Ok(resp) => resp.into_json::<serde_json::Value>().map_err(|err| {
-            crate::client::base::MutationError::Message(format!("decode {url}: {err}"))
-        }),
-        Err(ureq::Error::Status(code, resp)) => Err(map_post_status_error(url, code, resp)),
-        Err(err) => Err(crate::client::base::MutationError::Message(
-            format_ureq_error("POST", url, err),
-        )),
+    let body_json = serde_json::to_string(payload).map_err(|err| {
+        crate::client::base::MutationError::Message(format!("encode {url}: {err}"))
+    })?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _unused = base_url;
+        crate::client::webwire::post_json_value(url, &body_json).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::post_json_value(base_url, url, body_json).await
     }
 }
 
-pub(crate) fn post_json<T: serde::Serialize>(
-    agent: &ureq::Agent,
+pub(crate) async fn post_json<T: serde::Serialize>(
     base_url: &str,
     url: &str,
     payload: &T,
 ) -> Result<(), crate::client::base::MutationError> {
-    let origin = crate::core::extract_origin(base_url);
-    let req = crate::client::base::apply_auth(
-        agent
-            .post(url)
-            .set("Content-Type", "application/json")
-            .set("Origin", &origin),
-    );
-    match req.send_json(payload) {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(code, resp)) => Err(map_post_status_error(url, code, resp)),
-        Err(err) => Err(crate::client::base::MutationError::Message(
-            format_ureq_error("POST", url, err),
-        )),
+    let body_json = serde_json::to_string(payload).map_err(|err| {
+        crate::client::base::MutationError::Message(format!("encode {url}: {err}"))
+    })?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _unused = base_url;
+        crate::client::webwire::post_json(url, &body_json).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::post_json(base_url, url, body_json).await
     }
 }
 
-pub(crate) fn post_json_value_allow_400_404(
-    agent: &ureq::Agent,
+pub(crate) async fn post_json_value_allow_400_404(
     base_url: &str,
     url: &str,
     payload: serde_json::Value,
 ) -> PostJsonFallbackOutcome {
-    let origin = crate::core::extract_origin(base_url);
-    let req = crate::client::base::apply_auth(
-        agent
-            .post(url)
-            .set("Content-Type", "application/json")
-            .set("Origin", &origin),
-    );
-    match req.send_json(payload) {
-        Ok(resp) => match resp.into_json::<serde_json::Value>() {
-            Ok(val) => PostJsonFallbackOutcome::Ok(val),
-            Err(err) => PostJsonFallbackOutcome::Err(format!("decode {url}: {err}")),
-        },
-        Err(ureq::Error::Status(400 | 404, _)) => PostJsonFallbackOutcome::Unsupported,
-        Err(err) => PostJsonFallbackOutcome::Err(format_ureq_error("POST", url, err)),
+    let body_json = match serde_json::to_string(&payload) {
+        Ok(text) => text,
+        Err(err) => return PostJsonFallbackOutcome::Err(format!("encode {url}: {err}")),
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _unused = base_url;
+        crate::client::webwire::post_json_value_allow_400_404(url, &body_json).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::post_json_value_allow_400_404(base_url, url, body_json).await
+    }
+}
+
+pub(crate) async fn wait_next_sse_event(url: &str) -> Result<String, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _unused = url;
+        Err("SSE probe unavailable in wasm; using /v1/watch polling".to_owned())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::client::nativewire::wait_next_sse_event(url).await
     }
 }

@@ -22,9 +22,9 @@ fn push_active_changes(now_ms: u64, out: &mut Vec<crate::core::CairnChangeSummar
         let task_done = if stage == "ready" {
             6
         } else {
-            u32::try_from(i % 5).expect("remainder fits in u32")
+            u32::try_from(i % 5).unwrap_or(0)
         };
-        let i_u64 = u64::try_from(i).expect("idx fits u64");
+        let i_u64 = u64::try_from(i).unwrap_or(0);
         if out.len() < ACTIVE_CHANGE_COUNT {
             out.push(crate::core::CairnChangeSummaryView {
                 repository: repo.to_owned(),
@@ -57,7 +57,7 @@ fn push_archived_changes(now_ms: u64, out: &mut Vec<crate::core::CairnChangeSumm
     let cap = ACTIVE_CHANGE_COUNT + ARCHIVED_CHANGE_COUNT;
     for i in 0..ARCHIVED_CHANGE_COUNT {
         let (repo, slug) = super::repo_at(i);
-        let i_u64 = u64::try_from(i).expect("idx fits u64");
+        let i_u64 = u64::try_from(i).unwrap_or(0);
         if out.len() < cap {
             out.push(crate::core::CairnChangeSummaryView {
                 repository: repo.to_owned(),

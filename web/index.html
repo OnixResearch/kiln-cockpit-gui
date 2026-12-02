@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kiln — Steering Cockpit</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #f7f5f0;
+        color: #1c1c1a;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+
+      #cockpit-loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        background: #f7f5f0;
+        z-index: 10;
+        font-size: 13px;
+        letter-spacing: 0.04em;
+      }
+
+      #cockpit-loading a {
+        color: #1c1c1a;
+        text-decoration: underline;
+      }
+
+      #cockpit-loading[hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="cockpit-loading" role="status" aria-live="polite">
+      <div>KILN FACTORY // STEERING COCKPIT</div>
+      <div id="cockpit-status">Loading WebAssembly console…</div>
+      <div><a href="/cockpit/ssr">Open zero-JS SSR fallback</a></div>
+    </div>
+    <script type="module">
+      import init from "./kiln_cockpit_gui.js";
+
+      const overlay = document.getElementById("cockpit-loading");
+      const statusEl = document.getElementById("cockpit-status");
+
+      init()
+        .then(() => {
+          if (overlay) {
+            overlay.hidden = true;
+          }
+        })
+        .catch((err) => {
+          if (statusEl) {
+            statusEl.textContent = `WebAssembly init failed: ${err}`;
+          }
+          console.error("kiln-cockpit-gui wasm boot failed:", err);
+        });
+    </script>
+  </body>
+</html>

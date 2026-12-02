@@ -63,6 +63,51 @@
           platforms = platforms.linux;
         };
       };
+      kilnCockpitWeb = pkgs.stdenv.mkDerivation {
+        pname = "kiln-cockpit-gui-web";
+        version = "0.1.0";
+        src = ./.;
+        nativeBuildInputs = [
+          pkgs.rustc
+          pkgs.cargo
+          pkgs.lld
+          pkgs.wasm-bindgen-cli
+          pkgs.gnused
+        ];
+        buildPhase = ''
+          runHook preBuild
+          export CARGO_HOME="$PWD/.cargo-home"
+          mkdir -p "$CARGO_HOME"
+          sed \
+            's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|g' \
+            "${cargoDeps}/.cargo/config.toml" > "$CARGO_HOME/config.toml"
+          cargo build \
+            --release \
+            --target wasm32-unknown-unknown \
+            --lib \
+            --offline \
+            --locked
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          wasm-bindgen \
+            --target web \
+            --out-dir "$out" \
+            --no-typescript \
+            target/wasm32-unknown-unknown/release/kiln_cockpit_gui.wasm
+          install -Dm644 ${./web/index.html} "$out/index.html"
+          test -s "$out/index.html"
+          test -s "$out/kiln_cockpit_gui.js"
+          test -s "$out/kiln_cockpit_gui_bg.wasm"
+          runHook postInstall
+        '';
+        meta = with pkgs.lib; {
+          description = "WebAssembly iced browser Steering Cockpit bundle for Kiln Factory";
+          platforms = platforms.linux;
+        };
+      };
       octetDenyAll =
         assert octet.rev == "cf04e894e53eb0947230118a086ef6066ddba38c";
         (octet.lib.mkConsumerCheck {
@@ -96,7 +141,10 @@
         );
     in
     {
-      packages.${system}.default = kilnCockpitGui;
+      packages.${system} = {
+        default = kilnCockpitGui;
+        web = kilnCockpitWeb;
+      };
       checks.${system}.octet-deny-all = octetDenyAll;
       apps.${system}.default = {
         type = "app";

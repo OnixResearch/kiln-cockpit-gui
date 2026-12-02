@@ -1407,6 +1407,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
 dependencies = [
  "cfg-if",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -1538,6 +1541,8 @@ dependencies = [
  "blake3",
  "iced",
  "iced_tiny_skia",
+ "instant",
+ "js-sys",
  "kiln-fleet-core",
  "kiln-rio-terminal",
  "kiln-ui-core",
@@ -1547,6 +1552,10 @@ dependencies = [
  "serde_json",
  "tiny-skia",
  "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]

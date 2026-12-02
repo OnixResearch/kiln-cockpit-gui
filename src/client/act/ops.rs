@@ -34,7 +34,6 @@ impl MutationOutcome {
 }
 
 pub(crate) struct MutationCtx<'a> {
-    pub(crate) agent: &'a ureq::Agent,
     pub(crate) base: &'a str,
     pub(crate) prefix: &'a str,
     pub(crate) connection: &'a str,
@@ -45,19 +44,19 @@ impl MutationCtx<'_> {
         format!("{}{}{subpath}", self.base, self.prefix)
     }
 
-    pub(crate) fn post_text<T: serde::Serialize>(
+    pub(crate) async fn post_text<T: serde::Serialize>(
         &self,
         subpath: &str,
         payload: &T,
         label: String,
     ) -> Result<MutationOutcome, crate::client::base::MutationError> {
         let url = self.url(subpath);
-        crate::client::wire::post_json(self.agent, self.base, &url, payload)?;
+        crate::client::wire::post_json(self.base, &url, payload).await?;
         Ok(MutationOutcome::text(label))
     }
 }
 
-pub fn pause_machine(
+pub async fn pause_machine(
     base_url: &str,
     witness: &crate::core::VerifiedMachinePause,
     reason: &str,
@@ -65,22 +64,22 @@ pub fn pause_machine(
     let machine = witness.as_inner().machine.as_str();
     let (subpath, payload) = crate::core::build_pause_machine_request(machine, reason)?;
     let url = crate::client::base::endpoint_url(base_url, &subpath);
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, &payload)?;
+    crate::client::wire::post_json(base_url, &url, &payload).await?;
     Ok(format!("Paused host {machine}."))
 }
 
-pub fn resume_machine(
+pub async fn resume_machine(
     base_url: &str,
     witness: &crate::core::VerifiedMachineResume,
 ) -> Result<String, crate::client::base::MutationError> {
     let machine = witness.as_inner().machine.as_str();
     let (subpath, payload) = crate::core::build_resume_machine_request(machine)?;
     let url = crate::client::base::endpoint_url(base_url, &subpath);
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, &payload)?;
+    crate::client::wire::post_json(base_url, &url, &payload).await?;
     Ok(format!("Resumed host {machine}."))
 }
 
-pub fn force_clear_finalizer(
+pub async fn force_clear_finalizer(
     base_url: &str,
     witness: &crate::core::VerifiedFinalizerForceClear,
 ) -> Result<String, crate::client::base::MutationError> {
@@ -88,7 +87,7 @@ pub fn force_clear_finalizer(
     let key = crate::core::finalizer_key_wire_str(p.key);
     let (subpath, payload) = crate::core::build_force_clear_request(&p.attempt_id, key, &p.reason)?;
     let url = crate::client::base::endpoint_url(base_url, &subpath);
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, &payload)?;
+    crate::client::wire::post_json(base_url, &url, &payload).await?;
     Ok(format!(
         "Force-cleared finalizer '{key}' on attempt {}.",
         p.attempt_id
@@ -96,19 +95,19 @@ pub fn force_clear_finalizer(
 }
 
 /// Trigger `POST /v1/merge-train/flush` using a sealed [`crate::core::VerifiedMergeTrainFlush`] witness.
-pub fn flush_merge_train(
+pub async fn flush_merge_train(
     base_url: &str,
     _witness: &crate::core::VerifiedMergeTrainFlush,
     actor: Option<&str>,
 ) -> Result<String, crate::client::base::MutationError> {
     let req = crate::core::build_merge_train_flush_request(actor);
     let url = crate::client::base::endpoint_url(base_url, "/merge-train/flush");
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, &req)?;
+    crate::client::wire::post_json(base_url, &url, &req).await?;
     Ok("Flushed merge train batch.".to_owned())
 }
 
 /// Trigger `POST /v1/merge-train/reorder` using a sealed [`crate::core::VerifiedMergeTrainReorder`] witness.
-pub fn reorder_merge_train(
+pub async fn reorder_merge_train(
     base_url: &str,
     witness: &crate::core::VerifiedMergeTrainReorder,
 ) -> Result<String, crate::client::base::MutationError> {
@@ -119,7 +118,7 @@ pub fn reorder_merge_train(
         Some(&p.actor),
     )?;
     let url = crate::client::base::endpoint_url(base_url, "/merge-train/reorder");
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, &payload)?;
+    crate::client::wire::post_json(base_url, &url, &payload).await?;
     Ok(format!(
         "Moved PR #{} to merge queue position #{}.",
         p.pr_number, p.new_position
@@ -127,7 +126,7 @@ pub fn reorder_merge_train(
 }
 
 /// Trigger `POST /v1/merge-train/enqueue` using a sealed [`crate::core::VerifiedMergeTrainEnqueue`] witness.
-pub fn enqueue_merge_train(
+pub async fn enqueue_merge_train(
     base_url: &str,
     witness: &crate::core::VerifiedMergeTrainEnqueue,
     meta: &EnqueueMergeTrainMeta<'_>,
@@ -147,14 +146,14 @@ pub fn enqueue_merge_train(
             actor: Some(&p.actor),
         })?;
     let url = crate::client::base::endpoint_url(base_url, "/merge-train/enqueue");
-    crate::client::wire::post_json(crate::client::base::agent(), base_url, &url, &payload)?;
+    crate::client::wire::post_json(base_url, &url, &payload).await?;
     Ok(format!(
         "Enqueued PR #{} ({} -> {}) onto merge train.",
         p.pr_number, p.repository, p.target_branch
     ))
 }
 
-pub fn verify_egglog(
+pub async fn verify_egglog(
     base_url: &str,
     proof: &crate::core::VerifiedEgglogRemoteProof,
 ) -> Result<String, String> {
@@ -162,8 +161,8 @@ pub fn verify_egglog(
         serde_json::from_str(proof.payload()).map_err(|err| format!("Invalid JSON: {err}"))?;
     let url = crate::core::resolve_egglog_url(base_url);
     let origin = crate::core::extract_origin(&url);
-    let out =
-        crate::client::wire::post_json_value(crate::client::base::agent(), &origin, &url, &parsed)
-            .map_err(crate::client::base::MutationError::into_message)?;
+    let out = crate::client::wire::post_json_value(&origin, &url, &parsed)
+        .await
+        .map_err(crate::client::base::MutationError::into_message)?;
     serde_json::to_string_pretty(&out).map_err(|err| format!("format receipt: {err}"))
 }

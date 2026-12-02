@@ -1,5 +1,6 @@
 //! Runtime event draining, HTTP snapshot application, resizing, scrolling, and PTY writes.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 
 impl super::HcRioSession {
@@ -12,8 +13,15 @@ impl super::HcRioSession {
     }
 
     /// Drain pending PTY output chunks into `RioTerminal` and return `true` if the grid changed.
+    #[cfg(target_arch = "wasm32")]
     pub fn drain_pty_events(&mut self) -> bool {
-        let Some(rx) = &self.rx else {
+        false
+    }
+
+    /// Drain pending PTY output chunks into `RioTerminal` and return `true` if the grid changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drain_pty_events(&mut self) -> bool {
+        let Some(rx) = &self.native.rx else {
             return false;
         };
         let mut is_updated = false;
@@ -53,12 +61,13 @@ impl super::HcRioSession {
         is_updated
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn handle_stream_closed(&mut self, err_opt: Option<String>, is_updated: bool) -> bool {
         let prev_transport = self.transport;
         self.stop_pty();
         if prev_transport == crate::tty::model::HcTransportKind::LivePty
             && self.bytes_received == 0
-            && !self.has_tried_coordinator_stream
+            && !self.native.has_tried_coordinator_stream
             && self.try_start_coordinator_stream().is_ok()
         {
             if is_updated {
@@ -107,7 +116,7 @@ impl super::HcRioSession {
         self.needs_http_fallback = false;
     }
 
-    /// Resize the `RioTerminal` surface (and PTY in Interactive mode).
+    /// Resize the `RioTerminal` surface (and PTY in Interactive mode on native).
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.clamp(kiln_rio_terminal::MIN_SIDE, kiln_rio_terminal::MAX_COLUMNS);
         let rows = rows.clamp(kiln_rio_terminal::MIN_SIDE, kiln_rio_terminal::MAX_ROWS);
@@ -118,9 +127,10 @@ impl super::HcRioSession {
             return;
         }
         terminal.resize(cols, rows);
+        #[cfg(not(target_arch = "wasm32"))]
         if self.interactive
             && self.transport == crate::tty::model::HcTransportKind::LivePty
-            && let Some(master) = &self.pty_master
+            && let Some(master) = &self.native.pty_master
             && master
                 .resize(portable_pty::PtySize {
                     rows,
@@ -150,6 +160,13 @@ impl super::HcRioSession {
     }
 
     /// Write raw VT bytes to the live PTY stdin (only in Interactive + LivePty mode).
+    #[cfg(target_arch = "wasm32")]
+    pub fn write_pty_bytes(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Err("local PTY unavailable in browser; using coordinator HTTP window input".to_owned())
+    }
+
+    /// Write raw VT bytes to the live PTY stdin (only in Interactive + LivePty mode).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write_pty_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
         if !self.interactive {
             return Err("terminal is in OBSERVE mode; switch to INTERACTIVE to type".to_owned());
@@ -157,7 +174,7 @@ impl super::HcRioSession {
         if self.display_offset > 0 {
             self.scroll_to_bottom();
         }
-        let Some(writer) = self.pty_writer.as_mut() else {
+        let Some(writer) = self.native.pty_writer.as_mut() else {
             return Err("no active PTY writer".to_owned());
         };
         writer

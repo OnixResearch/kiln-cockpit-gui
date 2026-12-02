@@ -20,19 +20,18 @@ pub(super) fn spawn_one_shot_http(
         let Ok((mut stream, _)) = listener.accept() else {
             return String::new();
         };
-        if stream
+        let _timeout_ok = stream
             .set_read_timeout(Some(std::time::Duration::from_secs(
                 TEST_SOCKET_TIMEOUT_SECS,
             )))
-            .is_err()
-        {}
+            .is_ok();
         let req = read_http_request(&mut stream);
         let resp = format!(
             "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
             body.len()
         );
-        if stream.write_all(resp.as_bytes()).is_err() {}
-        if stream.flush().is_err() {}
+        let _wrote = stream.write_all(resp.as_bytes()).is_ok();
+        let _flushed = stream.flush().is_ok();
         req
     });
     Ok((format!("http://{addr}"), handle))

@@ -43,9 +43,10 @@ impl crate::shell::CockpitApp {
         let ep_gen = self.endpoint_gen;
         let mutation = crate::core::PendingMutation::SendWindowText { witness };
         self.rio_quick_send.clear();
-        crate::shell::entry::off_thread_task(
-            move || {
+        crate::shell::entry::async_task(
+            async move {
                 crate::client::execute_mutation_for_connection(&url, &mutation, &conn)
+                    .await
                     .map(|o| o.message)
             },
             move |res| crate::shell::Message::RioWindowOpFinished(ep_gen, res),
@@ -103,9 +104,10 @@ impl crate::shell::CockpitApp {
             witness,
             keys: vec![key_name.to_owned()],
         };
-        crate::shell::entry::off_thread_task(
-            move || {
+        crate::shell::entry::async_task(
+            async move {
                 crate::client::execute_mutation_for_connection(&url, &mutation, &conn)
+                    .await
                     .map(|o| o.message)
             },
             move |res| crate::shell::Message::RioWindowOpFinished(ep_gen, res),
@@ -138,9 +140,10 @@ impl crate::shell::CockpitApp {
         let ep_gen = self.endpoint_gen;
         let conn = session.connection_id.clone();
         let mutation = crate::core::PendingMutation::InterruptWindow { witness };
-        crate::shell::entry::off_thread_task(
-            move || {
+        crate::shell::entry::async_task(
+            async move {
                 crate::client::execute_mutation_for_connection(&url, &mutation, &conn)
+                    .await
                     .map(|o| o.message)
             },
             move |res| crate::shell::Message::RioWindowOpFinished(ep_gen, res),
@@ -191,9 +194,10 @@ impl crate::shell::CockpitApp {
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
         let mutation = crate::core::PendingMutation::SendWindowText { witness };
-        crate::shell::entry::off_thread_task(
-            move || {
+        crate::shell::entry::async_task(
+            async move {
                 crate::client::execute_mutation_for_connection(&url, &mutation, &conn)
+                    .await
                     .map(|o| o.message)
             },
             move |res| crate::shell::Message::RioWindowOpFinished(ep_gen, res),
@@ -220,8 +224,10 @@ impl crate::shell::CockpitApp {
                     let pane_id = session.pane_id.clone();
                     let conn = session.connection_id.clone();
                     self.pane_capture_inflight = true;
-                    return crate::shell::entry::off_thread_task(
-                        move || crate::client::capture_pane(&url, &machine, &pane_id, &conn),
+                    return crate::shell::entry::async_task(
+                        async move {
+                            crate::client::capture_pane(&url, &machine, &pane_id, &conn).await
+                        },
                         move |cap_res| crate::shell::Message::PaneCaptured(ep_gen, true, cap_res),
                     );
                 }

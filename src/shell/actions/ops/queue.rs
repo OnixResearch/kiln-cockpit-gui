@@ -46,8 +46,8 @@ impl crate::shell::CockpitApp {
         let ep_gen = self.endpoint_gen;
         let url = self.url.clone();
         let target_id = trimmed.clone();
-        crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_slurm_job_detail(&url, &target_id),
+        crate::shell::entry::async_task(
+            async move { crate::client::fetch_slurm_job_detail(&url, &target_id).await },
             move |res| crate::shell::Message::SlurmJobDetailLoaded(ep_gen, trimmed.clone(), res),
         )
     }
@@ -75,8 +75,8 @@ impl crate::shell::CockpitApp {
         let ep_gen = self.endpoint_gen;
         let url = self.url.clone();
         let mut tasks = Vec::with_capacity(2);
-        tasks.push(crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_slurm_status_live(&url),
+        tasks.push(crate::shell::entry::async_task(
+            async move { crate::client::fetch_slurm_status_live(&url).await },
             move |res| crate::shell::Message::SlurmStatusLoaded(ep_gen, res),
         ));
         if let Some(job_id) = self.slurm_selected_job_id.clone()
@@ -85,8 +85,8 @@ impl crate::shell::CockpitApp {
             self.slurm_job_detail_loading = true;
             let detail_url = self.url.clone();
             let target_id = job_id.clone();
-            tasks.push(crate::shell::entry::off_thread_task(
-                move || crate::client::fetch_slurm_job_detail(&detail_url, &target_id),
+            tasks.push(crate::shell::entry::async_task(
+                async move { crate::client::fetch_slurm_job_detail(&detail_url, &target_id).await },
                 move |res| crate::shell::Message::SlurmJobDetailLoaded(ep_gen, job_id.clone(), res),
             ));
         }
@@ -175,8 +175,8 @@ impl crate::shell::CockpitApp {
         let is_mine_only = self.work_mine_only;
         let url = self.url.clone();
         let ep_gen = self.endpoint_gen;
-        crate::shell::entry::off_thread_task(
-            move || crate::client::fetch_work_scoped(&url, is_mine_only),
+        crate::shell::entry::async_task(
+            async move { crate::client::fetch_work_scoped(&url, is_mine_only).await },
             move |res| crate::shell::Message::WorkScopedLoaded(ep_gen, res),
         )
     }

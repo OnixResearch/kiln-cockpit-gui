@@ -2,13 +2,13 @@
 //! `hc attach` PTY session manager (`portable-pty`) with seamless HTTP fallback.
 
 mod bridge;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod checks;
 mod model;
 mod ui;
 
 pub use bridge::{HcRioSession, resolve_hc_binary};
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub use model::HeadlessSnapshotSpec;
 pub use model::{
     CANVAS_PADDING_X, CANVAS_PADDING_Y, CELL_HEIGHT, CELL_WIDTH, HcTransportKind,
