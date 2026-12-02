@@ -284,8 +284,23 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width.max(480.0);
 
-        // Background canvas surface (0px sharp frame)
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), p.muted);
+        // Background canvas surface (0px sharp frame) & elevated card surface
+        let canvas_bg = if p.dark {
+            theme::hex(0x0C0D10)
+        } else {
+            p.muted
+        };
+        let box_bg = if p.dark {
+            theme::hex(0x16181D)
+        } else {
+            p.secondary
+        };
+        let box_muted_fg = if p.dark {
+            theme::hex(0xB8BEC9)
+        } else {
+            p.muted_foreground
+        };
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), canvas_bg);
 
         let lane1_y = CANVAS_PAD;
         let lane1_h = 126.0;
@@ -301,7 +316,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             &mut frame,
             Point::new(CANVAS_PAD, lane1_y),
             Size::new(base_w, lane1_h),
-            p.secondary,
+            box_bg,
             p.frame,
         );
         draw_header_strip(
@@ -354,7 +369,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             "CAS FAST-FORWARD",
             Point::new(CANVAS_PAD + 10.0, lane1_y + 92.0),
             9.5,
-            p.muted_foreground,
+            box_muted_fg,
             false,
         );
 
@@ -379,7 +394,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             &mut frame,
             Point::new(active_x, lane1_y),
             Size::new(active_w, lane1_h),
-            p.secondary,
+            box_bg,
             active_border,
         );
         let active_title = match &self.mt.active_batch_id {
@@ -416,7 +431,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 "No batch in flight.",
                 Point::new(active_x + 10.0, lane1_y + 48.0),
                 11.0,
-                p.muted_foreground,
+                box_muted_fg,
                 false,
             );
         }
@@ -432,7 +447,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             } else if iters > 0 {
                 p.warning
             } else {
-                p.muted_foreground
+                box_muted_fg
             },
             true,
         );
@@ -489,7 +504,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
             &mut frame,
             Point::new(preview_x, lane1_y),
             Size::new(preview_w, lane1_h),
-            p.secondary,
+            box_bg,
             preview_border,
         );
         let preview_header = match &self.mt.next_batch_preview {
@@ -547,7 +562,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                     "All planned PRs are path-disjoint (or mechanical-only).",
                     Point::new(preview_x + 10.0, lane1_y + 98.0),
                     9.5,
-                    p.muted_foreground,
+                    box_muted_fg,
                     false,
                 );
             }
@@ -557,7 +572,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 "Queue has no pending PRs for next batch.",
                 Point::new(preview_x + 10.0, lane1_y + 52.0),
                 10.5,
-                p.muted_foreground,
+                box_muted_fg,
                 false,
             );
         }
@@ -583,7 +598,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 &mut frame,
                 Point::new(CANVAS_PAD, lane2_y),
                 Size::new(root_w, lane2_h),
-                p.secondary,
+                box_bg,
                 p.warning,
             );
             draw_header_strip(
@@ -607,7 +622,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 &format!("base {}", abbreviate_id(&bisect.base_sha, 8)),
                 Point::new(CANVAS_PAD + 10.0, lane2_y + 62.0),
                 9.5,
-                p.muted_foreground,
+                box_muted_fg,
                 false,
             );
 
@@ -623,7 +638,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 &mut frame,
                 Point::new(phase_x, lane2_y),
                 Size::new(phase_w, lane2_h),
-                p.secondary,
+                box_bg,
                 p.warning,
             );
             let phase_header = match &bisect.phase {
@@ -685,7 +700,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                 &phase_footer,
                 Point::new(phase_x + 10.0, lane2_y + 68.0),
                 9.5,
-                p.muted_foreground,
+                box_muted_fg,
                 false,
             );
 
@@ -702,7 +717,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
                     &mut frame,
                     Point::new(def_x, lane2_y),
                     Size::new(deferred_w, lane2_h),
-                    p.secondary,
+                    box_bg,
                     p.border_emphasis,
                 );
                 draw_header_strip(

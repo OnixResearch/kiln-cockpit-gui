@@ -121,6 +121,25 @@ impl ExportFormat {
             Self::Markdown => "md",
         }
     }
+
+    /// Supported export formats for the active editor domain.
+    #[must_use]
+    pub const fn for_domain(domain: EditorDomain) -> [Self; 2] {
+        match domain {
+            EditorDomain::Lattice => [Self::Json, Self::Nickel],
+            EditorDomain::Cairn => [Self::Json, Self::Markdown],
+        }
+    }
+
+    /// Normalize a requested format to one supported by `domain`.
+    #[must_use]
+    pub const fn normalize_for_domain(self, domain: EditorDomain) -> Self {
+        match (domain, self) {
+            (_, Self::Json) => Self::Json,
+            (EditorDomain::Lattice, Self::Nickel | Self::Markdown) => Self::Nickel,
+            (EditorDomain::Cairn, Self::Markdown | Self::Nickel) => Self::Markdown,
+        }
+    }
 }
 
 /// Lattice CI/workflow DAG node kinds.
@@ -1566,11 +1585,22 @@ impl GraphEditorState {
 
     /// Toggle Sugiyama layout direction (`LeftToRight` <-> `TopToBottom`) and re-layout.
     pub fn toggle_layout_direction(&mut self) {
+        self.push_undo_checkpoint();
         self.layout_direction = match self.layout_direction {
             LayoutDirection::LeftToRight => LayoutDirection::TopToBottom,
             LayoutDirection::TopToBottom => LayoutDirection::LeftToRight,
         };
-        self.run_auto_layout();
+        let cfg = self.layout_config();
+        auto_layout(&mut self.graph, &cfg);
+        self.sync_interaction();
+        self.last_error = None;
+        self.last_status = Some(format!(
+            "Applied Sugiyama auto-layout ({}).",
+            match self.layout_direction {
+                LayoutDirection::LeftToRight => "Left -> Right",
+                LayoutDirection::TopToBottom => "Top -> Bottom",
+            }
+        ));
     }
 
     /// Undo the previous graph mutation.
@@ -3322,5 +3352,34 @@ mod tests {
         ed.select_node(design, false);
         assert!(ed.delete_selected());
         assert_eq!(ed.graph().node_count(), 1);
+    }
+
+    #[test]
+    fn toggle_layout_direction_undo_restores_previous_direction_and_domain_export_formats() {
+        let mut ed = GraphEditorState::new(EditorDomain::Lattice);
+        assert_eq!(ed.layout_direction, LayoutDirection::LeftToRight);
+        ed.toggle_layout_direction();
+        assert_eq!(ed.layout_direction, LayoutDirection::TopToBottom);
+        assert!(ed.undo());
+        assert_eq!(ed.layout_direction, LayoutDirection::LeftToRight);
+        assert!(ed.redo());
+        assert_eq!(ed.layout_direction, LayoutDirection::TopToBottom);
+
+        assert_eq!(
+            ExportFormat::for_domain(EditorDomain::Lattice),
+            [ExportFormat::Json, ExportFormat::Nickel]
+        );
+        assert_eq!(
+            ExportFormat::for_domain(EditorDomain::Cairn),
+            [ExportFormat::Json, ExportFormat::Markdown]
+        );
+        assert_eq!(
+            ExportFormat::Markdown.normalize_for_domain(EditorDomain::Lattice),
+            ExportFormat::Nickel
+        );
+        assert_eq!(
+            ExportFormat::Nickel.normalize_for_domain(EditorDomain::Cairn),
+            ExportFormat::Markdown
+        );
     }
 }

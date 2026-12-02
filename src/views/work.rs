@@ -7,10 +7,10 @@ use iced::{Alignment, Element, Length};
 
 use crate::core::{
     CockpitTab, DEFAULT_WORK_CANCEL_REASON, MAX_TOP_WORK_REPOS, MAX_WORK_PRIORITY, PendingMutation,
-    WORK_PAGE_SIZE, WorkStatusFilter, abbreviate_id, classify_work_badge,
+    WORK_PAGE_SIZE, WorkQueueSummary, WorkStatusFilter, abbreviate_id, classify_work_badge,
     extract_cairn_change_id_from_work, filter_and_sort_work_scoped, format_work_secondary_meta,
     matches_filter, merge_train_in_flight_count, slurm_mutation_allowed, summarize_fairness_strip,
-    summarize_work_queue, summarize_work_repos, work_meta_key,
+    summarize_work_queue, summarize_work_repos, work_matches_mine, work_meta_key,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
 use crate::views::{
@@ -93,12 +93,39 @@ impl CockpitApp {
     pub(crate) fn view_work(&self, p: KilnPalette) -> Element<'_, Message> {
         let perms = self.caller_permissions();
         let expected_rv = self.current_expected_rv();
-        let counts = summarize_work_queue(
-            &self.snapshot.work,
-            &self.snapshot.work_meta,
-            &self.snapshot.work_summary,
-        );
-        let top_repos = summarize_work_repos(&self.snapshot.work);
+        let mine_whoami = self
+            .work_mine_only
+            .then_some(self.snapshot.whoami.as_ref())
+            .flatten();
+        let (counts, top_repos, scope_total_work) = if let Some(whoami) = mine_whoami {
+            let scoped_work: Vec<_> = self
+                .snapshot
+                .work
+                .iter()
+                .filter(|w| {
+                    let item_meta = self
+                        .snapshot
+                        .work_meta
+                        .get(&work_meta_key(&w.repository, &w.title));
+                    work_matches_mine(w, item_meta, Some(whoami))
+                })
+                .cloned()
+                .collect();
+            let scoped_summary = WorkQueueSummary::default();
+            let c = summarize_work_queue(&scoped_work, &self.snapshot.work_meta, &scoped_summary);
+            let r = summarize_work_repos(&scoped_work);
+            (c, r, scoped_work.len())
+        } else {
+            (
+                summarize_work_queue(
+                    &self.snapshot.work,
+                    &self.snapshot.work_meta,
+                    &self.snapshot.work_summary,
+                ),
+                summarize_work_repos(&self.snapshot.work),
+                self.snapshot.work.len(),
+            )
+        };
         let filtered_all = filter_and_sort_work_scoped(
             &self.snapshot.work,
             &self.snapshot.work_meta,
@@ -106,9 +133,7 @@ impl CockpitApp {
             self.work_repo_filter.as_deref(),
             &self.filter,
             self.work_sort_mode,
-            self.work_mine_only
-                .then_some(self.snapshot.whoami.as_ref())
-                .flatten(),
+            mine_whoami,
         );
         let total_matching = filtered_all.len();
         let display_limit = if self.work_show_all {
@@ -213,7 +238,7 @@ impl CockpitApp {
         // Action Bar row 2: Repo quick-filter chips (ALL REPOS + top 6).
         let mut repo_items: Vec<Element<'_, Message>> = vec![
             button(
-                text(format!("ALL REPOS ({})", self.snapshot.work.len()))
+                text(format!("ALL REPOS ({scope_total_work})"))
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .wrapping(text::Wrapping::None),
@@ -475,11 +500,19 @@ impl CockpitApp {
             .spacing(2)
             .width(Length::FillPortion(4));
             if let Some(secondary) = format_work_secondary_meta(w, meta) {
+                let has_active_deferral = !w.blocked
+                    && w.interactive
+                    && meta.and_then(|m| m.deferral_reason.as_deref()).is_some();
+                let secondary_color = if has_active_deferral {
+                    p.warning
+                } else {
+                    p.muted_foreground
+                };
                 title_col = title_col.push(
                     text(secondary)
                         .font(FONT_MONO)
                         .size(10)
-                        .color(p.muted_foreground)
+                        .color(secondary_color)
                         .wrapping(text::Wrapping::WordOrGlyph)
                         .width(Length::Fill),
                 );

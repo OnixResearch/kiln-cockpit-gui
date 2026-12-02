@@ -456,9 +456,8 @@ impl HcRioSession {
                 Ok(PtyEvent::Data(bytes)) => {
                     if !bytes.is_empty() {
                         self.bytes_received = self.bytes_received.saturating_add(bytes.len());
-                        if let Ok(lossy) = std::str::from_utf8(&bytes)
-                            && let Some(osc) = summarize_pane_osc7501(lossy)
-                        {
+                        let lossy = String::from_utf8_lossy(&bytes);
+                        if let Some(osc) = summarize_pane_osc7501(&lossy) {
                             self.osc_summary = Some(osc);
                         }
                         self.terminal.feed(&bytes);
@@ -804,32 +803,24 @@ impl<Message> canvas::Program<Message> for RioTerminalCanvas<'_, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (canvas::event::Status, Option<Message>) {
-        let (cols, rows) = grid_size_for_bounds(bounds.size());
-        if cols != state.last_cols || rows != state.last_rows {
-            state.last_cols = cols;
-            state.last_rows = rows;
-            return (
-                canvas::event::Status::Ignored,
-                Some((self.on_action)(RioTerminalAction::Resized { cols, rows })),
-            );
-        }
-
-        match event {
+        // Process interactive mouse/keyboard input FIRST so a layout resize never drops
+        // a user click, scroll, or keystroke.
+        let input_res = match event {
             canvas::Event::Mouse(mouse_event) => match mouse_event {
                 mouse::Event::ButtonPressed(mouse::Button::Left) => {
                     if cursor.is_over(bounds) {
-                        return (
+                        Some((
                             canvas::event::Status::Captured,
                             Some((self.on_action)(RioTerminalAction::FocusChanged(true))),
-                        );
-                    }
-                    if self.focused {
-                        return (
+                        ))
+                    } else if self.focused {
+                        Some((
                             canvas::event::Status::Ignored,
                             Some((self.on_action)(RioTerminalAction::FocusChanged(false))),
-                        );
+                        ))
+                    } else {
+                        None
                     }
-                    (canvas::event::Status::Ignored, None)
                 }
                 mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
                     let lines = match delta {
@@ -837,15 +828,15 @@ impl<Message> canvas::Program<Message> for RioTerminalCanvas<'_, Message> {
                         mouse::ScrollDelta::Pixels { y, .. } => (y / CELL_HEIGHT).round() as i32,
                     };
                     if lines != 0 {
-                        (
+                        Some((
                             canvas::event::Status::Captured,
                             Some((self.on_action)(RioTerminalAction::ScrollLines(lines))),
-                        )
+                        ))
                     } else {
-                        (canvas::event::Status::Ignored, None)
+                        None
                     }
                 }
-                _ => (canvas::event::Status::Ignored, None),
+                _ => None,
             },
             canvas::Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -856,21 +847,36 @@ impl<Message> canvas::Program<Message> for RioTerminalCanvas<'_, Message> {
                 if modifiers.control()
                     && matches!(key, Key::Character(ref ch) if ch.eq_ignore_ascii_case("v"))
                 {
-                    return (
+                    Some((
                         canvas::event::Status::Captured,
                         Some((self.on_action)(RioTerminalAction::PasteRequested)),
-                    );
+                    ))
+                } else {
+                    encode_iced_key_to_vt(&key, modifiers, text.as_deref()).map(|bytes| {
+                        (
+                            canvas::event::Status::Captured,
+                            Some((self.on_action)(RioTerminalAction::KeyInput(bytes))),
+                        )
+                    })
                 }
-                if let Some(bytes) = encode_iced_key_to_vt(&key, modifiers, text.as_deref()) {
-                    return (
-                        canvas::event::Status::Captured,
-                        Some((self.on_action)(RioTerminalAction::KeyInput(bytes))),
-                    );
-                }
-                (canvas::event::Status::Ignored, None)
             }
-            _ => (canvas::event::Status::Ignored, None),
+            _ => None,
+        };
+        if let Some(res) = input_res {
+            return res;
         }
+
+        let (cols, rows) = grid_size_for_bounds(bounds.size());
+        if cols != state.last_cols || rows != state.last_rows {
+            state.last_cols = cols;
+            state.last_rows = rows;
+            return (
+                canvas::event::Status::Ignored,
+                Some((self.on_action)(RioTerminalAction::Resized { cols, rows })),
+            );
+        }
+
+        (canvas::event::Status::Ignored, None)
     }
 
     fn draw(
@@ -1215,5 +1221,57 @@ mod tests {
             Some("   "),
         );
         assert_eq!(blank_sock.get_env("HERDR_SOCKET"), None);
+    }
+
+    #[test]
+    fn rio_canvas_update_never_drops_click_or_key_on_initial_resize() {
+        use iced::widget::canvas::Program;
+
+        let session = HcRioSession::new_headless_http_snapshot(
+            "britton-desktop",
+            "t11",
+            "all",
+            80,
+            24,
+            "hello world\r\n",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let program = RioTerminalCanvas {
+            grid: &session.grid,
+            interactive: true,
+            focused: false,
+            font_normal: Font::MONOSPACE,
+            font_bold: Font::MONOSPACE,
+            font_italic: Font::MONOSPACE,
+            font_bold_italic: Font::MONOSPACE,
+            on_action: |a| a,
+        };
+        let mut state = RioCanvasState::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(900.0, 460.0));
+        let cursor = mouse::Cursor::Available(Point::new(100.0, 100.0));
+
+        // First event is a click while state.last_cols == 0: MUST deliver FocusChanged(true), not swallow it!
+        let (status, msg) = program.update(
+            &mut state,
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            cursor,
+        );
+        assert_eq!(status, canvas::event::Status::Captured);
+        assert_eq!(msg, Some(RioTerminalAction::FocusChanged(true)));
+
+        // Subsequent non-input event emits the pending Resized action cleanly.
+        let (_, resize_msg) = program.update(
+            &mut state,
+            canvas::Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(100.0, 100.0),
+            }),
+            bounds,
+            cursor,
+        );
+        assert!(matches!(
+            resize_msg,
+            Some(RioTerminalAction::Resized { cols, rows }) if cols >= 100 && rows >= 20
+        ));
     }
 }

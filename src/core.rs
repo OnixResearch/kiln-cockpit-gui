@@ -52,6 +52,27 @@ pub use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 
 /// Lease extension duration used by Claim Renew actions (matches hardened 60m default).
 pub const CLAIM_RENEW_MINUTES: u64 = 60;
+/// Hardened whole-machine `<host> system` claim lease cap (30m).
+pub const CLAIM_WHOLE_MACHINE_RENEW_MINUTES: u64 = 30;
+
+/// Compute the valid per-scope renewal duration in minutes: whole-machine `<host> system`
+/// claims are capped at 30m (`CLAIM_WHOLE_MACHINE_RENEW_MINUTES`), whereas repository and
+/// narrow machine-path claims use the 60m default (`CLAIM_RENEW_MINUTES`).
+#[must_use]
+pub fn claim_renew_minutes_for_scope(scope: &str) -> u64 {
+    let mut parts = scope.split_whitespace();
+    let is_whole_machine = match (parts.next(), parts.next(), parts.next()) {
+        (Some(target), Some(sub), None) => {
+            !target.contains('/') && sub.eq_ignore_ascii_case("system")
+        }
+        _ => false,
+    };
+    if is_whole_machine {
+        CLAIM_WHOLE_MACHINE_RENEW_MINUTES
+    } else {
+        CLAIM_RENEW_MINUTES
+    }
+}
 /// Remaining pane-control lease threshold (1 minute) below which the Rio pill turns amber.
 pub const PANE_LEASE_WARNING_MS: u64 = 60_000;
 /// Default CPU cores pre-filled in the inline Slurm batch submit form.
@@ -2077,7 +2098,8 @@ impl PendingMutation {
                 }
             }
             Self::RenewClaim { scope, fence, .. } => {
-                format!("RENEW claim '{scope}' (fence {fence}) by +{CLAIM_RENEW_MINUTES}m?")
+                let mins = claim_renew_minutes_for_scope(scope);
+                format!("RENEW claim '{scope}' (fence {fence}) by +{mins}m?")
             }
             Self::ReleaseClaim { scope, fence, .. } => {
                 format!("RELEASE claim '{scope}' (fence {fence}) immediately?")
@@ -2567,6 +2589,99 @@ pub fn resolve_egglog_url(base_url: &str) -> String {
     } else {
         format!("{DEFAULT_REMOTE_URL}/api/verify/egglog")
     }
+}
+
+/// Format a concise, operator-actionable diagnostic message for HTTP/TLS transport errors,
+/// turning opaque TLS `UnknownIssuer` / auth failures into clear guidance.
+#[must_use]
+pub fn format_transport_error_message(method: &str, url: &str, raw_err: &str) -> String {
+    let lower = raw_err.to_ascii_lowercase();
+    if lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("invalidcertificate")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        return format!(
+            "{method} {url}: TLS certificate not trusted by default roots (local/tailnet CA). Use {DEFAULT_REMOTE_URL} or {DEFAULT_LOCAL_URL} ({raw_err})"
+        );
+    }
+    if lower.contains("status code 401") || lower.contains("http 401") {
+        return format!(
+            "{method} {url}: HTTP 401 Unauthorized — set KILN_FLEET_TOKEN for authenticated endpoints"
+        );
+    }
+    if lower.contains("status code 403") || lower.contains("http 403") {
+        return format!(
+            "{method} {url}: HTTP 403 Forbidden — caller role or KILN_FLEET_TOKEN lacks permission"
+        );
+    }
+    format!("{method} {url}: {raw_err}")
+}
+
+/// Target HTTP window operation derived from raw VT/ANSI terminal key bytes
+/// when forwarding interactive keystrokes over CoordinatorStream or HttpSnapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WindowKeyOrText {
+    Interrupt,
+    Keys(Vec<String>),
+    SendText(String),
+}
+
+/// Map VT/ANSI keystroke bytes produced by `encode_iced_key_to_vt` into a
+/// validated Herdr HTTP window operation (supporting Space, Ctrl+A..Z, navigation,
+/// function keys, and printable UTF-8 text without failing empty-text trimming).
+#[must_use]
+pub fn map_vt_bytes_to_window_op(bytes: &[u8]) -> Option<WindowKeyOrText> {
+    if bytes == b"\x03" {
+        return Some(WindowKeyOrText::Interrupt);
+    }
+    if bytes == b" " {
+        return Some(WindowKeyOrText::Keys(vec!["Space".to_owned()]));
+    }
+    if bytes.len() == 1
+        && let Some(&b) = bytes.first()
+        && (0x01..=0x1a).contains(&b)
+    {
+        let key_token = match b {
+            0x08 => "BSpace".to_owned(),
+            0x09 => "Tab".to_owned(),
+            0x0a | 0x0d => "Enter".to_owned(),
+            other => {
+                let letter = char::from(b'a'.saturating_add(other.saturating_sub(1)));
+                format!("C-{letter}")
+            }
+        };
+        return Some(WindowKeyOrText::Keys(vec![key_token]));
+    }
+    let named = match bytes {
+        b"\r" | b"\n" => Some("Enter"),
+        b"\x7f" | b"\x08" => Some("BSpace"),
+        b"\t" => Some("Tab"),
+        b"\x1b[Z" => Some("BTab"),
+        b"\x1b" => Some("Escape"),
+        b"\x1b[A" => Some("Up"),
+        b"\x1b[B" => Some("Down"),
+        b"\x1b[C" => Some("Right"),
+        b"\x1b[D" => Some("Left"),
+        b"\x1b[H" => Some("Home"),
+        b"\x1b[F" => Some("End"),
+        b"\x1b[2~" => Some("IC"),
+        b"\x1b[3~" => Some("DC"),
+        b"\x1b[5~" => Some("PPage"),
+        b"\x1b[6~" => Some("NPage"),
+        _ => None,
+    };
+    if let Some(token) = named {
+        return Some(WindowKeyOrText::Keys(vec![token.to_owned()]));
+    }
+    if let Ok(text_str) = std::str::from_utf8(bytes)
+        && !text_str.is_empty()
+        && !text_str.chars().any(char::is_control)
+    {
+        return Some(WindowKeyOrText::SendText(text_str.to_owned()));
+    }
+    None
 }
 
 /// Format a compact, truthful sidebar endpoint label for local, default remote, or custom `--url`.
@@ -5177,11 +5292,16 @@ fn apply_machine_scheduling_delta(
         .find(|m| m.name == ev.key)
         .ok_or_else(|| format!("unknown machine '{}' in scheduling delta", ev.key))?;
     if val.as_str() == Some("Active") {
+        let was_paused = machine.pause_reason.is_some();
         machine.pause_reason = None;
+        if was_paused {
+            machine.draining = false;
+        }
         return Ok(());
     }
     if let Some(reason) = val.pointer("/Paused/reason").and_then(Value::as_str) {
         machine.pause_reason = Some(clean_inline_text(reason));
+        machine.draining = true;
         return Ok(());
     }
     if let Some(taints) = val.as_array() {
@@ -8244,6 +8364,27 @@ pub fn filter_cairn_changes<'a>(
             .then_with(|| a.change_id.cmp(&b.change_id))
     });
     out
+}
+
+/// Merge active Cairn changes with lazily cached archived Cairn changes,
+/// deduplicating by `(repository, change_id)` so active entries take precedence.
+#[must_use]
+pub fn merge_active_and_archived_cairn_changes(
+    active: Vec<CairnChangeSummaryView>,
+    archived: &[CairnChangeSummaryView],
+) -> Vec<CairnChangeSummaryView> {
+    let mut seen: std::collections::BTreeSet<(String, String)> = active
+        .iter()
+        .map(|c| (c.repository.clone(), c.change_id.clone()))
+        .collect();
+    let mut merged = active;
+    for chg in archived {
+        let key = (chg.repository.clone(), chg.change_id.clone());
+        if seen.insert(key) {
+            merged.push(chg.clone());
+        }
+    }
+    merged
 }
 
 fn validate_repo_slug(raw: &str) -> Result<RepoSlug, String> {
@@ -16691,5 +16832,198 @@ mod tests {
             all_json.get("dry_run").and_then(Value::as_bool),
             Some(false)
         );
+    }
+
+    #[test]
+    fn transport_error_formatter_maps_tls_and_auth_failures_clearly() {
+        let tls = format_transport_error_message(
+            "GET",
+            "https://britton-desktop.bison-tailor.ts.net:9443/api/fleet/snapshot",
+            "invalid peer certificate: UnknownIssuer",
+        );
+        assert!(tls.contains("TLS certificate not trusted"));
+        assert!(tls.contains(DEFAULT_REMOTE_URL));
+
+        let unauth = format_transport_error_message(
+            "POST",
+            "https://kiln.blr.dev/api/fleet/work/admit",
+            "status code 401",
+        );
+        assert!(unauth.contains("401 Unauthorized"));
+        assert!(unauth.contains("KILN_FLEET_TOKEN"));
+
+        let forbidden = format_transport_error_message(
+            "POST",
+            "https://kiln.blr.dev/api/fleet/dispatch/pause",
+            "HTTP 403",
+        );
+        assert!(forbidden.contains("403 Forbidden"));
+
+        let plain =
+            format_transport_error_message("GET", "http://127.0.0.1:8095/v1/health", "refused");
+        assert_eq!(plain, "GET http://127.0.0.1:8095/v1/health: refused");
+    }
+
+    #[test]
+    fn maps_vt_bytes_including_space_ctrl_keys_and_nav_without_empty_text_error() {
+        assert_eq!(
+            map_vt_bytes_to_window_op(b"\x03"),
+            Some(WindowKeyOrText::Interrupt)
+        );
+        assert_eq!(
+            map_vt_bytes_to_window_op(b" "),
+            Some(WindowKeyOrText::Keys(vec!["Space".to_owned()]))
+        );
+        assert_eq!(
+            map_vt_bytes_to_window_op(b"\x01"),
+            Some(WindowKeyOrText::Keys(vec!["C-a".to_owned()]))
+        );
+        assert_eq!(
+            map_vt_bytes_to_window_op(b"\x1a"),
+            Some(WindowKeyOrText::Keys(vec!["C-z".to_owned()]))
+        );
+        assert_eq!(
+            map_vt_bytes_to_window_op(b"\x1b[Z"),
+            Some(WindowKeyOrText::Keys(vec!["BTab".to_owned()]))
+        );
+        assert_eq!(
+            map_vt_bytes_to_window_op(b"\x1b[3~"),
+            Some(WindowKeyOrText::Keys(vec!["DC".to_owned()]))
+        );
+        assert_eq!(
+            map_vt_bytes_to_window_op(b"\x1b[2~"),
+            Some(WindowKeyOrText::Keys(vec!["IC".to_owned()]))
+        );
+        assert_eq!(
+            map_vt_bytes_to_window_op(b"hello"),
+            Some(WindowKeyOrText::SendText("hello".to_owned()))
+        );
+        // Invalid UTF-8 or empty bytes return None cleanly.
+        assert_eq!(map_vt_bytes_to_window_op(b""), None);
+        assert_eq!(map_vt_bytes_to_window_op(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn merges_active_and_archived_cairn_changes_deduplicating_by_repo_and_id() {
+        let active = vec![CairnChangeSummaryView {
+            repository: "onixresearch/kiln".to_owned(),
+            change_id: "active-one".to_owned(),
+            stage: "ready".to_owned(),
+            archived: false,
+            ..CairnChangeSummaryView::default()
+        }];
+        let archived = vec![
+            CairnChangeSummaryView {
+                repository: "onixresearch/kiln".to_owned(),
+                change_id: "active-one".to_owned(),
+                stage: "archived".to_owned(),
+                archived: true,
+                ..CairnChangeSummaryView::default()
+            },
+            CairnChangeSummaryView {
+                repository: "onixresearch/kiln".to_owned(),
+                change_id: "old-archived".to_owned(),
+                stage: "archived".to_owned(),
+                archived: true,
+                ..CairnChangeSummaryView::default()
+            },
+        ];
+        let merged = merge_active_and_archived_cairn_changes(active, &archived);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.first().map(|c| c.stage.as_str()), Some("ready"));
+        assert_eq!(
+            merged.get(1).map(|c| c.change_id.as_str()),
+            Some("old-archived")
+        );
+    }
+
+    #[test]
+    fn machine_scheduling_delta_keeps_draining_synced_with_pause_and_resume() {
+        let mut snap = CockpitSnapshot {
+            machines: vec![MachineRow {
+                name: "aspen3".to_owned(),
+                health: "available".to_owned(),
+                draining: false,
+                pause_reason: None,
+                ..MachineRow::default()
+            }],
+            head_rv: 10,
+            ..CockpitSnapshot::default()
+        };
+        let pause_batch = WatchPollBatch {
+            head_rv: 11,
+            bookmark_rv: 11,
+            events: vec![WatchEventFrame {
+                rv: 11,
+                kind: "modified".to_owned(),
+                resource: "machine_scheduling".to_owned(),
+                key: "aspen3".to_owned(),
+                payload_json: Some(
+                    r#"{"Paused":{"reason":"kernel upgrade","since_ms":1,"drain_deadline_ms":2}}"#
+                        .to_owned(),
+                ),
+            }],
+            resync_required: false,
+        };
+        let _ = apply_watch_batch(&mut snap, 10, &pause_batch, 1_000);
+        assert_eq!(
+            snap.machines
+                .first()
+                .and_then(|m| m.pause_reason.as_deref()),
+            Some("kernel upgrade")
+        );
+        assert_eq!(snap.machines.first().map(|m| m.draining), Some(true));
+
+        let resume_batch = WatchPollBatch {
+            head_rv: 12,
+            bookmark_rv: 12,
+            events: vec![WatchEventFrame {
+                rv: 12,
+                kind: "modified".to_owned(),
+                resource: "machine_scheduling".to_owned(),
+                key: "aspen3".to_owned(),
+                payload_json: Some("\"Active\"".to_owned()),
+            }],
+            resync_required: false,
+        };
+        let _ = apply_watch_batch(&mut snap, 11, &resume_batch, 2_000);
+        assert_eq!(
+            snap.machines
+                .first()
+                .and_then(|m| m.pause_reason.as_deref()),
+            None
+        );
+        assert_eq!(snap.machines.first().map(|m| m.draining), Some(false));
+    }
+
+    #[test]
+    fn claim_renew_minutes_respects_hardened_whole_machine_30m_cap() {
+        assert_eq!(
+            claim_renew_minutes_for_scope("britton-desktop system"),
+            CLAIM_WHOLE_MACHINE_RENEW_MINUTES
+        );
+        assert_eq!(
+            claim_renew_minutes_for_scope("aspen3 SYSTEM"),
+            CLAIM_WHOLE_MACHINE_RENEW_MINUTES
+        );
+        assert_eq!(
+            claim_renew_minutes_for_scope("britton-desktop /nix/var/nix/profiles/mlx-fast"),
+            CLAIM_RENEW_MINUTES
+        );
+        assert_eq!(
+            claim_renew_minutes_for_scope("onixresearch/kiln ."),
+            CLAIM_RENEW_MINUTES
+        );
+        assert_eq!(
+            claim_renew_minutes_for_scope("onixresearch/kiln system"),
+            CLAIM_RENEW_MINUTES
+        );
+        let summary = PendingMutation::RenewClaim {
+            identity: "abc123".to_owned(),
+            fence: 4,
+            scope: "britton-desktop system".to_owned(),
+        }
+        .summary();
+        assert!(summary.contains("+30m"), "got {summary}");
     }
 }

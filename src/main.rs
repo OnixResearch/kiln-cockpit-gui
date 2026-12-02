@@ -39,31 +39,32 @@ use crate::client::{
 };
 use crate::core::{
     AutoscaleDecisionView, AutoscaleProviderKind, CLAIM_RENEW_MINUTES, COCKPIT_MODULES,
-    CairnArtifactTab, CairnChangeDetailView, CairnCreateForm, CairnPromoteForm, CairnStageFilter,
-    CairnValidationResultView, CallerPermissions, CockpitModuleConfig, CockpitSnapshot, CockpitTab,
-    ComputeScaleInput, ConflictBanner, DEFAULT_AUTOSCALE_MAX_WORKERS,
-    DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID, DEFAULT_AUTOSCALE_PRESSURE_PERMILLE,
-    DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL, DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL,
-    DeltaApplyOutcome, FetchOutcome, GaugeAnimator, HC_ALL_CONNECTION_ID, HcConnectionRegisterForm,
-    HerdrPaneMeta, LivePolicyView, MergeQueueFilter, MergeTrainEnqueueForm, PaneRow,
-    PendingMutation, ProjectEnrollForm, RemediationPreview, SAMPLE_EGGLOG_WORKFLOW,
-    SlurmCairnDagForm, SlurmSubmitForm, TARGET_FRAME_SECS, WorkAdmitForm, WorkSortMode,
-    WorkStatusFilter, abbreviate_id, active_attempt_count, active_claim_sessions,
-    apply_watch_batch, build_compute_scale_payload, build_hc_connection_register_request,
+    CairnArtifactTab, CairnChangeDetailView, CairnChangeSummaryView, CairnCreateForm,
+    CairnPromoteForm, CairnStageFilter, CairnValidationResultView, CallerPermissions,
+    CockpitModuleConfig, CockpitSnapshot, CockpitTab, ComputeScaleInput, ConflictBanner,
+    DEFAULT_AUTOSCALE_MAX_WORKERS, DEFAULT_AUTOSCALE_MIN_WORKERS, DEFAULT_AUTOSCALE_POOL_ID,
+    DEFAULT_AUTOSCALE_PRESSURE_PERMILLE, DEFAULT_FORCE_CLEAR_REASON, DEFAULT_LOCAL_URL,
+    DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DeltaApplyOutcome, FetchOutcome, GaugeAnimator,
+    HC_ALL_CONNECTION_ID, HcConnectionRegisterForm, HerdrPaneMeta, LivePolicyView,
+    MergeQueueFilter, MergeTrainEnqueueForm, PaneRow, PendingMutation, ProjectEnrollForm,
+    RemediationPreview, SAMPLE_EGGLOG_WORKFLOW, SlurmCairnDagForm, SlurmSubmitForm,
+    TARGET_FRAME_SECS, WindowKeyOrText, WorkAdmitForm, WorkSortMode, WorkStatusFilter,
+    abbreviate_id, active_attempt_count, active_claim_sessions, apply_watch_batch,
+    build_compute_scale_payload, build_hc_connection_register_request,
     build_hc_connection_remove_request, build_presence_heartbeat_request,
     build_projects_sync_cairns_request, build_renew_session_request,
     build_slurm_cairn_dag_launch_request, build_slurm_submit_request, check_freshness,
     compute_provider_wire_str, default_compute_scale_provider, effective_hc_connections,
     find_hc_connection_profile, format_endpoint_label, format_hc_connection_header_badge,
     format_merge_queue_sidebar_badge, format_plain_snapshot, format_projects_sync_cairns_notice,
-    format_slurm_cairn_dag_launch_notice, format_whoami_badge, module_spec,
-    normalize_attempt_prompt, normalize_force_clear_reason, normalize_merge_train_dequeue_reason,
-    pane_meta_key, parse_cli_args, project_merge_queue_rows, resolve_active_hc_connection,
-    resolve_actor_label, resolve_launch_modules, resolve_module_config_path,
-    should_auto_renew_pane_control, slurm_cairn_dag_candidate_repos, slurm_mutation_allowed,
-    summarize_cairn_stages, tab_label, validate_cairn_create_form, validate_cairn_promote_inputs,
-    validate_merge_train_enqueue_form, validate_project_enroll_form, validate_work_admit_form,
-    verify_egglog_offline,
+    format_slurm_cairn_dag_launch_notice, format_whoami_badge, map_vt_bytes_to_window_op,
+    merge_active_and_archived_cairn_changes, module_spec, normalize_attempt_prompt,
+    normalize_force_clear_reason, normalize_merge_train_dequeue_reason, pane_meta_key,
+    parse_cli_args, project_merge_queue_rows, resolve_active_hc_connection, resolve_actor_label,
+    resolve_launch_modules, resolve_module_config_path, should_auto_renew_pane_control,
+    slurm_cairn_dag_candidate_repos, slurm_mutation_allowed, summarize_cairn_stages, tab_label,
+    validate_cairn_create_form, validate_cairn_promote_inputs, validate_merge_train_enqueue_form,
+    validate_project_enroll_form, validate_work_admit_form, verify_egglog_offline,
 };
 use crate::graph_editor::{
     CairnProjectSummary, EdgeId, EditorDomain, EditorNodeKind, ExportFormat, GraphEditorState,
@@ -262,6 +263,9 @@ pub(crate) struct CockpitApp {
     pub(crate) project_enroll_form: ProjectEnrollForm,
     pub(crate) project_slug_edited: bool,
     pub(crate) cairn_stage_filter: CairnStageFilter,
+    pub(crate) cairn_archived_loaded: bool,
+    pub(crate) cairn_archived_loading: bool,
+    pub(crate) cairn_archived_changes: Vec<CairnChangeSummaryView>,
     pub(crate) cairn_repo_filter: Option<String>,
     pub(crate) cairn_show_all: bool,
     pub(crate) cairn_show_create_form: bool,
@@ -403,6 +407,7 @@ pub(crate) enum Message {
     ToggleProjectEnrollMode,
     SubmitProjectEnroll,
     SetCairnStageFilter(CairnStageFilter),
+    CairnArchivedLoaded(u64, Result<Vec<CairnChangeSummaryView>, String>),
     ToggleCairnRepoFilter(Option<String>),
     ToggleCairnShowAll,
     OpenWorkInCairn(String, String),
@@ -568,6 +573,9 @@ impl CockpitApp {
             project_enroll_form: ProjectEnrollForm::default(),
             project_slug_edited: false,
             cairn_stage_filter: CairnStageFilter::All,
+            cairn_archived_loaded: false,
+            cairn_archived_loading: false,
+            cairn_archived_changes: Vec::new(),
             cairn_repo_filter: None,
             cairn_show_all: false,
             cairn_show_create_form: false,
@@ -616,6 +624,41 @@ impl CockpitApp {
         self.rio_focused = false;
         self.pane_capture_inflight = false;
         self.capture_in_flight = None;
+    }
+
+    fn apply_loaded_snapshot(&mut self, mut snap: CockpitSnapshot) {
+        if self.cairn_archived_loaded && !self.cairn_archived_changes.is_empty() {
+            snap.cairn_changes = merge_active_and_archived_cairn_changes(
+                snap.cairn_changes,
+                &self.cairn_archived_changes,
+            );
+        }
+        self.last_watch_rv = snap.head_rv;
+        self.gauges.set_targets(&snap.machines);
+        self.snapshot = snap;
+    }
+
+    fn trigger_cairn_archived_fetch(&mut self) -> Task<Message> {
+        if self.cairn_archived_loading {
+            return Task::none();
+        }
+        self.cairn_archived_loading = true;
+        let url = self.url.clone();
+        let ep_gen = self.endpoint_gen;
+        off_thread_task(
+            move || client::fetch_archived_cairn_changes(&url),
+            move |res| Message::CairnArchivedLoaded(ep_gen, res),
+        )
+    }
+
+    fn invalidate_cairn_archived_cache(&mut self) -> Task<Message> {
+        self.cairn_archived_loaded = false;
+        self.cairn_archived_changes.clear();
+        if self.cairn_stage_filter == CairnStageFilter::Archived {
+            self.trigger_cairn_archived_fetch()
+        } else {
+            Task::none()
+        }
     }
 
     pub(crate) fn current_expected_rv(&self) -> Option<u64> {
@@ -828,6 +871,8 @@ impl CockpitApp {
             Message::RefreshNow => {
                 let mut tasks = Vec::new();
                 let ep_gen = self.endpoint_gen;
+                let archived_task = self.invalidate_cairn_archived_cache();
+                tasks.push(archived_task);
                 if !self.loading {
                     self.loading = true;
                     let url = self.url.clone();
@@ -852,9 +897,7 @@ impl CockpitApp {
                     return Task::none();
                 }
                 self.loading = false;
-                self.last_watch_rv = snap.head_rv;
-                self.gauges.set_targets(&snap.machines);
-                self.snapshot = *snap;
+                self.apply_loaded_snapshot(*snap);
                 self.reconcile_active_hc_connection()
             }
             Message::SnapshotChecked(ep_gen, outcome) => {
@@ -864,9 +907,7 @@ impl CockpitApp {
                 self.loading = false;
                 match outcome {
                     FetchOutcome::Modified(snap) => {
-                        self.last_watch_rv = snap.head_rv;
-                        self.gauges.set_targets(&snap.machines);
-                        self.snapshot = *snap;
+                        self.apply_loaded_snapshot(*snap);
                         self.reconcile_active_hc_connection()
                     }
                     FetchOutcome::NotModified => {
@@ -917,9 +958,7 @@ impl CockpitApp {
                     }
                     WatchStepOutcome::Resynced { reason, snapshot } => {
                         self.loading = false;
-                        self.last_watch_rv = snapshot.head_rv;
-                        self.gauges.set_targets(&snapshot.machines);
-                        self.snapshot = *snapshot;
+                        self.apply_loaded_snapshot(*snapshot);
                         if self.pending.is_none()
                             && self.snapshot.error.is_none()
                             && reason.contains("410")
@@ -974,8 +1013,11 @@ impl CockpitApp {
                         }
                         Task::batch(tasks)
                     }
-                    Err(_) => {
+                    Err(err) => {
                         self.sse_live = false;
+                        if err.contains("TLS certificate") && self.snapshot.error.is_none() {
+                            self.notice = Some(err);
+                        }
                         Task::none()
                     }
                 }
@@ -988,6 +1030,9 @@ impl CockpitApp {
                     if self.pending.is_some() {
                         self.pending = None;
                         self.notice = Some("Cancelled.".to_owned());
+                    } else if self.mq_eject_confirm_open {
+                        self.mq_eject_confirm_open = false;
+                        self.mq_eject_reason.clear();
                     } else if self.modules_drawer_open {
                         self.modules_drawer_open = false;
                     } else if self.tab == CockpitTab::Editor
@@ -1026,11 +1071,15 @@ impl CockpitApp {
                         {
                             return text_input::focus(filter_input_id());
                         }
-                        "z" if self.tab == CockpitTab::Editor => {
-                            let _ = self.graph_editor.undo();
+                        "z" | "Z" if self.tab == CockpitTab::Editor => {
+                            if modifiers.shift() || ch.as_str() == "Z" {
+                                let _ = self.graph_editor.redo();
+                            } else {
+                                let _ = self.graph_editor.undo();
+                            }
                             return Task::none();
                         }
-                        "Z" | "y" | "Y" if self.tab == CockpitTab::Editor => {
+                        "y" | "Y" if self.tab == CockpitTab::Editor => {
                             let _ = self.graph_editor.redo();
                             return Task::none();
                         }
@@ -1134,6 +1183,9 @@ impl CockpitApp {
                 self.cairn_detail = None;
                 self.cairn_detail_loading = false;
                 self.cairn_validation = None;
+                self.cairn_archived_loaded = false;
+                self.cairn_archived_loading = false;
+                self.cairn_archived_changes.clear();
                 self.cairn_sync_inflight = false;
                 self.slurm_cairn_dag_inflight = false;
                 self.slurm_cairn_dag_form.last_wave = None;
@@ -1184,10 +1236,13 @@ impl CockpitApp {
                 let url = self.url.clone();
                 let conn = self.active_hc_connection.clone();
                 self.loading = true;
-                let mut tasks = vec![off_thread_task(
-                    move || Box::new(client::fetch_snapshot_for_connection(&url, &conn)),
-                    move |snap| Message::SnapshotLoaded(ep_gen, snap),
-                )];
+                let mut tasks = vec![
+                    self.invalidate_cairn_archived_cache(),
+                    off_thread_task(
+                        move || Box::new(client::fetch_snapshot_for_connection(&url, &conn)),
+                        move |snap| Message::SnapshotLoaded(ep_gen, snap),
+                    ),
+                ];
                 if let Some((repo, change_id, archived)) = &self.cairn_inspected {
                     let detail_url = self.url.clone();
                     let detail_repo = repo.clone();
@@ -1323,10 +1378,12 @@ impl CockpitApp {
                             self.active_hc_connection = HC_ALL_CONNECTION_ID.to_owned();
                             self.detach_rio_session();
                         }
-                        if outcome.message.starts_with("Archived Cairn change")
-                            && let Some((_, _, archived)) = &mut self.cairn_inspected
-                        {
-                            *archived = true;
+                        let mut invalidated_archived = false;
+                        if outcome.message.starts_with("Archived Cairn change") {
+                            invalidated_archived = true;
+                            if let Some((_, _, archived)) = &mut self.cairn_inspected {
+                                *archived = true;
+                            }
                         }
                         if outcome.message.starts_with("Enqueued PR #") {
                             self.mq_show_enqueue_form = false;
@@ -1346,6 +1403,9 @@ impl CockpitApp {
                             move || Box::new(client::fetch_snapshot_for_connection(&url, &conn)),
                             move |snap| Message::SnapshotLoaded(ep_gen, snap),
                         )];
+                        if invalidated_archived {
+                            tasks.push(self.invalidate_cairn_archived_cache());
+                        }
                         if let Some((repo, change_id, archived)) = &self.cairn_inspected {
                             let detail_url = self.url.clone();
                             let detail_repo = repo.clone();
@@ -1908,69 +1968,35 @@ impl CockpitApp {
                         }
                         return Task::none();
                     }
-                    // HTTP snapshot fallback interactive key forwarding.
+                    // CoordinatorStream / HTTP snapshot fallback interactive key forwarding.
                     let url = self.url.clone();
                     let ep_gen = self.endpoint_gen;
                     let machine = session.machine.clone();
                     let pane_id = session.pane_id.clone();
                     let conn = session.connection_id.clone();
-                    if bytes == b"\x03" {
-                        let mutation = PendingMutation::InterruptWindow { machine, pane_id };
-                        return off_thread_task(
-                            move || {
-                                client::execute_mutation_for_connection(&url, &mutation, &conn)
-                                    .map(|o| o.message)
-                            },
-                            move |res| Message::RioWindowOpFinished(ep_gen, res),
-                        );
-                    }
-                    let key_name = match bytes.as_slice() {
-                        b"\r" | b"\n" => Some("Enter".to_owned()),
-                        b"\x7f" | b"\x08" => Some("BSpace".to_owned()),
-                        b"\t" => Some("Tab".to_owned()),
-                        b"\x1b" => Some("Escape".to_owned()),
-                        b"\x1b[A" => Some("Up".to_owned()),
-                        b"\x1b[B" => Some("Down".to_owned()),
-                        b"\x1b[C" => Some("Right".to_owned()),
-                        b"\x1b[D" => Some("Left".to_owned()),
-                        b"\x1b[H" => Some("Home".to_owned()),
-                        b"\x1b[F" => Some("End".to_owned()),
-                        b"\x1b[5~" => Some("PPage".to_owned()),
-                        b"\x1b[6~" => Some("NPage".to_owned()),
-                        _ => None,
+                    let mutation = match map_vt_bytes_to_window_op(&bytes) {
+                        Some(WindowKeyOrText::Interrupt) => {
+                            PendingMutation::InterruptWindow { machine, pane_id }
+                        }
+                        Some(WindowKeyOrText::Keys(keys)) => PendingMutation::SendWindowKeys {
+                            machine,
+                            pane_id,
+                            keys,
+                        },
+                        Some(WindowKeyOrText::SendText(text)) => PendingMutation::SendWindowText {
+                            machine,
+                            pane_id,
+                            text,
+                        },
+                        None => return Task::none(),
                     };
-                    if let Some(k) = key_name {
-                        let mutation = PendingMutation::SendWindowKeys {
-                            machine,
-                            pane_id,
-                            keys: vec![k],
-                        };
-                        return off_thread_task(
-                            move || {
-                                client::execute_mutation_for_connection(&url, &mutation, &conn)
-                                    .map(|o| o.message)
-                            },
-                            move |res| Message::RioWindowOpFinished(ep_gen, res),
-                        );
-                    }
-                    if let Ok(text_str) = std::str::from_utf8(&bytes)
-                        && !text_str.is_empty()
-                        && !text_str.chars().any(char::is_control)
-                    {
-                        let mutation = PendingMutation::SendWindowText {
-                            machine,
-                            pane_id,
-                            text: text_str.to_owned(),
-                        };
-                        return off_thread_task(
-                            move || {
-                                client::execute_mutation_for_connection(&url, &mutation, &conn)
-                                    .map(|o| o.message)
-                            },
-                            move |res| Message::RioWindowOpFinished(ep_gen, res),
-                        );
-                    }
-                    Task::none()
+                    off_thread_task(
+                        move || {
+                            client::execute_mutation_for_connection(&url, &mutation, &conn)
+                                .map(|o| o.message)
+                        },
+                        move |res| Message::RioWindowOpFinished(ep_gen, res),
+                    )
                 }
             },
             Message::ToggleRioMode => {
@@ -2374,6 +2400,35 @@ impl CockpitApp {
             Message::SetCairnStageFilter(stage) => {
                 self.cairn_stage_filter = stage;
                 self.cairn_show_all = false;
+                if stage == CairnStageFilter::Archived
+                    && !self.cairn_archived_loaded
+                    && !self.cairn_archived_loading
+                {
+                    return self.trigger_cairn_archived_fetch();
+                }
+                Task::none()
+            }
+            Message::CairnArchivedLoaded(ep_gen, res) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                self.cairn_archived_loading = false;
+                match res {
+                    Ok(archived) => {
+                        let count = archived.len();
+                        self.cairn_archived_changes = archived;
+                        self.cairn_archived_loaded = true;
+                        let current = std::mem::take(&mut self.snapshot.cairn_changes);
+                        self.snapshot.cairn_changes = merge_active_and_archived_cairn_changes(
+                            current,
+                            &self.cairn_archived_changes,
+                        );
+                        self.notice = Some(format!("Loaded {count} archived Cairn change(s)."));
+                    }
+                    Err(err) => {
+                        self.notice = Some(format!("Failed to load archived Cairn changes: {err}"));
+                    }
+                }
                 Task::none()
             }
             Message::ToggleCairnRepoFilter(repo) => {
@@ -2632,9 +2687,11 @@ impl CockpitApp {
                         if let Some(val) = outcome.cairn_validation {
                             self.cairn_validation = Some(val);
                         }
+                        self.loading = true;
                         let url = self.url.clone();
+                        let conn = self.active_hc_connection.clone();
                         off_thread_task(
-                            move || Box::new(client::fetch_snapshot(&url)),
+                            move || Box::new(client::fetch_snapshot_for_connection(&url, &conn)),
                             move |snap| Message::SnapshotLoaded(ep_gen, snap),
                         )
                     }
@@ -2725,10 +2782,15 @@ impl CockpitApp {
                         self.loading = true;
                         let url = self.url.clone();
                         let conn = self.active_hc_connection.clone();
-                        let mut tasks = vec![off_thread_task(
-                            move || Box::new(client::fetch_snapshot_for_connection(&url, &conn)),
-                            move |snap| Message::SnapshotLoaded(ep_gen, snap),
-                        )];
+                        let mut tasks = vec![
+                            self.invalidate_cairn_archived_cache(),
+                            off_thread_task(
+                                move || {
+                                    Box::new(client::fetch_snapshot_for_connection(&url, &conn))
+                                },
+                                move |snap| Message::SnapshotLoaded(ep_gen, snap),
+                            ),
+                        ];
                         if self.work_mine_only {
                             let work_url = self.url.clone();
                             tasks.push(off_thread_task(
@@ -3030,11 +3092,21 @@ impl CockpitApp {
             Message::EditorSelectedTimeoutChanged(raw) => {
                 if let Some(nid) = self.graph_editor.selected_node()
                     && let Some(meta) = self.graph_editor.meta(nid).cloned()
-                    && let Ok(ms) = raw.trim().parse::<u64>()
                 {
-                    let _ =
-                        self.graph_editor
-                            .update_node_metadata(nid, meta.slug, meta.profile, ms);
+                    let trimmed = raw.trim();
+                    let parsed = if trimmed.is_empty() {
+                        Some(0u64)
+                    } else {
+                        trimmed.parse::<u64>().ok()
+                    };
+                    if let Some(ms) = parsed {
+                        let _ = self.graph_editor.update_node_metadata(
+                            nid,
+                            meta.slug,
+                            meta.profile,
+                            ms,
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -3049,7 +3121,8 @@ impl CockpitApp {
                 Task::none()
             }
             Message::EditorSetExportFormat(fmt) => {
-                self.graph_editor.export_format = fmt;
+                self.graph_editor.export_format =
+                    fmt.normalize_for_domain(self.graph_editor.domain);
                 Task::none()
             }
             Message::EditorCopyExport => {

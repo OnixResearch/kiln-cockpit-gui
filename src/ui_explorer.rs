@@ -3530,7 +3530,7 @@ fn capture_live_audit_screenshots() -> Result<(), String> {
                 )?;
             }
 
-            // 3. Work + Inspector open (pick the first sorted work item so it's visibly expanded!)
+            // 3. Work + Inspector open (prefer a visibly deferred work item if present, else first)
             {
                 let mut app = make_live_app(CockpitTab::Work, dark);
                 let sorted_work = crate::core::filter_and_sort_work_scoped(
@@ -3542,7 +3542,18 @@ fn capture_live_audit_screenshots() -> Result<(), String> {
                     app.work_sort_mode,
                     None,
                 );
-                if let Some(first_work) = sorted_work.first() {
+                let picked = sorted_work
+                    .iter()
+                    .find(|w| {
+                        app.snapshot
+                            .work_meta
+                            .get(&work_meta_key(&w.repository, &w.title))
+                            .and_then(|m| m.deferral_reason.as_deref())
+                            .is_some()
+                    })
+                    .or_else(|| sorted_work.first());
+                if let Some(first_work) = picked {
+                    app.filter = first_work.title.clone();
                     app.work_inspected_key =
                         Some(work_meta_key(&first_work.repository, &first_work.title));
                 }
@@ -3610,5 +3621,257 @@ fn capture_live_audit_screenshots() -> Result<(), String> {
     if !live_violations.is_empty() {
         return Err(format_violations_report(&live_violations));
     }
+    Ok(())
+}
+
+#[test]
+fn flow_row_click_hit_testing_fires_messages_for_wrapped_buttons_on_lines_2_and_3()
+-> Result<(), String> {
+    use iced::advanced::Clipboard;
+    use iced::advanced::Shell;
+    use iced::advanced::clipboard::Kind as ClipboardKind;
+    use iced::event::Event;
+
+    struct NullClipboard;
+    impl Clipboard for NullClipboard {
+        fn read(&self, _kind: ClipboardKind) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _kind: ClipboardKind, _contents: String) {}
+    }
+
+    // Build 12 buttons inside a 260px-wide FlowRow so they wrap cleanly across 3+ lines.
+    let items: Vec<Element<'_, usize>> = (0..12usize)
+        .map(|idx| {
+            button(
+                text(format!("CHIP-{idx:02}"))
+                    .size(11)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([5, 10])
+            .on_press(idx)
+            .into()
+        })
+        .collect();
+
+    let mut flow: Element<'_, usize> = crate::views::wrap_row(items)
+        .spacing(6.0)
+        .line_spacing(6.0)
+        .into();
+    let renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let mut tree = Tree::new(&flow);
+    let vp = Size::new(260.0, 400.0);
+    let node = flow
+        .as_widget()
+        .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, vp));
+    let layout = Layout::new(&node);
+    let child_bounds: Vec<Rectangle> = layout.children().map(|c| c.bounds()).collect();
+    if child_bounds.len() != 12 {
+        return Err(format!(
+            "expected 12 FlowRow children, got {}",
+            child_bounds.len()
+        ));
+    }
+
+    // Group children by distinct wrapped line Y coordinate.
+    let mut line_ys: Vec<f32> = Vec::new();
+    for b in &child_bounds {
+        if !line_ys.iter().any(|&y| (y - b.y).abs() < 1.0) {
+            line_ys.push(b.y);
+        }
+    }
+    if line_ys.len() < 3 {
+        return Err(format!(
+            "expected FlowRow to wrap across >= 3 lines at 260px, got {} lines ({line_ys:?})",
+            line_ys.len()
+        ));
+    }
+
+    let line2_idx = child_bounds
+        .iter()
+        .position(|b| (b.y - line_ys.get(1).copied().unwrap_or(0.0)).abs() < 1.0)
+        .ok_or_else(|| "missing line 2 child".to_owned())?;
+    let line3_idx = child_bounds
+        .iter()
+        .position(|b| (b.y - line_ys.get(2).copied().unwrap_or(0.0)).abs() < 1.0)
+        .ok_or_else(|| "missing line 3 child".to_owned())?;
+
+    let viewport_rect = Rectangle::new(Point::ORIGIN, vp);
+    let mut clipboard = NullClipboard;
+
+    for target_idx in [line2_idx, line3_idx] {
+        let Some(rect) = child_bounds.get(target_idx).copied() else {
+            return Err("missing target rect".to_owned());
+        };
+        let click_pt = Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+        let cursor = mouse::Cursor::Available(click_pt);
+        let mut published: Vec<usize> = Vec::new();
+        let mut shell = Shell::new(&mut published);
+
+        let _ = flow.as_widget_mut().on_event(
+            &mut tree,
+            Event::Mouse(mouse::Event::CursorMoved { position: click_pt }),
+            layout,
+            cursor,
+            &renderer,
+            &mut clipboard,
+            &mut shell,
+            &viewport_rect,
+        );
+        let _ = flow.as_widget_mut().on_event(
+            &mut tree,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            layout,
+            cursor,
+            &renderer,
+            &mut clipboard,
+            &mut shell,
+            &viewport_rect,
+        );
+        let _ = flow.as_widget_mut().on_event(
+            &mut tree,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            layout,
+            cursor,
+            &renderer,
+            &mut clipboard,
+            &mut shell,
+            &viewport_rect,
+        );
+        if published != vec![target_idx] {
+            return Err(format!(
+                "clicking FlowRow child #{target_idx} at {click_pt:?} (bounds={rect:?}) published {published:?}, expected [{target_idx}]"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn round3_runtime_invariants_cairn_lazy_archive_machines_drift_slots_and_editor_contrast()
+-> Result<(), String> {
+    // 1. Cairn lazy archived loading caches across active-only snapshots and clears on endpoint switch.
+    let mut app = build_populated_app(CockpitTab::Cairn)?;
+    app.snapshot.cairn_changes.retain(|c| !c.archived);
+    assert!(!app.cairn_archived_loaded);
+    assert!(!app.cairn_archived_loading);
+
+    let _ = app.update(Message::SetCairnStageFilter(CairnStageFilter::Archived));
+    assert!(app.cairn_archived_loading);
+
+    let archived_item = CairnChangeSummaryView {
+        repository: "onixresearch/kiln".to_owned(),
+        change_id: "archived-change-01".to_owned(),
+        stage: "archived".to_owned(),
+        archived: true,
+        ..CairnChangeSummaryView::default()
+    };
+    let _ = app.update(Message::CairnArchivedLoaded(
+        app.endpoint_gen,
+        Ok(vec![archived_item.clone()]),
+    ));
+    assert!(app.cairn_archived_loaded);
+    assert!(!app.cairn_archived_loading);
+    assert!(
+        app.snapshot
+            .cairn_changes
+            .iter()
+            .any(|c| c.change_id == "archived-change-01" && c.archived)
+    );
+
+    // Subsequent active-only snapshot preserves cached archived items!
+    let mut active_only_snap = app.snapshot.clone();
+    active_only_snap.cairn_changes.retain(|c| !c.archived);
+    let _ = app.update(Message::SnapshotLoaded(
+        app.endpoint_gen,
+        Box::new(active_only_snap),
+    ));
+    assert!(
+        app.snapshot
+            .cairn_changes
+            .iter()
+            .any(|c| c.change_id == "archived-change-01" && c.archived)
+    );
+
+    // Endpoint switch clears archived cache cleanly.
+    let _ = app.update(Message::SwitchEndpoint("https://kiln.blr.dev".to_owned()));
+    assert!(!app.cairn_archived_loaded);
+    assert!(app.cairn_archived_changes.is_empty());
+
+    // 2. Machines view: bare "UNKNOWN" drift badge is replaced by "DRIFT: UNKNOWN",
+    //    and unavailable 0/0 host disables slot adjustments.
+    let mut mach_app = build_populated_app(CockpitTab::Machines)?;
+    mach_app.snapshot.machines = vec![MachineRow {
+        name: "aspen1".to_owned(),
+        health: "unavailable".to_owned(),
+        draining: false,
+        free_slots: 0,
+        cap_slots: 0,
+        drift_state: Some("unknown".to_owned()),
+        drift_detail: Some("missing machine spec".to_owned()),
+        ..MachineRow::default()
+    }];
+    let vp = Size::new(1100.0, 760.0);
+    let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let theme = mach_app.theme();
+    let element = mach_app.view();
+    let mut tree = Tree::new(&element);
+    let node = element
+        .as_widget()
+        .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, vp));
+    let layout = Layout::new(&node);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        layout,
+        mouse::Cursor::Unavailable,
+        &Rectangle::new(Point::ORIGIN, vp),
+    );
+    let texts = extract_drawn_texts(&mut renderer);
+    assert!(
+        texts.iter().any(|t| t.content.trim() == "DRIFT: UNKNOWN"),
+        "expected DRIFT: UNKNOWN badge"
+    );
+    assert!(
+        !texts.iter().any(|t| t.content.trim() == "UNKNOWN"),
+        "bare UNKNOWN badge must not appear"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.content.contains("SLOTS 0/0 (UNCONFIGURED)")),
+        "expected unconfigured slot indicator for unavailable 0/0 host"
+    );
+
+    // 3. Editor dark & paper canvas badge contrast meets WCAG AA (>= 4.5:1) for every accent!
+    for dark in [false, true] {
+        let p = crate::theme::KilnPalette::for_mode(dark);
+        let accents = [
+            p.warning,
+            p.info,
+            p.success,
+            p.primary,
+            crate::theme::BRAND_RED,
+        ];
+        for bg in accents {
+            let fg = crate::views::editor::contrasting_ink(bg);
+            let ratio = contrast_ratio(fg, bg);
+            if ratio < 4.5 {
+                return Err(format!(
+                    "editor badge contrast too low ({ratio:.2}:1) in dark={dark} for bg={bg:?} fg={fg:?}"
+                ));
+            }
+        }
+    }
+
+    // 4. Editor timeout clearing sets timeout_ms = 0 instead of sticking on old value.
+    let mut ed_app = build_populated_app(CockpitTab::Editor)?;
+    let _ = ed_app.update(Message::EditorSelectedTimeoutChanged(String::new()));
+    if let Some(nid) = ed_app.graph_editor.selected_node() {
+        assert_eq!(ed_app.graph_editor.meta(nid).map(|m| m.timeout_ms), Some(0));
+    }
+
     Ok(())
 }

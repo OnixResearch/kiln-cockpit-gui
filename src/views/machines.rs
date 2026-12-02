@@ -30,6 +30,7 @@ impl CockpitApp {
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
         ];
 
+        let perms = self.caller_permissions();
         let mut count = 0usize;
         for m in &self.snapshot.machines {
             if !machine_matches_filter(m, &self.filter) {
@@ -40,7 +41,10 @@ impl CockpitApp {
             }
             count += 1;
 
-            let (state_label, tone) = if m.draining {
+            let is_paused = m.pause_reason.is_some();
+            let (state_label, tone) = if is_paused {
+                ("PAUSED", SignalTone::Warning)
+            } else if m.draining {
                 ("DRAINING", SignalTone::Warning)
             } else if m.overloaded {
                 ("OVERLOADED", SignalTone::Danger)
@@ -50,7 +54,6 @@ impl CockpitApp {
                 ("UNAVAILABLE", SignalTone::Danger)
             };
 
-            let is_paused = m.pause_reason.is_some();
             let mut identity_items: Vec<Element<'_, Message>> = vec![
                 text(&m.name)
                     .font(FONT_MONO_BOLD)
@@ -66,11 +69,15 @@ impl CockpitApp {
                     "in_sync" => ("IN_SYNC".to_owned(), SignalTone::Success),
                     "drifted" => ("DRIFTED".to_owned(), SignalTone::Warning),
                     "degraded" => ("DEGRADED".to_owned(), SignalTone::Danger),
-                    other => (other.to_uppercase(), SignalTone::Queued),
+                    "unknown" => ("DRIFT: UNKNOWN".to_owned(), SignalTone::Queued),
+                    other => (
+                        format!("DRIFT: {}", other.to_uppercase()),
+                        SignalTone::Queued,
+                    ),
                 };
                 identity_items.push(signal_badge(p, drift_tone, drift_label));
             }
-            if is_paused {
+            if is_paused && m.draining {
                 identity_items.push(signal_badge(p, SignalTone::Warning, "[PAUSED]".to_owned()));
             }
 
@@ -82,8 +89,12 @@ impl CockpitApp {
             let effective_cap = live_slot_override
                 .unwrap_or_else(|| u32::try_from(m.cap_slots).unwrap_or(MAX_MACHINE_SLOT_CAP))
                 .min(MAX_MACHINE_SLOT_CAP);
-            let can_dec = effective_cap > 0;
-            let can_inc = effective_cap < MAX_MACHINE_SLOT_CAP;
+            let slots_configurable = m.health.eq_ignore_ascii_case("available")
+                || m.cap_slots > 0
+                || live_slot_override.is_some();
+            let can_dec = perms.is_admin && slots_configurable && effective_cap > 0;
+            let can_inc =
+                perms.is_admin && slots_configurable && effective_cap < MAX_MACHINE_SLOT_CAP;
             let dec_slots = effective_cap.saturating_sub(1);
             let inc_slots = effective_cap.saturating_add(1).min(MAX_MACHINE_SLOT_CAP);
 
@@ -97,13 +108,13 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, is_paused))
                 .padding([5, 11])
-                .on_press(Message::RequestMutation(
-                    PendingMutation::PauseMachine {
+                .on_press_maybe(perms.is_admin.then(|| {
+                    Message::RequestMutation(PendingMutation::PauseMachine {
                         machine: m.name.clone(),
                         pause: !is_paused,
                         reason: "kiln-cockpit-gui operator pause".to_owned(),
-                    }
-                )),
+                    })
+                })),
                 button(
                     text(if m.draining { "UNDRAIN" } else { "DRAIN" })
                         .font(FONT_MONO_BOLD)
@@ -112,19 +123,24 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, m.draining))
                 .padding([5, 11])
-                .on_press(Message::RequestMutation(
-                    PendingMutation::DrainMachine {
+                .on_press_maybe(perms.is_admin.then(|| {
+                    Message::RequestMutation(PendingMutation::DrainMachine {
                         machine: m.name.clone(),
                         draining: !m.draining,
-                    }
-                )),
+                    })
+                })),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
+            let slots_text = if slots_configurable {
+                format!("SLOTS {}/{}", m.free_slots, m.cap_slots)
+            } else {
+                "SLOTS 0/0 (UNCONFIGURED)".to_owned()
+            };
             let mut meta_row = row![
-                text(format!("SLOTS {}/{}", m.free_slots, m.cap_slots))
+                text(slots_text)
                     .font(FONT_MONO)
                     .size(11)
                     .color(p.muted_foreground),
@@ -212,8 +228,13 @@ impl CockpitApp {
             }
 
             if let Some(reason) = &m.pause_reason {
+                let display_reason = if reason.trim().is_empty() {
+                    "(operator pause)"
+                } else {
+                    reason.as_str()
+                };
                 item = item.push(
-                    text(format!("PAUSE REASON: {reason}"))
+                    text(format!("PAUSE REASON: {display_reason}"))
                         .font(FONT_MONO)
                         .size(11)
                         .color(p.warning),

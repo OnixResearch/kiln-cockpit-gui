@@ -39,7 +39,7 @@ const DEFAULT_FIT_HEIGHT: f32 = 520.0;
 /// Ephemeral pointer interaction state owned by the `iced` canvas widget.
 #[derive(Default)]
 pub struct EditorCanvasState {
-    dragging_node: Option<(NodeId, f32, f32)>,
+    dragging_node: Option<(NodeId, f32, f32, i32, i32, bool)>,
     panning_from: Option<Point>,
     cursor_world: Option<(f32, f32)>,
     hovered_port: Option<PortId>,
@@ -97,11 +97,18 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
 
                 if let Some(nid) = self.editor.hit_test_node(wx, wy) {
                     if let Some(node) = self.editor.graph().node(nid) {
-                        state.dragging_node = Some((nid, wx - node.x as f32, wy - node.y as f32));
+                        state.dragging_node = Some((
+                            nid,
+                            wx - node.x as f32,
+                            wy - node.y as f32,
+                            node.x,
+                            node.y,
+                            false,
+                        ));
                     }
                     return (
                         canvas::event::Status::Captured,
-                        Some(Message::EditorBeginDragNode(nid)),
+                        Some(Message::EditorSelectNode(nid)),
                     );
                 }
 
@@ -137,12 +144,26 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                 let (wx, wy) = self.editor.screen_to_world(pos.x, pos.y);
                 state.cursor_world = Some((wx, wy));
 
-                if let Some((nid, ox, oy)) = state.dragging_node {
-                    let nx = (wx - ox).round() as i32;
-                    let ny = (wy - oy).round() as i32;
+                if let Some((nid, ox, oy, start_x, start_y, checkpointed)) =
+                    state.dragging_node.as_mut()
+                {
+                    let nx = (wx - *ox).round() as i32;
+                    let ny = (wy - *oy).round() as i32;
+                    if !*checkpointed {
+                        if nx == *start_x && ny == *start_y {
+                            return (canvas::event::Status::Captured, None);
+                        }
+                        *checkpointed = true;
+                        let target = *nid;
+                        return (
+                            canvas::event::Status::Captured,
+                            Some(Message::EditorBeginDragNode(target)),
+                        );
+                    }
+                    let target = *nid;
                     return (
                         canvas::event::Status::Captured,
-                        Some(Message::EditorDragNode(nid, nx, ny)),
+                        Some(Message::EditorDragNode(target, nx, ny)),
                     );
                 }
 
@@ -304,13 +325,18 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                 p.shadow_color,
             );
 
-            // Card surface.
-            frame.fill_rectangle(Point::new(x, y), Size::new(w, h), p.secondary);
+            // Card surface & header bar with high-contrast dark/paper separation.
+            let card_bg = if p.dark {
+                theme::hex(0x16181D)
+            } else {
+                p.secondary
+            };
+            frame.fill_rectangle(Point::new(x, y), Size::new(w, h), card_bg);
 
             // Header bar with kind badge accent strip.
             let kind_accent = meta.map_or(p.primary, |m| kind_accent_color(m.kind, p));
             let header_bg = if p.dark {
-                theme::hex(0x191B1F)
+                theme::hex(0x20232B)
             } else {
                 p.muted
             };
@@ -341,13 +367,19 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                     .with_width(border_w),
             );
 
+            let card_muted_fg = if p.dark {
+                theme::hex(0xC2C8D4)
+            } else {
+                p.muted_foreground
+            };
+
             // Badge & Title text.
             if self.editor.zoom >= 0.45 {
                 let badge_text = meta.map_or("NOD", |m| m.kind.badge());
                 frame.fill_text(Text {
                     content: badge_text.to_owned(),
                     position: Point::new(x + badge_w * 0.5, y + header_h * 0.5),
-                    color: Color::WHITE,
+                    color: contrasting_ink(kind_accent),
                     size: Pixels((10.0 * self.editor.zoom).clamp(7.0, 14.0)),
                     font: FONT_MONO_BOLD,
                     horizontal_alignment: Horizontal::Center,
@@ -400,7 +432,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                         .with_color(if is_compat_target || is_port_hovered {
                             p.foreground
                         } else {
-                            p.secondary
+                            card_bg
                         })
                         .with_width(if is_compat_target { 2.0 } else { 1.2 }),
                 );
@@ -413,7 +445,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                     frame.fill_text(Text {
                         content: format!("{}:{}", port.label, short_type_tag(&port.type_tag)),
                         position: Point::new(tx, py),
-                        color: p.muted_foreground,
+                        color: card_muted_fg,
                         size: Pixels((9.5 * self.editor.zoom).clamp(7.0, 13.0)),
                         font: FONT_MONO,
                         horizontal_alignment: align,
@@ -439,7 +471,7 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
                     color: if detail_str.trim().is_empty() {
                         p.danger
                     } else {
-                        p.muted_foreground
+                        card_muted_fg
                     },
                     size: Pixels((9.0 * self.editor.zoom).clamp(7.0, 12.0)),
                     font: FONT_MONO,
@@ -626,6 +658,24 @@ fn port_type_color(type_tag: &str, p: KilnPalette) -> Color {
             }
         }
         _ => p.primary,
+    }
+}
+
+/// Pick high-contrast ink (`#0B0B0B` or `#FFFFFF`) against an arbitrary badge fill color
+/// using WCAG 2.x relative luminance so dark-mode pastel accents remain razor-sharp.
+pub(crate) fn contrasting_ink(bg: Color) -> Color {
+    let lin = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * lin(bg.r) + 0.7152 * lin(bg.g) + 0.0722 * lin(bg.b);
+    if lum > 0.179 {
+        theme::hex(0x0B0B0B)
+    } else {
+        Color::WHITE
     }
 }
 
@@ -857,13 +907,10 @@ impl CockpitApp {
             );
         }
 
-        // Export format toggles pinned right.
+        // Export format toggles pinned right (domain-scoped so format & extension always match).
+        let active_fmt = ed.export_format.normalize_for_domain(ed.domain);
         let mut export_toggles = row![].spacing(6).align_y(Alignment::Center);
-        for fmt in [
-            ExportFormat::Json,
-            ExportFormat::Nickel,
-            ExportFormat::Markdown,
-        ] {
+        for fmt in ExportFormat::for_domain(ed.domain) {
             export_toggles = export_toggles.push(
                 button(
                     text(fmt.label())
@@ -871,7 +918,7 @@ impl CockpitApp {
                         .size(10)
                         .wrapping(text::Wrapping::None),
                 )
-                .style(theme::action_button_style(p, ed.export_format == fmt))
+                .style(theme::action_button_style(p, active_fmt == fmt))
                 .padding([6, 8])
                 .on_press(Message::EditorSetExportFormat(fmt)),
             );
@@ -987,12 +1034,7 @@ impl CockpitApp {
         .height(Length::Fill)
         .style(theme::framed_panel_style(p));
 
-        let workspace_height = if self.modules_drawer_open
-            || self.pending.is_some()
-            || self.conflict_banner.is_some()
-            || self.snapshot.error.is_some()
-            || self.notice.is_some()
-        {
+        let workspace_height = if self.modules_drawer_open {
             Length::Fixed(480.0)
         } else {
             Length::Fill
@@ -1044,7 +1086,9 @@ impl CockpitApp {
             let slug_val = meta.map_or("", |m| m.slug.as_str());
             let detail_val = meta.map_or("", |m| m.detail.as_str());
             let profile_val = meta.map_or("", |m| m.profile.as_str());
-            let timeout_str = meta.map_or_else(|| "0".to_owned(), |m| m.timeout_ms.to_string());
+            let timeout_str = meta
+                .filter(|m| m.timeout_ms > 0)
+                .map_or_else(String::new, |m| m.timeout_ms.to_string());
 
             let mut props = column![
                 wrap_row(vec![

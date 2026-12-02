@@ -5,7 +5,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::client;
 use crate::core::{
-    CLAIM_RENEW_MINUTES, PendingMutation, abbreviate_id, active_claim_sessions,
+    PendingMutation, abbreviate_id, active_claim_sessions, claim_renew_minutes_for_scope,
     classify_claim_ttl_badge, matches_filter,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
@@ -126,10 +126,13 @@ impl CockpitApp {
                 .spacing(4)
                 .width(Length::Fill),
                 button(
-                    text(format!("+{CLAIM_RENEW_MINUTES}M RENEW"))
-                        .font(FONT_MONO_BOLD)
-                        .size(11)
-                        .wrapping(text::Wrapping::None),
+                    text(format!(
+                        "+{}M RENEW",
+                        claim_renew_minutes_for_scope(&c.scope)
+                    ))
+                    .font(FONT_MONO_BOLD)
+                    .size(11)
+                    .wrapping(text::Wrapping::None),
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 10])

@@ -17,30 +17,31 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::core::{
-    ApiTokenView, AutoscaleDecisionView, CLAIM_RENEW_MINUTES, CairnChangeDetailView,
-    CairnChangeSummaryView, CairnValidationResultView, CockpitSnapshot, ComputeScaleInput,
-    ConflictBanner, DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES,
-    DEFAULT_REMOTE_URL, DEFAULT_STREAM_HISTORY_LINES, EtagCache, FetchOutcome,
-    HC_ALL_CONNECTION_ID, HerdrPaneMeta, LivePolicyView, MergeTrainStatusView, PaneRow,
-    PendingMutation, PrApprovalView, ProjectRecordView, ReconcilePlanSummary, RemediationPreview,
-    WatchPollBatch, WorkItemMeta, WorkQueueSummary, WorkRow, WorkloadIdentityView, abbreviate_id,
-    api_prefix, build_admit_work_request, build_attempt_prompt_payload,
-    build_cairn_archive_request, build_cairn_artifact_request_cas, build_cairn_create_request,
-    build_cairn_depend_request, build_cairn_detail_subpath, build_cairn_promote_request,
-    build_cairn_validate_request, build_cancel_work_typed, build_compute_scale_payload,
-    build_enroll_project_request_cas, build_force_clear_request, build_machine_windows_subpath,
-    build_merge_train_dequeue_request, build_merge_train_enqueue_payload,
-    build_merge_train_flush_request, build_merge_train_pause_request,
-    build_merge_train_reorder_payload, build_merge_train_resume_request,
-    build_pane_capture_ansi_subpath_for_connection, build_pane_capture_subpath_for_connection,
-    build_pane_control_acquire_request, build_pane_control_release_request,
-    build_pane_control_subpath, build_pane_stream_subpath_for_connection,
-    build_promote_work_fleet_typed, build_remove_project_request_cas, build_renew_session_request,
+    ApiTokenView, AutoscaleDecisionView, CairnChangeDetailView, CairnChangeSummaryView,
+    CairnValidationResultView, CockpitSnapshot, ComputeScaleInput, ConflictBanner,
+    DEFAULT_ANSI_CAPTURE_LINES, DEFAULT_LOCAL_URL, DEFAULT_PANE_CAPTURE_LINES, DEFAULT_REMOTE_URL,
+    DEFAULT_STREAM_HISTORY_LINES, EtagCache, FetchOutcome, HC_ALL_CONNECTION_ID, HerdrPaneMeta,
+    LivePolicyView, MergeTrainStatusView, PaneRow, PendingMutation, PrApprovalView,
+    ProjectRecordView, ReconcilePlanSummary, RemediationPreview, WatchPollBatch, WorkItemMeta,
+    WorkQueueSummary, WorkRow, WorkloadIdentityView, abbreviate_id, api_prefix,
+    build_admit_work_request, build_attempt_prompt_payload, build_cairn_archive_request,
+    build_cairn_artifact_request_cas, build_cairn_create_request, build_cairn_depend_request,
+    build_cairn_detail_subpath, build_cairn_promote_request, build_cairn_validate_request,
+    build_cancel_work_typed, build_compute_scale_payload, build_enroll_project_request_cas,
+    build_force_clear_request, build_machine_windows_subpath, build_merge_train_dequeue_request,
+    build_merge_train_enqueue_payload, build_merge_train_flush_request,
+    build_merge_train_pause_request, build_merge_train_reorder_payload,
+    build_merge_train_resume_request, build_pane_capture_ansi_subpath_for_connection,
+    build_pane_capture_subpath_for_connection, build_pane_control_acquire_request,
+    build_pane_control_release_request, build_pane_control_subpath,
+    build_pane_stream_subpath_for_connection, build_promote_work_fleet_typed,
+    build_remove_project_request_cas, build_renew_session_request,
     build_reprioritize_work_typed_cas, build_reset_work_budget_typed, build_slurm_cancel_request,
     build_window_interrupt_request_for_connection, build_window_keys_typed_for_connection,
-    build_window_send_typed_for_connection, build_windows_list_subpath, classify_conflict_response,
-    enrich_work_meta_with_fallbacks, format_renew_claim_notice, format_renew_session_notice,
-    format_slurm_cairn_dag_launch_notice, pane_meta_key, parse_approvals_json, parse_attempts_json,
+    build_window_send_typed_for_connection, build_windows_list_subpath,
+    claim_renew_minutes_for_scope, classify_conflict_response, enrich_work_meta_with_fallbacks,
+    format_renew_claim_notice, format_renew_session_notice, format_slurm_cairn_dag_launch_notice,
+    format_transport_error_message, pane_meta_key, parse_approvals_json, parse_attempts_json,
     parse_autoscale_decision_json, parse_bulk_windows_json, parse_cairn_changes_json,
     parse_cairn_detail_json, parse_cairn_validation_json, parse_claim_meta_json, parse_claims_json,
     parse_fairness_status_json, parse_hc_connection_profile_json, parse_hc_connections_json,
@@ -200,7 +201,7 @@ pub fn resolve_default_url() -> String {
 fn fetch_json(client: &ureq::Agent, url: &str) -> Result<Value, String> {
     let resp = apply_auth(client.get(url))
         .call()
-        .map_err(|err| format!("GET {url}: {err}"))?;
+        .map_err(|err| format_transport_error_message("GET", url, &err.to_string()))?;
     resp.into_json::<Value>()
         .map_err(|err| format!("decode {url}: {err}"))
 }
@@ -237,7 +238,11 @@ fn fetch_text_conditional(
             Ok(FetchOutcome::NotModified)
         }
         Err(ureq::Error::Status(404, _)) => Err(ConditionalGetError::NotFound),
-        Err(err) => Err(ConditionalGetError::Other(format!("GET {url}: {err}"))),
+        Err(err) => Err(ConditionalGetError::Other(format_transport_error_message(
+            "GET",
+            url,
+            &err.to_string(),
+        ))),
     }
 }
 
@@ -268,7 +273,11 @@ fn fetch_json_conditional(
             Ok(FetchOutcome::NotModified)
         }
         Err(ureq::Error::Status(404, _)) => Err(ConditionalGetError::NotFound),
-        Err(err) => Err(ConditionalGetError::Other(format!("GET {url}: {err}"))),
+        Err(err) => Err(ConditionalGetError::Other(format_transport_error_message(
+            "GET",
+            url,
+            &err.to_string(),
+        ))),
     }
 }
 
@@ -302,7 +311,11 @@ fn post_json_value<T: Serialize>(
             .into_json::<Value>()
             .map_err(|err| MutationError::Message(format!("decode {url}: {err}"))),
         Err(ureq::Error::Status(code, resp)) => Err(map_post_status_error(url, code, resp)),
-        Err(err) => Err(MutationError::Message(format!("POST {url}: {err}"))),
+        Err(err) => Err(MutationError::Message(format_transport_error_message(
+            "POST",
+            url,
+            &err.to_string(),
+        ))),
     }
 }
 
@@ -322,7 +335,11 @@ fn post_json<T: Serialize>(
     {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(code, resp)) => Err(map_post_status_error(url, code, resp)),
-        Err(err) => Err(MutationError::Message(format!("POST {url}: {err}"))),
+        Err(err) => Err(MutationError::Message(format_transport_error_message(
+            "POST",
+            url,
+            &err.to_string(),
+        ))),
     }
 }
 
@@ -385,7 +402,11 @@ pub fn fetch_hc_connections(
         Err(ureq::Error::Status(404, _)) => Ok(FetchOutcome::Modified(
             synthetic_all_hc_connections_response(),
         )),
-        Err(err) => Err(format!("GET {url}: {err}")),
+        Err(err) => Err(format_transport_error_message(
+            "GET",
+            &url,
+            &err.to_string(),
+        )),
     }
 }
 
@@ -458,7 +479,11 @@ pub fn fetch_windows_for_connection(
             }
             Ok(FetchOutcome::NotModified)
         }
-        Err(err) => Err(format!("GET {url}: {err}")),
+        Err(err) => Err(format_transport_error_message(
+            "GET",
+            &url,
+            &err.to_string(),
+        )),
     }
 }
 
@@ -648,7 +673,11 @@ pub fn fetch_slurm_status(
             Ok(FetchOutcome::NotModified)
         }
         Err(ureq::Error::Status(404, _)) => Ok(FetchOutcome::Modified(None)),
-        Err(err) => Err(format!("GET {url}: {err}")),
+        Err(err) => Err(format_transport_error_message(
+            "GET",
+            &url,
+            &err.to_string(),
+        )),
     }
 }
 
@@ -721,7 +750,10 @@ pub struct WorkScopeBatch {
     pub work_summary: WorkQueueSummary,
 }
 
-/// Fetch `/v1/work` (optionally `?mine=true`) using `ETag` / `304 Not Modified`.
+/// Fetch `/v1/work` (optionally `?mine=true`) fresh on explicit scope toggle.
+///
+/// Bypasses `If-None-Match` so toggling `MINE ONLY` ON -> OFF -> ON never stalls on
+/// a cached HTTP `304 Not Modified` from the previous scope.
 pub fn fetch_work_scoped(
     base_url: &str,
     mine_only: bool,
@@ -733,20 +765,14 @@ pub fn fetch_work_scoped(
     } else {
         format!("{base_url}{prefix}/work")
     };
-    match fetch_json_conditional(client, &url) {
-        Ok(FetchOutcome::NotModified) => Ok(FetchOutcome::NotModified),
-        Ok(FetchOutcome::Modified(val)) => {
-            let work = parse_work_json(&val);
-            let (work_meta, work_summary) = parse_work_meta_and_summary(&val);
-            Ok(FetchOutcome::Modified(WorkScopeBatch {
-                work,
-                work_meta,
-                work_summary,
-            }))
-        }
-        Err(ConditionalGetError::NotFound) => Err(format!("GET {url}: 404 Not Found")),
-        Err(ConditionalGetError::Other(err)) => Err(err),
-    }
+    let val = fetch_json(client, &url)?;
+    let work = parse_work_json(&val);
+    let (work_meta, work_summary) = parse_work_meta_and_summary(&val);
+    Ok(FetchOutcome::Modified(WorkScopeBatch {
+        work,
+        work_meta,
+        work_summary,
+    }))
 }
 
 fn fetch_dispatch_status(client: &ureq::Agent, base_url: &str, prefix: &str) -> Option<Value> {
@@ -850,10 +876,25 @@ fn fetch_cairn_changes_conditional(
     base_url: &str,
     prefix: &str,
 ) -> Option<FetchOutcome<Vec<CairnChangeSummaryView>>> {
-    let url = format!("{base_url}{prefix}/cairn/changes?include_archived=true");
+    let url = format!("{base_url}{prefix}/cairn/changes");
     fetch_json_conditional(client, &url)
         .ok()
         .map(|outcome| outcome.map(|val| parse_cairn_changes_json(&val)))
+}
+
+/// Lazily fetch archived Cairn changes from `GET {prefix}/cairn/changes?include_archived=true`.
+///
+/// Kept off the periodic poll loop because archived payloads can exceed 1 MB / 1s
+/// whereas active-only `/cairn/changes` stays ~87 KB / ~25ms.
+pub fn fetch_archived_cairn_changes(base_url: &str) -> Result<Vec<CairnChangeSummaryView>, String> {
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/cairn/changes?include_archived=true");
+    let val = fetch_json(agent(), &url)?;
+    let all = parse_cairn_changes_json(&val);
+    Ok(all
+        .into_iter()
+        .filter(|c| c.archived || c.stage.eq_ignore_ascii_case("archived"))
+        .collect())
 }
 
 /// Fetch full Cairn change artifacts and task checklist from `GET {prefix}/cairn/detail`.
@@ -894,7 +935,11 @@ pub fn poll_watch(base_url: &str, since_rv: u64) -> Result<WatchPollBatch, Strin
                 resync_required: true,
             }))
         }
-        Err(err) => Err(format!("GET {url}: {err}")),
+        Err(err) => Err(format_transport_error_message(
+            "GET",
+            &url,
+            &err.to_string(),
+        )),
     }
 }
 
@@ -1212,42 +1257,55 @@ pub fn fetch_snapshot_cached_for_connection(
                         }
                     }
                 }
-                snap.reconcile_plan = fetch_reconcile_plan(base_url).ok();
+                snap.reconcile_plan = fetch_reconcile_plan(base_url)
+                    .ok()
+                    .or_else(|| prev.and_then(|s| s.reconcile_plan.clone()));
                 if let Some(tokens) = fetch_tokens(client, base_url, prefix) {
                     snap.tokens = tokens;
+                } else if snap.tokens.is_empty()
+                    && let Some(prev_snap) = prev
+                {
+                    snap.tokens = prev_snap.tokens.clone();
                 }
                 if let Some(approvals) = fetch_approvals(client, base_url, prefix) {
                     snap.approvals = approvals;
+                } else if snap.approvals.is_empty()
+                    && let Some(prev_snap) = prev
+                {
+                    snap.approvals = prev_snap.approvals.clone();
                 }
                 match fetch_merge_train_status_conditional(client, base_url, prefix) {
                     Some(FetchOutcome::Modified(merge_train)) => {
                         snap.merge_train = Some(merge_train);
                     }
-                    Some(FetchOutcome::NotModified) if snap.merge_train.is_none() => {
+                    Some(FetchOutcome::NotModified) | None if snap.merge_train.is_none() => {
                         snap.merge_train = prev.and_then(|s| s.merge_train.clone());
                     }
                     Some(FetchOutcome::NotModified) | None => {}
                 }
-                snap.workload_identity = fetch_workload_identity(client, base_url);
+                snap.workload_identity = fetch_workload_identity(client, base_url)
+                    .or_else(|| prev.and_then(|s| s.workload_identity.clone()));
                 match fetch_projects_conditional(client, base_url, prefix) {
                     Some(FetchOutcome::Modified(projects)) => snap.projects = projects,
-                    Some(FetchOutcome::NotModified) => {
-                        if let Some(prev_snap) = prev {
+                    Some(FetchOutcome::NotModified) | None => {
+                        if snap.projects.is_empty()
+                            && let Some(prev_snap) = prev
+                        {
                             snap.projects = prev_snap.projects.clone();
                         }
                     }
-                    None => {}
                 }
                 match fetch_cairn_changes_conditional(client, base_url, prefix) {
                     Some(FetchOutcome::Modified(cairn_changes)) => {
                         snap.cairn_changes = cairn_changes;
                     }
-                    Some(FetchOutcome::NotModified) => {
-                        if let Some(prev_snap) = prev {
+                    Some(FetchOutcome::NotModified) | None => {
+                        if snap.cairn_changes.is_empty()
+                            && let Some(prev_snap) = prev
+                        {
                             snap.cairn_changes = prev_snap.cairn_changes.clone();
                         }
                     }
-                    None => {}
                 }
                 snap.whoami = fetch_whoami_with_client(client, base_url, prefix)
                     .or_else(|| prev.and_then(|s| s.whoami.clone()));
@@ -1307,7 +1365,7 @@ pub fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
     let url = format!("{base_url}/api/events");
     let resp = apply_auth(sse_agent().get(&url).set("Accept", "text/event-stream"))
         .call()
-        .map_err(|err| format!("SSE {url}: {err}"))?;
+        .map_err(|err| format_transport_error_message("SSE", &url, &err.to_string()))?;
     let mut reader = BufReader::new(resp.into_reader());
     let mut line = String::new();
     let mut event_name = "message".to_owned();
@@ -1498,6 +1556,7 @@ pub fn execute_mutation_for_connection(
             fence,
             scope,
         } => {
+            let renew_minutes = claim_renew_minutes_for_scope(scope);
             let url = format!("{base_url}{prefix}/claims/{identity}/renew");
             let val = post_json_value(
                 client,
@@ -1505,7 +1564,7 @@ pub fn execute_mutation_for_connection(
                 &url,
                 &serde_json::json!({
                     "fence": fence,
-                    "lease_minutes": CLAIM_RENEW_MINUTES
+                    "lease_minutes": renew_minutes
                 }),
             )?;
             let bumped = parse_renew_claim_bumped_fence(&val);
@@ -1513,7 +1572,7 @@ pub fn execute_mutation_for_connection(
                 scope,
                 *fence,
                 bumped,
-                CLAIM_RENEW_MINUTES,
+                renew_minutes,
             )));
         }
         PendingMutation::ReleaseClaim {

@@ -357,6 +357,13 @@ impl CockpitApp {
         };
         let visible_changes: Vec<_> = filtered_all.into_iter().take(display_limit).collect();
 
+        let archived_pill_label = if self.cairn_archived_loading {
+            "ARCHIVED (…)".to_owned()
+        } else if self.cairn_archived_loaded || counts.archived > 0 {
+            format!("ARCHIVED ({})", counts.archived)
+        } else {
+            "ARCHIVED (LOAD)".to_owned()
+        };
         let stage_pills = [
             (
                 CairnStageFilter::All,
@@ -372,10 +379,7 @@ impl CockpitApp {
             ),
             (CairnStageFilter::Tasks, format!("TASKS ({})", counts.tasks)),
             (CairnStageFilter::Ready, format!("READY ({})", counts.ready)),
-            (
-                CairnStageFilter::Archived,
-                format!("ARCHIVED ({})", counts.archived),
-            ),
+            (CairnStageFilter::Archived, archived_pill_label),
         ];
 
         let mut stage_items: Vec<Element<'_, Message>> = Vec::with_capacity(stage_pills.len());
@@ -485,18 +489,24 @@ impl CockpitApp {
             );
         }
 
+        let archived_subtitle = if self.cairn_archived_loading {
+            "LOADING ARCHIVED…".to_owned()
+        } else if self.cairn_archived_loaded || counts.archived > 0 {
+            format!("{} ARCHIVED", counts.archived)
+        } else {
+            "ARCHIVED ON DEMAND".to_owned()
+        };
         let subtitle = if total_matching > visible_changes.len() {
             format!(
-                "SHOWING {} OF {total_matching} · {} ACTIVE · {} READY · {} ARCHIVED",
+                "SHOWING {} OF {total_matching} · {} ACTIVE · {} READY · {archived_subtitle}",
                 visible_changes.len(),
                 counts.total_active,
                 counts.ready,
-                counts.archived,
             )
         } else {
             format!(
-                "{total_matching} MATCHING · {} ACTIVE · {} READY · {} ARCHIVED",
-                counts.total_active, counts.ready, counts.archived,
+                "{total_matching} MATCHING · {} ACTIVE · {} READY · {archived_subtitle}",
+                counts.total_active, counts.ready,
             )
         };
         let mut rows = column![
@@ -618,11 +628,16 @@ impl CockpitApp {
         }
 
         if visible_changes.is_empty() {
+            let empty_msg = if showing_archived && self.cairn_archived_loading {
+                "Loading archived Cairn changes…"
+            } else {
+                "No matching Cairn lifecycle changes."
+            };
             rows = rows
                 .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
                 .push(
                     container(
-                        text("No matching Cairn lifecycle changes.")
+                        text(empty_msg)
                             .font(FONT_MONO)
                             .size(12)
                             .color(p.muted_foreground),
