@@ -95,6 +95,7 @@ impl CockpitApp {
 
         if let Some(out) = &self.egglog_output {
             let (tone, badge_label) = classify_egglog_output(out);
+            let dark_p = KilnPalette::dark();
             col = col.push(
                 container(
                     column![
@@ -103,7 +104,7 @@ impl CockpitApp {
                                 .font(FONT_MONO_BOLD)
                                 .size(11)
                                 .color(EDITOR_MUTED),
-                            signal_badge(p, tone, badge_label.to_owned()),
+                            signal_badge(dark_p, tone, badge_label.to_owned()),
                             horizontal_space(),
                             button(text("CLEAR").font(FONT_MONO_BOLD).size(10))
                                 .style(theme::sidebar_control_button_style())
@@ -113,8 +114,32 @@ impl CockpitApp {
                         .spacing(8)
                         .align_y(Alignment::Center),
                         horizontal_rule(1).style(theme::sidebar_rule_style()),
-                        scrollable(text(out).font(FONT_MONO).size(11).color(EDITOR_FG))
-                            .height(Length::Fixed(220.0)),
+                        scrollable(
+                            container(
+                                text(out)
+                                    .font(FONT_MONO)
+                                    .size(11)
+                                    .color(EDITOR_FG)
+                                    .wrapping(text::Wrapping::WordOrGlyph)
+                                    .width(Length::Fill),
+                            )
+                            .padding(iced::Padding {
+                                top: 0.0,
+                                right: 10.0,
+                                bottom: 0.0,
+                                left: 0.0,
+                            })
+                            .width(Length::Fill),
+                        )
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            iced::widget::scrollable::Scrollbar::new()
+                                .width(4)
+                                .scroller_width(4)
+                                .spacing(2),
+                        ))
+                        .style(theme::sidebar_scrollable_style())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(220.0)),
                     ]
                     .spacing(8),
                 )

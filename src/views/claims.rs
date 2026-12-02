@@ -33,7 +33,7 @@ impl CockpitApp {
                 .on_input(Message::ClaimRenewSessionInputChanged)
                 .padding([5, 8])
                 .size(11)
-                .width(Length::Fixed(180.0)),
+                .width(Length::Fill),
             button(
                 text("RENEW SESSION")
                     .font(FONT_MONO_BOLD)

@@ -1,8 +1,8 @@
 //! Cairn lifecycle changes, dynamic project enrollment, and artifact inspector view.
 
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, row, text, text_editor,
-    text_input,
+    button, column, container, horizontal_rule, horizontal_space, row, scrollable, text,
+    text_editor, text_input,
 };
 use iced::{Alignment, Element, Length};
 
@@ -1489,18 +1489,9 @@ impl CockpitApp {
             .height(Length::Fixed(240.0));
 
         // Task progress checklist preview ([x] / [ ]).
-        let mut tasks_col = column![
-            text(format!(
-                "TASK PROGRESS CHECKLIST ({} ITEMS)",
-                detail.task_items.len()
-            ))
-            .font(FONT_MONO_BOLD)
-            .size(10)
-            .color(p.muted_foreground),
-        ]
-        .spacing(4);
+        let mut tasks_items_col = column![].spacing(5).width(Length::Fill);
         if detail.task_items.is_empty() {
-            tasks_col = tasks_col.push(
+            tasks_items_col = tasks_items_col.push(
                 text("No task checklist items parsed from tasks.md.")
                     .font(FONT_MONO)
                     .size(11)
@@ -1514,20 +1505,61 @@ impl CockpitApp {
                 } else {
                     p.muted_foreground
                 };
-                tasks_col = tasks_col.push(
+                tasks_items_col = tasks_items_col.push(
                     row![
-                        text(mark).font(FONT_MONO_BOLD).size(11).color(mark_color),
+                        text(mark)
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(mark_color)
+                            .wrapping(text::Wrapping::None),
                         text(&item.text)
                             .font(FONT_SANS)
                             .size(12)
                             .color(p.foreground)
-                            .wrapping(text::Wrapping::WordOrGlyph),
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
                     ]
                     .spacing(8)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Start)
+                    .width(Length::Fill),
                 );
             }
         }
+        let tasks_body: Element<'_, Message> = if detail.task_items.len() > 6 {
+            scrollable(
+                container(tasks_items_col)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+            )
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(5)
+                    .scroller_width(5)
+                    .spacing(3),
+            ))
+            .style(theme::scrollable_style(p))
+            .width(Length::Fill)
+            .height(Length::Fixed(200.0))
+            .into()
+        } else {
+            tasks_items_col.into()
+        };
+        let tasks_col = column![
+            text(format!(
+                "TASK PROGRESS CHECKLIST ({} ITEMS)",
+                detail.task_items.len()
+            ))
+            .font(FONT_MONO_BOLD)
+            .size(10)
+            .color(p.muted_foreground),
+            tasks_body,
+        ]
+        .spacing(6);
 
         // Dependencies row (depends_on) with + ADD DEP input/button and per-dep × remove button.
         let mut dep_items: Vec<Element<'_, Message>> = vec![
@@ -1721,7 +1753,7 @@ impl CockpitApp {
             .spacing(8)
             .align_y(Alignment::Center)
             .width(Length::Fill),
-            row![
+            wrap_row(vec![
                 button(
                     text(if pform.interactive {
                         "FLEET"
@@ -1734,8 +1766,8 @@ impl CockpitApp {
                 )
                 .style(theme::action_button_style(p, pform.interactive))
                 .padding([5, 10])
-                .on_press(Message::ToggleCairnPromoteInteractive),
-                horizontal_space(),
+                .on_press(Message::ToggleCairnPromoteInteractive)
+                .into(),
                 button(
                     text("PROMOTE TO WORK QUEUE")
                         .font(FONT_MONO_BOLD)
@@ -1747,7 +1779,8 @@ impl CockpitApp {
                 .on_press_maybe(
                     (!detail.archived && perms.can_write_cairn)
                         .then_some(Message::SubmitCairnPromote),
-                ),
+                )
+                .into(),
                 button(
                     text("ARCHIVE CHANGE")
                         .font(FONT_MONO_BOLD)
@@ -1762,11 +1795,11 @@ impl CockpitApp {
                         change_id: detail.change_id.clone(),
                         reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
                     })
-                })),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+                }))
+                .into(),
+            ])
+            .spacing(8.0)
+            .line_spacing(6.0),
         ]
         .spacing(8)
         .width(Length::Fill);
@@ -1822,36 +1855,38 @@ impl CockpitApp {
             );
         }
         let mut slurm_launch_col = column![
-            row![
+            wrap_row(vec![
                 text("LAUNCH CODING AGENT ON SLURM")
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.foreground)
-                    .wrapping(text::Wrapping::None),
-                horizontal_space(),
+                    .wrapping(text::Wrapping::None)
+                    .into(),
                 text(format!("ROOT: {}", detail.change_id))
                     .font(FONT_MONO)
                     .size(10)
                     .color(p.muted_foreground)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .into(),
+            ])
+            .spacing(8.0)
+            .line_spacing(4.0)
+            .justify_between(true),
             wrap_row(launch_opts).spacing(6.0).line_spacing(4.0),
-            row![
+            wrap_row(vec![
                 text("CPUS:")
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.muted_foreground)
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(text::Wrapping::None)
+                    .into(),
                 text_input("4", &slurm_form.cpus)
                     .style(theme::input_style(p))
                     .on_input(Message::SlurmCairnDagCpusChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(56.0)),
-                horizontal_space(),
+                    .width(Length::Fixed(56.0))
+                    .into(),
                 button(
                     text(if self.slurm_cairn_dag_inflight {
                         "PREVIEWING…"
@@ -1870,7 +1905,8 @@ impl CockpitApp {
                         change_id: detail.change_id.clone(),
                         dry_run: true,
                     }
-                })),
+                }))
+                .into(),
                 button(
                     text("LAUNCH ON SLURM")
                         .font(FONT_MONO_BOLD)
@@ -1885,11 +1921,11 @@ impl CockpitApp {
                         change_id: detail.change_id.clone(),
                         dry_run: false,
                     }
-                })),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+                }))
+                .into(),
+            ])
+            .spacing(8.0)
+            .line_spacing(6.0),
         ]
         .spacing(8);
 

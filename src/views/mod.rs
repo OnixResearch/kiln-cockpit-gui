@@ -86,47 +86,55 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
     let enabled_count = enabled_tabs.len();
 
     let header = container(
-        row![
-            text("COCKPIT MODULES")
-                .font(FONT_MONO_BOLD)
-                .size(11)
-                .color(p.foreground)
-                .wrapping(text::Wrapping::None),
-            signal_badge(
-                p,
-                SignalTone::Info,
-                format!("{enabled_count}/{} ENABLED", COCKPIT_MODULES.len()),
-            ),
-            horizontal_space(),
-            button(
-                text("RESET DEFAULTS")
-                    .font(FONT_MONO_BOLD)
-                    .size(10)
-                    .wrapping(text::Wrapping::None),
-            )
-            .style(theme::secondary_button_style(p))
-            .padding([4, 10])
-            .on_press(Message::ResetModulesDefault),
-            button(
-                text("×")
+        wrap_row(vec![
+            row![
+                text("COCKPIT MODULES")
                     .font(FONT_MONO_BOLD)
                     .size(11)
+                    .color(p.foreground)
                     .wrapping(text::Wrapping::None),
-            )
-            .style(theme::ghost_button_style(p))
-            .padding([3, 8])
-            .on_press(Message::ToggleModulesDrawer),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+                signal_badge(
+                    p,
+                    SignalTone::Info,
+                    format!("{enabled_count}/{} ENABLED", COCKPIT_MODULES.len()),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            row![
+                button(
+                    text("RESET DEFAULTS")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([4, 10])
+                .on_press(Message::ResetModulesDefault),
+                button(
+                    text("×")
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::ghost_button_style(p))
+                .padding([3, 8])
+                .on_press(Message::ToggleModulesDrawer),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        ])
+        .spacing(8.0)
+        .line_spacing(6.0)
+        .justify_between(true),
     )
     .padding([8, 14])
     .width(Length::Fill)
     .style(theme::table_head_style(p));
 
-    let mut chips = row![].spacing(8).align_y(Alignment::Center);
-    let mut rows = column![].spacing(6);
-    let mut chip_count = 0usize;
+    let mut chip_items: Vec<Element<'_, Message>> = Vec::with_capacity(COCKPIT_MODULES.len());
 
     for spec in COCKPIT_MODULES {
         let enabled = app.modules.is_enabled(spec.tab);
@@ -139,7 +147,7 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
         let display_name = if spec.default_enabled {
             spec.label.to_owned()
         } else {
-            format!("{} (optional)", spec.label)
+            format!("{} (opt)", spec.label)
         };
         let state_text = if is_last_enabled {
             "ON · MIN 1"
@@ -166,7 +174,6 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
                     .size(11)
                     .color(chip_fg)
                     .wrapping(text::Wrapping::None),
-                horizontal_space(),
                 text(state_text)
                     .font(FONT_MONO_BOLD)
                     .size(10)
@@ -174,24 +181,15 @@ pub(crate) fn render_modules_drawer(app: &CockpitApp, p: KilnPalette) -> Element
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+            .align_y(Alignment::Center),
         )
         .style(theme::action_button_style(p, enabled))
-        .padding([7, 10])
-        .width(Length::FillPortion(1))
+        .padding([6, 10])
         .on_press_maybe((!is_last_enabled).then_some(Message::ToggleModule(spec.tab)));
 
-        chips = chips.push(chip);
-        chip_count += 1;
-        if chip_count.is_multiple_of(3) {
-            rows = rows.push(chips);
-            chips = row![].spacing(8).align_y(Alignment::Center);
-        }
+        chip_items.push(chip.into());
     }
-    if !chip_count.is_multiple_of(3) {
-        rows = rows.push(chips);
-    }
+    let rows = wrap_row(chip_items).spacing(8.0).line_spacing(6.0);
 
     let hint = text(
         "Click a module to toggle visibility in the navigation rail and shortcuts. Saved to modules.json.",
@@ -250,20 +248,19 @@ pub(crate) fn metric_cell<'a, M: 'a>(
         column![
             text(label)
                 .font(FONT_MONO)
-                .size(10)
+                .size(9)
                 .color(p.muted_foreground)
-                .wrapping(text::Wrapping::None),
+                .wrapping(text::Wrapping::WordOrGlyph),
             text(value)
                 .font(FONT_MONO_BOLD)
-                .size(16)
+                .size(14)
                 .color(value_color)
-                .wrapping(text::Wrapping::None),
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(4),
     )
-    .padding([9, 12])
+    .padding([7, 9])
     .width(Length::FillPortion(1))
-    .clip(true)
     .into()
 }
 
@@ -536,6 +533,286 @@ impl<M> Widget<M, Theme, Renderer> for FlowRow<'_, M> {
 impl<'a, M: 'a> From<FlowRow<'a, M>> for Element<'a, M> {
     fn from(flow: FlowRow<'a, M>) -> Self {
         Element::new(flow)
+    }
+}
+
+/// Secondary pane width strategy in horizontal side-by-side mode of `AdaptiveSplit`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AdaptiveSplitRatio {
+    Portions(u16, u16),
+    FixedSecondary(f32),
+}
+
+/// Pure responsive 2-pane layout widget: places `primary` and `secondary` side-by-side when
+/// available width >= `min_row_width`, and stacks `primary` above `secondary` at full width
+/// on narrow viewports (e.g. `800x600`).
+pub(crate) struct AdaptiveSplit<'a, M> {
+    children: [Element<'a, M>; 2],
+    min_row_width: f32,
+    spacing: f32,
+    ratio: AdaptiveSplitRatio,
+    row_height: Option<f32>,
+    stacked_primary_height: Option<f32>,
+    stacked_secondary_height: Option<f32>,
+}
+
+impl<'a, M> AdaptiveSplit<'a, M> {
+    pub(crate) fn new(
+        primary: impl Into<Element<'a, M>>,
+        secondary: impl Into<Element<'a, M>>,
+    ) -> Self {
+        Self {
+            children: [primary.into(), secondary.into()],
+            min_row_width: 660.0,
+            spacing: 12.0,
+            ratio: AdaptiveSplitRatio::Portions(1, 1),
+            row_height: None,
+            stacked_primary_height: None,
+            stacked_secondary_height: None,
+        }
+    }
+
+    pub(crate) fn min_row_width(mut self, width: f32) -> Self {
+        self.min_row_width = width.max(120.0);
+        self
+    }
+
+    pub(crate) fn spacing(mut self, spacing: f32) -> Self {
+        self.spacing = spacing.max(0.0);
+        self
+    }
+
+    pub(crate) fn ratio(mut self, ratio: AdaptiveSplitRatio) -> Self {
+        self.ratio = ratio;
+        self
+    }
+
+    pub(crate) fn row_height(mut self, height: f32) -> Self {
+        self.row_height = Some(height.max(120.0));
+        self
+    }
+
+    pub(crate) fn stacked_heights(mut self, primary: f32, secondary: Option<f32>) -> Self {
+        self.stacked_primary_height = Some(primary.max(120.0));
+        self.stacked_secondary_height = secondary.map(|h| h.max(120.0));
+        self
+    }
+}
+
+pub(crate) fn adaptive_split<'a, M: 'a>(
+    primary: impl Into<Element<'a, M>>,
+    secondary: impl Into<Element<'a, M>>,
+) -> AdaptiveSplit<'a, M> {
+    AdaptiveSplit::new(primary, secondary)
+}
+
+impl<M> Widget<M, Theme, Renderer> for AdaptiveSplit<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fill,
+            height: Length::Shrink,
+        }
+    }
+
+    fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &Limits) -> layout::Node {
+        let max_w = limits.max().width;
+        let max_h = limits.max().height;
+        let mut child_iter = self.children.iter().zip(&mut tree.children);
+        let Some((first_child, first_tree)) = child_iter.next() else {
+            return layout::Node::new(Size::ZERO);
+        };
+        let Some((second_child, second_tree)) = child_iter.next() else {
+            return layout::Node::new(Size::ZERO);
+        };
+
+        if max_w >= self.min_row_width && max_w.is_finite() {
+            let avail_w = (max_w - self.spacing).max(0.0);
+            let (w1, w2) = match self.ratio {
+                AdaptiveSplitRatio::Portions(p1, p2) => {
+                    let total = f32::from(p1.max(1)) + f32::from(p2.max(1));
+                    let first_w = avail_w * (f32::from(p1.max(1)) / total);
+                    (first_w, (avail_w - first_w).max(0.0))
+                }
+                AdaptiveSplitRatio::FixedSecondary(sec_w) => {
+                    let clamped_sec = sec_w.min(avail_w * 0.55).max(160.0);
+                    ((avail_w - clamped_sec).max(120.0), clamped_sec)
+                }
+            };
+            let lim1 = match self.row_height {
+                Some(rh) => {
+                    let h = rh.min(max_h);
+                    Limits::new(Size::new(w1, h), Size::new(w1, h))
+                }
+                None => Limits::new(Size::new(w1, 0.0), Size::new(w1, max_h)),
+            };
+            let lim2 = Limits::new(Size::new(w2, 0.0), Size::new(w2, max_h));
+            let n1 = first_child.as_widget().layout(first_tree, renderer, &lim1);
+            let n2 = second_child
+                .as_widget()
+                .layout(second_tree, renderer, &lim2);
+            let total_h = n1.size().height.max(n2.size().height);
+            let placed2 = n2.move_to(Point::new(w1 + self.spacing, 0.0));
+            let resolved = limits.resolve(Length::Fill, Length::Shrink, Size::new(max_w, total_h));
+            layout::Node::with_children(resolved, vec![n1, placed2])
+        } else {
+            let lim1 = match self.stacked_primary_height {
+                Some(h) => Limits::new(
+                    Size::new(max_w, h.min(max_h)),
+                    Size::new(max_w, h.min(max_h)),
+                ),
+                None => Limits::new(Size::new(max_w, 0.0), Size::new(max_w, max_h)),
+            };
+            let n1 = first_child.as_widget().layout(first_tree, renderer, &lim1);
+            let y2 = n1.size().height + self.spacing;
+            let rem_h = if max_h.is_finite() {
+                (max_h - y2).max(0.0)
+            } else {
+                f32::INFINITY
+            };
+            let lim2 = match self.stacked_secondary_height {
+                Some(h) => Limits::new(
+                    Size::new(max_w, h.min(rem_h)),
+                    Size::new(max_w, h.min(rem_h)),
+                ),
+                None => Limits::new(Size::new(max_w, 0.0), Size::new(max_w, rem_h)),
+            };
+            let n2 = second_child
+                .as_widget()
+                .layout(second_tree, renderer, &lim2);
+            let total_h = y2 + n2.size().height;
+            let placed2 = n2.move_to(Point::new(0.0, y2));
+            let resolved = limits.resolve(Length::Fill, Length::Shrink, Size::new(max_w, total_h));
+            layout::Node::with_children(resolved, vec![n1, placed2])
+        }
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operation.container(None, layout.bounds(), &mut |operation| {
+            for ((child, state), child_layout) in self
+                .children
+                .iter()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+            {
+                child
+                    .as_widget()
+                    .operate(state, child_layout, renderer, operation);
+            }
+        });
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        let mut status = event::Status::Ignored;
+        for ((child, state), child_layout) in self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+        {
+            if child.as_widget_mut().on_event(
+                state,
+                event.clone(),
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            ) == event::Status::Captured
+            {
+                status = event::Status::Captured;
+            }
+        }
+        status
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .map(|((child, state), child_layout)| {
+                child
+                    .as_widget()
+                    .mouse_interaction(state, child_layout, cursor, viewport, renderer)
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        for ((child, state), child_layout) in self
+            .children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+        {
+            child.as_widget().draw(
+                state,
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        translation: iced::Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        overlay::from_children(&mut self.children, tree, layout, renderer, translation)
+    }
+}
+
+impl<'a, M: 'a> From<AdaptiveSplit<'a, M>> for Element<'a, M> {
+    fn from(split: AdaptiveSplit<'a, M>) -> Self {
+        Element::new(split)
     }
 }
 

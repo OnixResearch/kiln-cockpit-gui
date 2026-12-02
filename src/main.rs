@@ -2415,7 +2415,6 @@ impl CockpitApp {
                 self.cairn_archived_loading = false;
                 match res {
                     Ok(archived) => {
-                        let count = archived.len();
                         self.cairn_archived_changes = archived;
                         self.cairn_archived_loaded = true;
                         let current = std::mem::take(&mut self.snapshot.cairn_changes);
@@ -2423,7 +2422,11 @@ impl CockpitApp {
                             current,
                             &self.cairn_archived_changes,
                         );
-                        self.notice = Some(format!("Loaded {count} archived Cairn change(s)."));
+                        let merged_archived =
+                            summarize_cairn_stages(&self.snapshot.cairn_changes).archived;
+                        self.notice = Some(format!(
+                            "Loaded {merged_archived} archived Cairn change(s)."
+                        ));
                     }
                     Err(err) => {
                         self.notice = Some(format!("Failed to load archived Cairn changes: {err}"));
@@ -3118,6 +3121,10 @@ impl CockpitApp {
                     self.cairn_detail.as_ref(),
                 );
                 self.graph_editor.load_cairn_project_into(&summary);
+                self.graph_editor.fit_to_viewport(
+                    views::editor::DEFAULT_FIT_WIDTH,
+                    views::editor::DEFAULT_FIT_HEIGHT,
+                );
                 Task::none()
             }
             Message::EditorSetExportFormat(fmt) => {
@@ -3642,7 +3649,7 @@ impl CockpitApp {
                     .scroller_width(4)
                     .spacing(2),
             ))
-            .style(theme::scrollable_style(p))
+            .style(theme::sidebar_scrollable_style())
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -3675,41 +3682,51 @@ impl CockpitApp {
         if let Some(pending) = &self.pending {
             content = content.push(
                 container(
-                    row![
-                        text("CONFIRM ACTION")
-                            .font(FONT_MONO_BOLD)
-                            .size(11)
-                            .color(p.warning)
-                            .wrapping(text::Wrapping::None),
+                    column![
+                        views::wrap_row(vec![
+                            text("CONFIRM ACTION")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .color(p.warning)
+                                .wrapping(text::Wrapping::None)
+                                .into(),
+                            row![
+                                button(
+                                    text("CONFIRM")
+                                        .font(FONT_MONO_BOLD)
+                                        .size(11)
+                                        .wrapping(text::Wrapping::None),
+                                )
+                                .style(theme::danger_button_style(p))
+                                .padding([5, 11])
+                                .on_press(Message::ConfirmMutation),
+                                button(
+                                    text("ESC")
+                                        .font(FONT_MONO)
+                                        .size(11)
+                                        .wrapping(text::Wrapping::None),
+                                )
+                                .style(theme::secondary_button_style(p))
+                                .padding([5, 10])
+                                .on_press(Message::CancelMutation),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        ])
+                        .spacing(8.0)
+                        .line_spacing(4.0)
+                        .justify_between(true),
                         text(pending.summary())
-                            .size(13)
+                            .size(12)
                             .color(p.foreground)
                             .wrapping(text::Wrapping::WordOrGlyph)
                             .width(Length::Fill),
-                        button(
-                            text("CONFIRM")
-                                .font(FONT_MONO_BOLD)
-                                .size(11)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .style(theme::danger_button_style(p))
-                        .padding([6, 12])
-                        .on_press(Message::ConfirmMutation),
-                        button(
-                            text("ESC")
-                                .font(FONT_MONO)
-                                .size(11)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .style(theme::secondary_button_style(p))
-                        .padding([6, 10])
-                        .on_press(Message::CancelMutation),
                     ]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
+                    .spacing(6)
                     .width(Length::Fill),
                 )
-                .padding([10, 14])
+                .padding([8, 14])
                 .width(Length::Fill)
                 .style(theme::confirm_banner_style(p)),
             );
@@ -3718,41 +3735,51 @@ impl CockpitApp {
         if let Some(conflict) = &self.conflict_banner {
             content = content.push(
                 container(
-                    row![
-                        text(&conflict.title)
-                            .font(FONT_MONO_BOLD)
-                            .size(11)
-                            .color(p.warning)
-                            .wrapping(text::Wrapping::None),
+                    column![
+                        views::wrap_row(vec![
+                            text(&conflict.title)
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .color(p.warning)
+                                .wrapping(text::Wrapping::None)
+                                .into(),
+                            row![
+                                button(
+                                    text("RELOAD LATEST")
+                                        .font(FONT_MONO_BOLD)
+                                        .size(11)
+                                        .wrapping(text::Wrapping::None),
+                                )
+                                .style(theme::primary_button_style(p))
+                                .padding([5, 11])
+                                .on_press(Message::ReloadAfterConflict),
+                                button(
+                                    text("×")
+                                        .font(FONT_MONO_BOLD)
+                                        .size(11)
+                                        .wrapping(text::Wrapping::None),
+                                )
+                                .style(theme::ghost_button_style(p))
+                                .padding([3, 8])
+                                .on_press(Message::DismissConflict),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        ])
+                        .spacing(8.0)
+                        .line_spacing(4.0)
+                        .justify_between(true),
                         text(&conflict.detail)
                             .size(12)
                             .color(p.foreground)
                             .wrapping(text::Wrapping::WordOrGlyph)
                             .width(Length::Fill),
-                        button(
-                            text("RELOAD LATEST")
-                                .font(FONT_MONO_BOLD)
-                                .size(11)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .style(theme::primary_button_style(p))
-                        .padding([6, 12])
-                        .on_press(Message::ReloadAfterConflict),
-                        button(
-                            text("×")
-                                .font(FONT_MONO_BOLD)
-                                .size(11)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .style(theme::ghost_button_style(p))
-                        .padding([4, 8])
-                        .on_press(Message::DismissConflict),
                     ]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
+                    .spacing(6)
                     .width(Length::Fill),
                 )
-                .padding([10, 14])
+                .padding([8, 14])
                 .width(Length::Fill)
                 .style(theme::confirm_banner_style(p)),
             );
@@ -3807,18 +3834,6 @@ impl CockpitApp {
             scroll_body = scroll_body.push(views::render_modules_drawer(self, p));
         }
         let metrics_strip = self.view_metrics_strip(p);
-
-        if self.tab == CockpitTab::Editor && !self.modules_drawer_open {
-            content = content.push(metrics_strip);
-            let body = views::render_active_view(self, p);
-            content = content.push(container(body).width(Length::Fill).height(Length::Fill));
-            return container(content.padding([18, 20]))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(theme::canvas_style(p))
-                .into();
-        }
-
         scroll_body = scroll_body.push(metrics_strip);
 
         if !matches!(self.tab, CockpitTab::Egglog | CockpitTab::Editor) {
@@ -4033,7 +4048,7 @@ impl CockpitApp {
         .padding([6, 12])
         .on_press(Message::ToggleModulesDrawer);
 
-        let top_row = row![
+        let top_row = views::wrap_row(vec![
             column![
                 text(eyebrow)
                     .font(FONT_MONO)
@@ -4047,14 +4062,15 @@ impl CockpitApp {
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(2)
-            .width(Length::Fill),
+            .into(),
             row![modules_btn, dispatch_badge, dispatch_btn]
                 .spacing(8)
-                .align_y(Alignment::Center),
-        ]
-        .spacing(12)
-        .align_y(Alignment::End)
-        .width(Length::Fill);
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .spacing(12.0)
+        .line_spacing(6.0)
+        .justify_between(true);
 
         column![
             top_row,
@@ -4088,21 +4104,21 @@ impl CockpitApp {
         let strip = row![
             metric_cell(
                 p,
-                "AVAILABLE HOSTS",
+                "HOSTS",
                 format!("{avail_hosts} / {total_hosts}"),
                 if avail_hosts > 0 { p.success } else { p.danger },
             ),
             vertical_rule(1).style(theme::hairline_rule_style(p)),
             metric_cell(
                 p,
-                "OPEN CLAIMS",
+                "CLAIMS",
                 format!("{}", self.snapshot.claims.len()),
                 p.foreground,
             ),
             vertical_rule(1).style(theme::hairline_rule_style(p)),
             metric_cell(
                 p,
-                "QUEUED WORK",
+                "WORK",
                 if blocked_work > 0 {
                     format!("{} ({blocked_work}B)", self.snapshot.work.len())
                 } else {
@@ -4113,7 +4129,7 @@ impl CockpitApp {
             vertical_rule(1).style(theme::hairline_rule_style(p)),
             metric_cell(
                 p,
-                "ATTEMPTS / PANES",
+                "ATTEMPTS",
                 format!("{active_attempts} / {}", self.snapshot.panes.len()),
                 if active_attempts > 0 {
                     p.info
@@ -4124,7 +4140,7 @@ impl CockpitApp {
             vertical_rule(1).style(theme::hairline_rule_style(p)),
             metric_cell(
                 p,
-                "RV / FINALIZERS",
+                "RV / FIN",
                 if stuck_finalizers > 0 {
                     format!(
                         "RV:{} · {active_finalizers} ({stuck_finalizers}!)",
@@ -4142,7 +4158,7 @@ impl CockpitApp {
                 },
             ),
         ]
-        .height(Length::Fixed(66.0))
+        .height(Length::Fixed(72.0))
         .width(Length::Fill);
 
         container(strip)

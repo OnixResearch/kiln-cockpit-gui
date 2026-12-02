@@ -26,15 +26,16 @@ use crate::graph_editor::{
 };
 use crate::theme::{self, BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SignalTone};
 use crate::views::{
-    FONT_MONO, FONT_MONO_BOLD, FONT_SANS_BOLD, panel_header, signal_badge, wrap_row,
+    AdaptiveSplitRatio, FONT_MONO, FONT_MONO_BOLD, FONT_SANS_BOLD, adaptive_split, panel_header,
+    signal_badge, wrap_row,
 };
 use crate::{CockpitApp, Message};
 
 const PORT_SOCKET_RADIUS: f32 = 5.5;
 const PORT_HIT_RADIUS_WORLD: f32 = 13.0;
 const GRID_PITCH_WORLD: f32 = 32.0;
-const DEFAULT_FIT_WIDTH: f32 = 820.0;
-const DEFAULT_FIT_HEIGHT: f32 = 520.0;
+pub(crate) const DEFAULT_FIT_WIDTH: f32 = 820.0;
+pub(crate) const DEFAULT_FIT_HEIGHT: f32 = 520.0;
 
 /// Ephemeral pointer interaction state owned by the `iced` canvas widget.
 #[derive(Default)]
@@ -516,8 +517,10 @@ impl<'a> canvas::Program<Message> for GraphCanvasProgram<'a> {
             ),
             Stroke::default().with_color(p.border).with_width(1.0),
         );
+        let max_hud_chars = ((bounds.width - 32.0) / 6.4).floor().max(12.0) as usize;
+        let clipped_hud = clip_text(&hud_text, max_hud_chars);
         frame.fill_text(Text {
-            content: hud_text,
+            content: clipped_hud,
             position: Point::new(16.0, hud_rect_y + hud_rect_h * 0.5),
             color: if self.editor.wiring_source().is_some() {
                 BRAND_RED
@@ -1018,42 +1021,20 @@ impl CockpitApp {
 
         // --- Right: Inspector, Diagnostics & Live Export ---
         let inspector = self.view_editor_inspector(p, &diags);
-        let right_panel = container(
-            scrollable(inspector)
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new()
-                        .width(6)
-                        .scroller_width(6)
-                        .spacing(4),
-                ))
-                .style(theme::scrollable_style(p))
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fixed(312.0))
-        .height(Length::Fill)
-        .style(theme::framed_panel_style(p));
-
-        let workspace_height = if self.modules_drawer_open {
-            Length::Fixed(480.0)
-        } else {
-            Length::Fill
-        };
-
-        let workspace = row![canvas_panel, right_panel]
-            .spacing(12)
+        let right_panel = container(inspector)
             .width(Length::Fill)
-            .height(workspace_height);
+            .style(theme::framed_panel_style(p));
 
-        let root_height = match workspace_height {
-            Length::Fixed(_) => Length::Shrink,
-            _ => Length::Fill,
-        };
+        let workspace = adaptive_split(canvas_panel, right_panel)
+            .min_row_width(640.0)
+            .spacing(12.0)
+            .ratio(AdaptiveSplitRatio::FixedSecondary(312.0))
+            .row_height(560.0)
+            .stacked_heights(360.0, None);
 
         column![toolbar_panel, workspace]
             .spacing(10)
             .width(Length::Fill)
-            .height(root_height)
             .into()
     }
 
@@ -1432,17 +1413,34 @@ impl CockpitApp {
             );
         }
 
+        let active_fmt = ed.export_format.normalize_for_domain(ed.domain);
         let preview = ed.render_export_preview();
         export_body = export_body.push(
             container(
                 scrollable(
-                    text(preview)
-                        .font(FONT_MONO)
-                        .size(10)
-                        .color(EDITOR_FG)
-                        .wrapping(text::Wrapping::WordOrGlyph)
-                        .width(Length::Fill),
+                    container(
+                        text(preview)
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(EDITOR_FG)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    )
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
                 )
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(4)
+                        .scroller_width(4)
+                        .spacing(2),
+                ))
+                .style(theme::sidebar_scrollable_style())
                 .width(Length::Fill)
                 .height(Length::Fixed(210.0)),
             )
@@ -1453,7 +1451,7 @@ impl CockpitApp {
 
         let export_sec = column![
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
-            panel_header(p, export_title, ed.export_format.label()),
+            panel_header(p, export_title, active_fmt.label()),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
             container(export_body).padding([10, 12]),
         ]

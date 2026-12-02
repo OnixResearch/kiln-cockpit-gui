@@ -707,6 +707,48 @@ pub fn scrollable_style(
     }
 }
 
+/// Dark-surface 0px square scrollable style for pitch-black sidebar & terminal panels
+/// so Paper mode never renders a bright white scrollbar rail inside dark chrome.
+pub fn sidebar_scrollable_style() -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    |_theme, status| {
+        let (v_active, h_active) = match status {
+            scrollable::Status::Active => (false, false),
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+            } => (
+                is_vertical_scrollbar_hovered,
+                is_horizontal_scrollbar_hovered,
+            ),
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged,
+                is_vertical_scrollbar_dragged,
+            } => (
+                is_vertical_scrollbar_dragged,
+                is_horizontal_scrollbar_dragged,
+            ),
+        };
+        let make_rail = |engaged: bool| scrollable::Rail {
+            background: None,
+            border: square_border(Color::TRANSPARENT, 0.0),
+            scroller: scrollable::Scroller {
+                color: if engaged {
+                    SIDEBAR_MUTED
+                } else {
+                    SIDEBAR_BORDER
+                },
+                border: square_border(Color::TRANSPARENT, 0.0),
+            },
+        };
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail: make_rail(v_active),
+            horizontal_rail: make_rail(h_active),
+            gap: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -522,8 +522,7 @@ impl CockpitApp {
             );
         }
 
-        let scale_row = row![
-            scale_info,
+        let scale_actions = wrap_row(vec![
             button(
                 text("SCALE PLAN")
                     .font(FONT_MONO_BOLD)
@@ -532,7 +531,8 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([5, 10])
-            .on_press(Message::PlanComputeScale),
+            .on_press(Message::PlanComputeScale)
+            .into(),
             button(
                 text("SCALE APPLY")
                     .font(FONT_MONO_BOLD)
@@ -552,13 +552,14 @@ impl CockpitApp {
                     idle_workers,
                     pressure_permille,
                 },
-            )),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+            ))
+            .into(),
+        ])
+        .spacing(8.0)
+        .line_spacing(6.0);
 
         panel = panel.push(
-            container(column![provider_row, scale_row].spacing(8))
+            container(column![provider_row, scale_info, scale_actions].spacing(8))
                 .padding([10, 16])
                 .width(Length::Fill),
         );
@@ -818,39 +819,79 @@ impl CockpitApp {
             ]
             .align_y(Alignment::Center),
             row![
-                text_input(part_placeholder, &form.partition)
-                    .style(theme::input_style(p))
-                    .on_input(Message::SlurmPartitionChanged)
-                    .padding([5, 8])
-                    .size(11)
-                    .width(Length::FillPortion(2)),
-                text_input("cpus", &form.cpus)
-                    .style(theme::input_style(p))
-                    .on_input(Message::SlurmCpusChanged)
-                    .padding([5, 8])
-                    .size(11)
-                    .width(Length::FillPortion(1)),
-                text_input("mem_mb", &form.mem_mb)
-                    .style(theme::input_style(p))
-                    .on_input(Message::SlurmMemChanged)
-                    .padding([5, 8])
-                    .size(11)
-                    .width(Length::FillPortion(1)),
-                text_input("gpus", &form.gpus)
-                    .style(theme::input_style(p))
-                    .on_input(Message::SlurmGpusChanged)
-                    .padding([5, 8])
-                    .size(11)
-                    .width(Length::FillPortion(1)),
-                text_input("time_min", &form.time_min)
-                    .style(theme::input_style(p))
-                    .on_input(Message::SlurmTimeChanged)
-                    .padding([5, 8])
-                    .size(11)
-                    .width(Length::FillPortion(1)),
+                column![
+                    text("PARTITION")
+                        .font(FONT_MONO)
+                        .size(9)
+                        .color(p.muted_foreground),
+                    text_input(part_placeholder, &form.partition)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmPartitionChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::FillPortion(2)),
+                column![
+                    text("CPUS")
+                        .font(FONT_MONO)
+                        .size(9)
+                        .color(p.muted_foreground),
+                    text_input("cpus", &form.cpus)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmCpusChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::FillPortion(1)),
+                column![
+                    text("MEM (MB)")
+                        .font(FONT_MONO)
+                        .size(9)
+                        .color(p.muted_foreground),
+                    text_input("mem_mb", &form.mem_mb)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmMemChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::FillPortion(1)),
+                column![
+                    text("GPUS")
+                        .font(FONT_MONO)
+                        .size(9)
+                        .color(p.muted_foreground),
+                    text_input("gpus", &form.gpus)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmGpusChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::FillPortion(1)),
+                column![
+                    text("TIME (MIN)")
+                        .font(FONT_MONO)
+                        .size(9)
+                        .color(p.muted_foreground),
+                    text_input("time_min", &form.time_min)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmTimeChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::FillPortion(1)),
             ]
             .spacing(6)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::End)
             .width(Length::Fill),
             row![
                 text_input("command (e.g. nix build .#check)", &form.command)
@@ -1082,8 +1123,7 @@ impl CockpitApp {
             || "cockpit operator remediation trigger".to_owned(),
             |preview| preview.reason.clone(),
         );
-        let remediation_row = row![
-            remediation_info,
+        let remediation_actions = wrap_row(vec![
             button(
                 text("PREVIEW")
                     .font(FONT_MONO_BOLD)
@@ -1092,7 +1132,8 @@ impl CockpitApp {
             )
             .style(theme::secondary_button_style(p))
             .padding([5, 10])
-            .on_press(Message::PreviewRemediation),
+            .on_press(Message::PreviewRemediation)
+            .into(),
             button(
                 text("APPLY REMEDIATION")
                     .font(FONT_MONO_BOLD)
@@ -1110,12 +1151,13 @@ impl CockpitApp {
                     gate_name: "cargo-test".to_owned(),
                     error_summary: remediation_error_summary,
                 },
-            )),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+            ))
+            .into(),
+        ])
+        .spacing(8.0)
+        .line_spacing(6.0);
         panel = panel.push(
-            container(remediation_row)
+            container(column![remediation_info, remediation_actions].spacing(8))
                 .padding([10, 16])
                 .width(Length::Fill),
         );

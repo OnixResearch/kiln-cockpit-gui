@@ -184,9 +184,9 @@ impl CockpitApp {
             status_items.push(signal_badge(p, SignalTone::Warning, "TRUNCATED".to_owned()));
         }
 
-        let mut right_actions = row![].spacing(6).align_y(Alignment::Center);
+        let mut right_action_items: Vec<Element<'_, Message>> = Vec::new();
         if self.modules.is_enabled(CockpitTab::Cairn) {
-            right_actions = right_actions.push(
+            right_action_items.push(
                 button(
                     text("MANAGE PROJECTS")
                         .font(FONT_MONO_BOLD)
@@ -195,45 +195,49 @@ impl CockpitApp {
                 )
                 .style(theme::secondary_button_style(p))
                 .padding([5, 10])
-                .on_press(Message::SelectTab(CockpitTab::Cairn)),
+                .on_press(Message::SelectTab(CockpitTab::Cairn))
+                .into(),
             );
         }
-        right_actions = right_actions
-            .push(
-                button(
-                    text(self.work_sort_mode.label())
-                        .font(FONT_MONO_BOLD)
-                        .size(10)
-                        .wrapping(text::Wrapping::None),
-                )
-                .style(theme::secondary_button_style(p))
-                .padding([5, 10])
-                .on_press(Message::CycleWorkSortMode),
-            )
-            .push(
-                button(
-                    text(if self.work_show_admit_form {
-                        "CLOSE ADMIT"
-                    } else {
-                        "+ ADMIT WORK"
-                    })
+        right_action_items.push(
+            button(
+                text(self.work_sort_mode.label())
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .wrapping(text::Wrapping::None),
-                )
-                .style(theme::action_button_style(p, !self.work_show_admit_form))
-                .padding([5, 11])
-                .on_press_maybe(
-                    perms
-                        .can_mutate_work
-                        .then_some(Message::ToggleWorkAdmitForm),
-                ),
-            );
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::CycleWorkSortMode)
+            .into(),
+        );
+        right_action_items.push(
+            button(
+                text(if self.work_show_admit_form {
+                    "CLOSE ADMIT"
+                } else {
+                    "+ ADMIT WORK"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(p, !self.work_show_admit_form))
+            .padding([5, 11])
+            .on_press_maybe(
+                perms
+                    .can_mutate_work
+                    .then_some(Message::ToggleWorkAdmitForm),
+            )
+            .into(),
+        );
 
-        let action_row = row![wrap_row(status_items), right_actions]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
+        let action_row = column![
+            wrap_row(status_items).spacing(6.0).line_spacing(6.0),
+            wrap_row(right_action_items).spacing(6.0).line_spacing(6.0),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
 
         // Action Bar row 2: Repo quick-filter chips (ALL REPOS + top 6).
         let mut repo_items: Vec<Element<'_, Message>> = vec![
@@ -351,42 +355,79 @@ impl CockpitApp {
                     ]
                     .align_y(Alignment::Center),
                     row![
-                        text_input("owner/repo", &form.repository)
-                            .style(theme::input_style(p))
-                            .on_input(Message::WorkAdmitRepoChanged)
-                            .padding([6, 9])
-                            .size(12)
-                            .width(Length::FillPortion(2)),
-                        text_input("Work title", &form.title)
-                            .style(theme::input_style(p))
-                            .on_input(Message::WorkAdmitTitleChanged)
-                            .padding([6, 9])
-                            .size(12)
-                            .width(Length::FillPortion(3)),
-                        text_input("Priority (1..255)", &form.priority)
-                            .style(theme::input_style(p))
-                            .on_input(Message::WorkAdmitPriorityChanged)
-                            .padding([6, 9])
-                            .size(12)
-                            .width(Length::Fixed(84.0)),
-                        text_input("Budget (1..10)", &form.budget_attempts)
-                            .style(theme::input_style(p))
-                            .on_input(Message::WorkAdmitBudgetChanged)
-                            .padding([6, 9])
-                            .size(12)
-                            .width(Length::Fixed(80.0)),
-                        button(
-                            text(if form.interactive { "FLEET" } else { "LATTICE" })
-                                .font(FONT_MONO_BOLD)
-                                .size(10)
-                                .wrapping(text::Wrapping::None),
-                        )
-                        .style(theme::action_button_style(p, form.interactive))
-                        .padding([6, 10])
-                        .on_press(Message::ToggleWorkAdmitInteractive),
+                        column![
+                            text("REPOSITORY")
+                                .font(FONT_MONO)
+                                .size(9)
+                                .color(p.muted_foreground),
+                            text_input("owner/repo", &form.repository)
+                                .style(theme::input_style(p))
+                                .on_input(Message::WorkAdmitRepoChanged)
+                                .padding([6, 9])
+                                .size(12)
+                                .width(Length::Fill),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(2)),
+                        column![
+                            text("WORK TITLE")
+                                .font(FONT_MONO)
+                                .size(9)
+                                .color(p.muted_foreground),
+                            text_input("Work title", &form.title)
+                                .style(theme::input_style(p))
+                                .on_input(Message::WorkAdmitTitleChanged)
+                                .padding([6, 9])
+                                .size(12)
+                                .width(Length::Fill),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(3)),
+                        column![
+                            text("PRIO")
+                                .font(FONT_MONO)
+                                .size(9)
+                                .color(p.muted_foreground),
+                            text_input("1..255", &form.priority)
+                                .style(theme::input_style(p))
+                                .on_input(Message::WorkAdmitPriorityChanged)
+                                .padding([6, 9])
+                                .size(12)
+                                .width(Length::Fixed(64.0)),
+                        ]
+                        .spacing(3),
+                        column![
+                            text("BUDGET")
+                                .font(FONT_MONO)
+                                .size(9)
+                                .color(p.muted_foreground),
+                            text_input("1..10", &form.budget_attempts)
+                                .style(theme::input_style(p))
+                                .on_input(Message::WorkAdmitBudgetChanged)
+                                .padding([6, 9])
+                                .size(12)
+                                .width(Length::Fixed(60.0)),
+                        ]
+                        .spacing(3),
+                        column![
+                            text("MODE")
+                                .font(FONT_MONO)
+                                .size(9)
+                                .color(p.muted_foreground),
+                            button(
+                                text(if form.interactive { "FLEET" } else { "LATTICE" })
+                                    .font(FONT_MONO_BOLD)
+                                    .size(10)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::action_button_style(p, form.interactive))
+                            .padding([7, 10])
+                            .on_press(Message::ToggleWorkAdmitInteractive),
+                        ]
+                        .spacing(3),
                     ]
                     .spacing(8)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::End),
                     row![
                         text_input(
                             "Requested outcome / prompt for agent…",
@@ -438,33 +479,28 @@ impl CockpitApp {
                             .font(FONT_MONO_BOLD)
                             .size(10)
                             .color(p.muted_foreground)
-                            .width(Length::Fixed(48.0)),
+                            .width(Length::Fixed(40.0)),
                         text("STATE")
                             .font(FONT_MONO_BOLD)
                             .size(10)
                             .color(p.muted_foreground)
-                            .width(Length::Fixed(58.0)),
-                        text("REPOSITORY")
+                            .width(Length::Fixed(48.0)),
+                        text("WORK ITEM & REPOSITORY")
                             .font(FONT_MONO_BOLD)
                             .size(10)
                             .color(p.muted_foreground)
-                            .width(Length::FillPortion(2)),
-                        text("TITLE & DISPATCH")
-                            .font(FONT_MONO_BOLD)
-                            .size(10)
-                            .color(p.muted_foreground)
-                            .width(Length::FillPortion(4)),
+                            .width(Length::Fill),
                         text("ACTIONS")
                             .font(FONT_MONO_BOLD)
                             .size(10)
                             .color(p.muted_foreground)
-                            .width(Length::Fixed(280.0)),
+                            .width(Length::Fixed(186.0)),
                     ]
-                    .spacing(10)
+                    .spacing(8)
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
                 )
-                .padding([6, 16])
+                .padding([6, 12])
                 .width(Length::Fill)
                 .style(theme::table_head_style(p)),
             )
@@ -489,6 +525,7 @@ impl CockpitApp {
             let is_inspected = self.work_inspected_key.as_deref() == Some(item_key.as_str());
 
             let (status, tone) = classify_work_badge(w, meta);
+            let repo_short = abbreviate_id(&w.repository, 48);
             let mut title_col = column![
                 text(abbreviate_id(&w.title, 120))
                     .font(FONT_SANS_SEMI)
@@ -498,25 +535,28 @@ impl CockpitApp {
                     .width(Length::Fill),
             ]
             .spacing(2)
-            .width(Length::FillPortion(4));
-            if let Some(secondary) = format_work_secondary_meta(w, meta) {
-                let has_active_deferral = !w.blocked
-                    && w.interactive
-                    && meta.and_then(|m| m.deferral_reason.as_deref()).is_some();
-                let secondary_color = if has_active_deferral {
-                    p.warning
-                } else {
-                    p.muted_foreground
-                };
-                title_col = title_col.push(
-                    text(secondary)
-                        .font(FONT_MONO)
-                        .size(10)
-                        .color(secondary_color)
-                        .wrapping(text::Wrapping::WordOrGlyph)
-                        .width(Length::Fill),
-                );
-            }
+            .width(Length::Fill);
+            let secondary_opt = format_work_secondary_meta(w, meta);
+            let has_active_deferral = !w.blocked
+                && w.interactive
+                && meta.and_then(|m| m.deferral_reason.as_deref()).is_some();
+            let subline = match secondary_opt {
+                Some(sec) => format!("{repo_short}  ·  {sec}"),
+                None => repo_short,
+            };
+            let secondary_color = if has_active_deferral {
+                p.warning
+            } else {
+                p.muted_foreground
+            };
+            title_col = title_col.push(
+                text(subline)
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(secondary_color)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+            );
 
             let mut quick_actions: Vec<Element<'_, Message>> = vec![
                 button(
@@ -615,25 +655,20 @@ impl CockpitApp {
             let item_row = row![
                 text(format!("P{:<3}", w.priority))
                     .font(FONT_MONO_BOLD)
-                    .size(12)
+                    .size(11)
                     .color(p.foreground)
-                    .width(Length::Fixed(48.0)),
-                container(signal_badge(p, tone, status.to_owned())).width(Length::Fixed(58.0)),
-                text(abbreviate_id(&w.repository, 48))
-                    .font(FONT_MONO)
-                    .size(12)
-                    .color(p.foreground)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .width(Length::FillPortion(2)),
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fixed(40.0)),
+                container(signal_badge(p, tone, status.to_owned())).width(Length::Fixed(48.0)),
                 title_col,
                 container(wrap_row(quick_actions).spacing(4.0).line_spacing(4.0))
-                    .width(Length::Fixed(280.0)),
+                    .width(Length::Fixed(186.0)),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
-            rows = rows.push(container(item_row).padding([9, 16]).width(Length::Fill));
+            rows = rows.push(container(item_row).padding([9, 12]).width(Length::Fill));
 
             if is_inspected {
                 rows = rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));

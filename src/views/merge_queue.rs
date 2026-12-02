@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::canvas::{self, Event as CanvasEvent, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::{
-    Canvas, Space, button, column, container, horizontal_rule, horizontal_space, progress_bar, row,
-    text, text_input, vertical_rule,
+    Canvas, button, column, container, horizontal_rule, horizontal_space, progress_bar, row, text,
+    text_input, vertical_rule,
 };
 use iced::{
     Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, mouse,
@@ -28,12 +28,38 @@ use crate::core::{
     normalize_merge_train_dequeue_reason, project_merge_queue_rows,
 };
 use crate::theme::{self, KilnPalette, SignalTone};
-use crate::views::{FONT_MONO, FONT_MONO_BOLD, FONT_SANS, panel_header, signal_badge, wrap_row};
+use crate::views::{
+    AdaptiveSplitRatio, FONT_MONO, FONT_MONO_BOLD, FONT_SANS, adaptive_split, panel_header,
+    signal_badge, wrap_row,
+};
 use crate::{CockpitApp, Message};
 
 const CANVAS_HEIGHT_SINGLE_LANE: f32 = 152.0;
 const CANVAS_HEIGHT_BISECT_LANE: f32 = 248.0;
 const CANVAS_PAD: f32 = 12.0;
+
+fn lane1_widths(bounds_width: f32, arrow_w: f32) -> (f32, f32, f32) {
+    let inner = (bounds_width - 2.0 * CANVAS_PAD - 2.0 * arrow_w).max(240.0);
+    let base_w = (inner * 0.24).clamp(96.0, 195.0);
+    let active_w = (inner * 0.37).clamp(110.0, 360.0);
+    let preview_w = (inner - base_w - active_w).max(96.0);
+    (base_w, active_w, preview_w)
+}
+
+fn lane2_widths(bounds_width: f32, arrow_w: f32, has_deferred: bool) -> (f32, f32, f32) {
+    if has_deferred {
+        let inner = (bounds_width - 2.0 * CANVAS_PAD - 2.0 * arrow_w).max(240.0);
+        let root_w = (inner * 0.24).clamp(96.0, 210.0);
+        let deferred_w = (inner * 0.26).clamp(96.0, 230.0);
+        let phase_w = (inner - root_w - deferred_w).max(110.0);
+        (root_w, phase_w, deferred_w)
+    } else {
+        let inner = (bounds_width - 2.0 * CANVAS_PAD - arrow_w).max(240.0);
+        let root_w = (inner * 0.26).clamp(96.0, 210.0);
+        let phase_w = (inner - root_w).max(140.0);
+        (root_w, phase_w, 0.0)
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CanvasPrHitbox {
@@ -61,14 +87,12 @@ struct MergeTrainStripCanvas<'a> {
 impl MergeTrainStripCanvas<'_> {
     fn compute_hitboxes(&self, bounds: Size) -> Vec<CanvasPrHitbox> {
         let mut hits = Vec::new();
-        let w = bounds.width.max(480.0);
+        let w = bounds.width;
         let lane1_y = CANVAS_PAD;
         let lane1_h = 126.0;
-        let arrow_w = 24.0;
-        let base_w = (w * 0.19).clamp(132.0, 195.0);
-        let active_w = (w * 0.34).clamp(200.0, 360.0);
+        let arrow_w = if w < 620.0 { 16.0 } else { 24.0 };
+        let (base_w, active_w, preview_w) = lane1_widths(w, arrow_w);
         let preview_x = CANVAS_PAD + base_w + arrow_w + active_w + arrow_w;
-        let preview_w = (w - preview_x - CANVAS_PAD).max(160.0);
 
         // Active batch PR chips
         let active_x = CANVAS_PAD + base_w + arrow_w;
@@ -156,18 +180,9 @@ impl MergeTrainStripCanvas<'_> {
         // Lane 2: Bisect tree PR chips when bisect is active
         if let Some(bisect) = &self.mt.bisect {
             let lane2_y = lane1_y + lane1_h + 12.0;
-            let root_w = (w * 0.22).clamp(140.0, 210.0);
+            let (root_w, phase_w, deferred_w) =
+                lane2_widths(w, arrow_w, !bisect.deferred.is_empty());
             let phase_x = CANVAS_PAD + root_w + arrow_w;
-            let deferred_w = if bisect.deferred.is_empty() {
-                0.0
-            } else {
-                (w * 0.24).clamp(150.0, 230.0)
-            };
-            let phase_w = if deferred_w > 0.0 {
-                (w - phase_x - deferred_w - arrow_w - CANVAS_PAD).max(200.0)
-            } else {
-                (w - phase_x - CANVAS_PAD).max(200.0)
-            };
 
             let mut bx = phase_x + 10.0;
             let by = lane2_y + 36.0;
@@ -282,7 +297,7 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
     ) -> Vec<Geometry> {
         let p = self.palette;
         let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width.max(480.0);
+        let w = bounds.width;
 
         // Background canvas surface (0px sharp frame) & elevated card surface
         let canvas_bg = if p.dark {
@@ -304,12 +319,10 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
 
         let lane1_y = CANVAS_PAD;
         let lane1_h = 126.0;
-        let arrow_w = 24.0;
-        let base_w = (w * 0.19).clamp(132.0, 195.0);
-        let active_w = (w * 0.34).clamp(200.0, 360.0);
+        let arrow_w = if w < 620.0 { 16.0 } else { 24.0 };
+        let (base_w, active_w, preview_w) = lane1_widths(w, arrow_w);
         let active_x = CANVAS_PAD + base_w + arrow_w;
         let preview_x = active_x + active_w + arrow_w;
-        let preview_w = (w - preview_x - CANVAS_PAD).max(160.0);
 
         // --- Box 1: Target base ---
         draw_panel_box(
@@ -581,18 +594,9 @@ impl canvas::Program<Message> for MergeTrainStripCanvas<'_> {
         if let Some(bisect) = &self.mt.bisect {
             let lane2_y = lane1_y + lane1_h + 12.0;
             let lane2_h = 86.0;
-            let root_w = (w * 0.22).clamp(140.0, 210.0);
+            let (root_w, phase_w, deferred_w) =
+                lane2_widths(w, arrow_w, !bisect.deferred.is_empty());
             let phase_x = CANVAS_PAD + root_w + arrow_w;
-            let deferred_w = if bisect.deferred.is_empty() {
-                0.0
-            } else {
-                (w * 0.24).clamp(150.0, 230.0)
-            };
-            let phase_w = if deferred_w > 0.0 {
-                (w - phase_x - deferred_w - arrow_w - CANVAS_PAD).max(200.0)
-            } else {
-                (w - phase_x - CANVAS_PAD).max(200.0)
-            };
 
             draw_panel_box(
                 &mut frame,
@@ -1073,12 +1077,10 @@ impl CockpitApp {
         );
         let events_card = view_mq_events_card(p, &mt.recent_events);
 
-        let detail_split = row![
-            container(inspector_card).width(Length::FillPortion(11)),
-            container(events_card).width(Length::FillPortion(9)),
-        ]
-        .spacing(14)
-        .width(Length::Fill);
+        let detail_split = adaptive_split(inspector_card, events_card)
+            .min_row_width(660.0)
+            .spacing(14.0)
+            .ratio(AdaptiveSplitRatio::Portions(11, 9));
 
         let mut page = column![header_card].spacing(14).width(Length::Fill);
         if self.mq_show_enqueue_form {
@@ -1486,12 +1488,12 @@ impl CockpitApp {
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.muted_foreground)
-                    .width(Length::Fixed(64.0)),
+                    .width(Length::Fixed(56.0)),
                 text("POS")
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.muted_foreground)
-                    .width(Length::Fixed(38.0)),
+                    .width(Length::Fixed(34.0)),
                 text("PR / AUTHOR")
                     .font(FONT_MONO_BOLD)
                     .size(10)
@@ -1501,8 +1503,8 @@ impl CockpitApp {
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.muted_foreground)
-                    .width(Length::Fixed(52.0)),
-                text("8H GREEN FRESHNESS")
+                    .width(Length::Fixed(38.0)),
+                text("8H GREEN")
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.muted_foreground)
@@ -1511,12 +1513,12 @@ impl CockpitApp {
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .color(p.muted_foreground)
-                    .width(Length::Fixed(144.0)),
+                    .width(Length::Fixed(128.0)),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([6, 14])
+        .padding([6, 10])
         .width(Length::Fill)
         .style(theme::table_head_style(p));
 
@@ -1584,7 +1586,7 @@ impl CockpitApp {
                         row_item.kind.tone(),
                         row_item.kind.badge_label().to_owned()
                     ))
-                    .width(Length::Fixed(64.0)),
+                    .width(Length::Fixed(56.0)),
                     text(pos_label)
                         .font(FONT_MONO_BOLD)
                         .size(11)
@@ -1593,7 +1595,7 @@ impl CockpitApp {
                         } else {
                             p.muted_foreground
                         })
-                        .width(Length::Fixed(38.0)),
+                        .width(Length::Fixed(34.0)),
                     column![
                         text(format!("PR #{pr}"))
                             .font(FONT_MONO_BOLD)
@@ -1606,7 +1608,8 @@ impl CockpitApp {
                                 p.danger
                             } else {
                                 p.muted_foreground
-                            }),
+                            })
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     ]
                     .spacing(1)
                     .width(Length::FillPortion(3)),
@@ -1614,7 +1617,7 @@ impl CockpitApp {
                         .font(FONT_MONO_BOLD)
                         .size(11)
                         .color(skips_color)
-                        .width(Length::Fixed(52.0)),
+                        .width(Length::Fixed(38.0)),
                     column![
                         progress_bar(0.0..=100.0, freshness.bar_pct)
                             .style(theme::meter_bar_style(p, freshness.bar_pct))
@@ -1627,16 +1630,19 @@ impl CockpitApp {
                     .spacing(3)
                     .width(Length::FillPortion(3)),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
             )
             .style(theme::row_select_button_style(p, is_selected))
-            .padding([6, 8])
+            .padding([6, 6])
             .width(Length::Fill)
             .on_press(Message::SelectMergeQueuePr(Some(pr)));
 
-            let mut actions = row![].spacing(4).align_y(Alignment::Center);
+            let mut actions = row![horizontal_space()]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
             if let Some(pos) = row_item.position {
                 let can_up = can_mutate && pos > 1;
                 let can_down = can_mutate && pos < queue_len;
@@ -1692,8 +1698,6 @@ impl CockpitApp {
                             })
                         })),
                     );
-            } else {
-                actions = actions.push(Space::with_width(Length::Fixed(92.0)));
             }
 
             actions = actions.push(
@@ -1708,12 +1712,12 @@ impl CockpitApp {
                 .on_press_maybe(can_mutate.then_some(Message::OpenMergeQueueEjectConfirm(pr))),
             );
 
-            let full_row = row![select_area, container(actions).width(Length::Fixed(144.0))]
+            let full_row = row![select_area, container(actions).width(Length::Fixed(128.0))]
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .width(Length::Fill);
 
-            panel = panel.push(container(full_row).padding([2, 8]).width(Length::Fill));
+            panel = panel.push(container(full_row).padding([2, 6]).width(Length::Fill));
 
             if row_item.is_barrier {
                 panel = panel.push(
@@ -2102,7 +2106,7 @@ fn view_mq_kpi_strip<'a>(p: KilnPalette, mt: &'a MergeTrainStatusView) -> Elemen
             ]
             .spacing(2),
         )
-        .padding([8, 12])
+        .padding([7, 10])
         .width(Length::FillPortion(1))
     };
 
@@ -2143,7 +2147,7 @@ fn view_mq_kpi_strip<'a>(p: KilnPalette, mt: &'a MergeTrainStatusView) -> Elemen
             },
         ),
     ]
-    .height(Length::Fixed(64.0))
+    .height(Length::Fixed(76.0))
     .width(Length::Fill);
 
     let row_bottom = row![
@@ -2192,7 +2196,7 @@ fn view_mq_kpi_strip<'a>(p: KilnPalette, mt: &'a MergeTrainStatusView) -> Elemen
             },
         ),
     ]
-    .height(Length::Fixed(64.0))
+    .height(Length::Fixed(76.0))
     .width(Length::Fill);
 
     container(column![

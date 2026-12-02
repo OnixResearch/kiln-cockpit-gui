@@ -43,7 +43,8 @@ use crate::rio_terminal::HcRioSession;
 use crate::views::FONT_SANS;
 use crate::{CockpitApp, Message};
 
-const VIEWPORTS: [(f32, f32); 5] = [
+const VIEWPORTS: [(f32, f32); 6] = [
+    (800.0, 600.0),
     (900.0, 700.0),
     (1100.0, 750.0),
     (1280.0, 800.0),
@@ -2949,13 +2950,29 @@ impl RgbaCanvas {
         if alpha <= 0.001 {
             return;
         }
-        let x0 = (visible.x.floor() as i32).max(0);
-        let y0 = (visible.y.floor() as i32).max(0);
-        let x1 = ((visible.x + visible.width).ceil() as i32).min(self.width as i32);
-        let y1 = ((visible.y + visible.height).ceil() as i32).min(self.height as i32);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                self.blend_pixel(x, y, r, g, b, alpha);
+        let x0 = (visible.x.floor() as i32).max(0) as usize;
+        let y0 = (visible.y.floor() as i32).max(0) as usize;
+        let x1 = ((visible.x + visible.width).ceil() as i32).clamp(0, self.width as i32) as usize;
+        let y1 = ((visible.y + visible.height).ceil() as i32).clamp(0, self.height as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if alpha >= 0.999 {
+            let px = [r, g, b, 255];
+            for y in y0..y1 {
+                let row_start = (y * self.width + x0) * 4;
+                let row_end = (y * self.width + x1) * 4;
+                if let Some(row_slice) = self.pixels.get_mut(row_start..row_end) {
+                    for chunk in row_slice.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
+                    }
+                }
+            }
+        } else {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    self.blend_pixel(x as i32, y as i32, r, g, b, alpha);
+                }
             }
         }
     }
@@ -3187,9 +3204,59 @@ fn background_to_color(bg: &iced::Background) -> iced::Color {
     }
 }
 
+struct WorkspaceScrollSnap {
+    rel_y: f32,
+    snapped: bool,
+}
+
+impl Operation<()> for WorkspaceScrollSnap {
+    fn container(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        operate_on_children: &mut dyn FnMut(&mut dyn Operation<()>),
+    ) {
+        operate_on_children(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        state: &mut dyn Scrollable,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        _translation: Vector,
+    ) {
+        if !self.snapped && bounds.x >= 200.0 && content_bounds.height > bounds.height + 1.0 {
+            state.snap_to(iced::widget::scrollable::RelativeOffset {
+                x: 0.0,
+                y: self.rel_y,
+            });
+            self.snapped = true;
+        }
+    }
+
+    fn focusable(&mut self, _state: &mut dyn Focusable, _id: Option<&Id>) {}
+
+    fn text_input(&mut self, _state: &mut dyn TextInput, _id: Option<&Id>) {}
+
+    fn finish(&self) -> Outcome<()> {
+        Outcome::None
+    }
+}
+
 fn render_app_to_png(
     app: &CockpitApp,
     viewport: Size,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    render_app_to_png_scrolled(app, viewport, 0.0, path)
+}
+
+fn render_app_to_png_scrolled(
+    app: &CockpitApp,
+    viewport: Size,
+    scroll_rel_y: f32,
     path: &std::path::Path,
 ) -> Result<(), String> {
     use iced::advanced::graphics::text::{Cache as TextCache, cache, cosmic_text, font_system};
@@ -3202,6 +3269,16 @@ fn render_app_to_png(
     let limits = Limits::new(Size::ZERO, viewport);
     let node = element.as_widget().layout(&mut tree, &renderer, &limits);
     let layout = Layout::new(&node);
+
+    if scroll_rel_y > 0.0 {
+        let mut snap = WorkspaceScrollSnap {
+            rel_y: scroll_rel_y.clamp(0.0, 1.0),
+            snapped: false,
+        };
+        element
+            .as_widget()
+            .operate(&mut tree, layout, &renderer, &mut snap);
+    }
 
     let viewport_rect = Rectangle::with_size(viewport);
     element.as_widget().draw(
@@ -3438,6 +3515,16 @@ fn capture_live_audit_screenshots() -> Result<(), String> {
             })
         });
 
+    let live_archived = crate::client::fetch_archived_cairn_changes(base_url).unwrap_or_default();
+    let dense_fallback = dense_cockpit_snapshot()?;
+    println!(
+        "LIVE EXTRA: tokens={} approvals={} mq_queue={} live_archived={}",
+        snapshot.tokens.len(),
+        snapshot.approvals.len(),
+        snapshot.merge_train.as_ref().map_or(0, |mt| mt.queue.len()),
+        live_archived.len(),
+    );
+
     let tags = WidgetTags::probe();
     let mut live_violations = Vec::new();
 
@@ -3465,151 +3552,334 @@ fn capture_live_audit_screenshots() -> Result<(), String> {
         CockpitTab::Editor,
         CockpitTab::Egglog,
     ];
-    let audit_viewports = [(1100.0_f32, 760.0_f32), (1440.0_f32, 900.0_f32)];
 
+    // A. Narrow 800x600 across ALL 8 views (dark + paper)
+    let narrow_vp = Size::new(800.0, 600.0);
     for &tab in &all_tabs {
-        for &(w, h) in &audit_viewports {
-            let vp = Size::new(w, h);
-            for &dark in &[true, false] {
-                let app = make_live_app(tab, dark);
-                let theme_name = if dark { "dark" } else { "paper" };
-                let ctx = format!(
-                    "live tab={} {}x{} theme={theme_name}",
-                    tab.as_str(),
-                    w as u32,
-                    h as u32
-                );
-                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
-                let file_name = format!(
-                    "tab_{}_{}x{}_{theme_name}.png",
-                    tab.as_str(),
-                    w as u32,
-                    h as u32
-                );
-                render_app_to_png(&app, vp, &out_dir.join(file_name))?;
-            }
+        for &dark in &[true, false] {
+            let app = make_live_app(tab, dark);
+            let theme_name = if dark { "dark" } else { "paper" };
+            let ctx = format!("p1-narrow tab={} 800x600 theme={theme_name}", tab.as_str());
+            live_violations.extend(inspect_app_view(&app, narrow_vp, &tags, &ctx));
+            render_app_to_png(
+                &app,
+                narrow_vp,
+                &out_dir.join(format!(
+                    "p1_narrow_800x600_{}_{theme_name}.png",
+                    tab.as_str()
+                )),
+            )?;
         }
     }
 
-    // Key open drawers at 1100x760 and 1440x900 (dark + paper)
-    for &(w, h) in &audit_viewports {
-        let vp = Size::new(w, h);
-        for &dark in &[true, false] {
-            let theme_name = if dark { "dark" } else { "paper" };
-            let suffix = format!("{}x{}_{theme_name}.png", w as u32, h as u32);
+    // B. Scrolled lower-half & every form/drawer audit (dark + paper) at 1100px width
+    for &dark in &[true, false] {
+        let theme_name = if dark { "dark" } else { "paper" };
 
-            // 1. Cairn + Slurm Agent DAG Launcher open
+        // B1. Machines lower half (live + populated Slurm jobs, Reconcile Plan, Remediate Plan, Compute Scale Plan, Finalizers)
+        {
+            let mut app = make_live_app(CockpitTab::Machines, dark);
+            app.live_policy = Some(LivePolicyView {
+                generation: 19,
+                autonomous_reconcile: true,
+                auto_remediate: false,
+                machine_slot_overrides: BTreeMap::from([("aspen3".to_owned(), 12)]),
+            });
+            app.remediation_preview = Some(RemediationPreview {
+                fingerprint: "fp_0196f8e2aabbccddeeff".to_owned(),
+                action: "enqueue_repair_work".to_owned(),
+                reason: "matched transient nix-eval cache miss signature".to_owned(),
+            });
+            app.autoscale_decision = Some(AutoscaleDecisionView {
+                pool_id: "nix-builders".to_owned(),
+                action: "scale_up".to_owned(),
+                delta: 2,
+                current_workers: 4,
+                target_workers: 6,
+                reason: "queue depth 346 exceeds target under high load".to_owned(),
+            });
+            if app
+                .snapshot
+                .slurm_status
+                .as_ref()
+                .is_none_or(|s| s.jobs.is_empty())
             {
-                let mut app = make_live_app(CockpitTab::Cairn, dark);
-                app.slurm_cairn_dag_open = true;
-                let ctx = format!("live-drawer cairn_slurm_dag {suffix}");
-                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
-                render_app_to_png(
-                    &app,
-                    Size::new(w, h.max(1100.0)),
-                    &out_dir.join(format!("drawer_cairn_slurm_dag_{suffix}")),
-                )?;
-            }
-
-            // 2. Cairn + Change Detail selected
-            {
-                let mut app = make_live_app(CockpitTab::Cairn, dark);
-                if let Some((repo, chg_id, archived, detail)) = &live_cairn_detail {
-                    app.cairn_inspected = Some((repo.clone(), chg_id.clone(), *archived));
-                    app.cairn_artifact_editor = text_editor::Content::with_text(&detail.proposal);
-                    app.cairn_detail = Some(detail.clone());
+                if let (Some(live_slurm), Some(dense_slurm)) = (
+                    app.snapshot.slurm_status.as_mut(),
+                    dense_fallback.slurm_status.as_ref(),
+                ) {
+                    live_slurm.jobs = dense_slurm.jobs.clone();
+                    live_slurm.active_jobs = live_slurm.jobs.len();
                 } else {
-                    attach_cairn_inspector(&mut app);
+                    app.snapshot.slurm_status = dense_fallback.slurm_status.clone();
                 }
-                let ctx = format!("live-drawer cairn_detail {suffix}");
-                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
-                render_app_to_png(
-                    &app,
-                    Size::new(w, h.max(1300.0)),
-                    &out_dir.join(format!("drawer_cairn_detail_{suffix}")),
-                )?;
             }
+            if app.snapshot.finalizers.is_empty() {
+                app.snapshot.finalizers = dense_fallback.finalizers.clone();
+                app.snapshot.finalizer_pending_keys = dense_fallback.finalizer_pending_keys.clone();
+            }
+            let vp = Size::new(1100.0, 2300.0);
+            let ctx = format!("p1-lower machines_populated theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            render_app_to_png(
+                &app,
+                vp,
+                &out_dir.join(format!("p1_machines_lower_{theme_name}.png")),
+            )?;
+        }
 
-            // 3. Work + Inspector open (prefer a visibly deferred work item if present, else first)
+        // B2. Claims lower half: Renew Session bar + live claims + API Tokens panel
+        {
+            let mut app = make_live_app(CockpitTab::Claims, dark);
+            if app.snapshot.tokens.is_empty() {
+                app.snapshot.tokens = dense_fallback.tokens.clone();
+            }
+            let vp = Size::new(1100.0, 1800.0);
+            let ctx = format!("p1-lower claims_tokens theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            render_app_to_png_scrolled(
+                &app,
+                vp,
+                1.0,
+                &out_dir.join(format!("p1_claims_lower_{theme_name}.png")),
+            )?;
+        }
+
+        // B3. Merge Queue lower half: Enqueue PR drawer + Full Queue Table + PR Inspector + Eject Confirm + Recent Events
+        {
+            let mut app = make_live_app(CockpitTab::MergeQueue, dark);
+            if app
+                .snapshot
+                .merge_train
+                .as_ref()
+                .is_none_or(|mt| mt.queue.is_empty())
             {
-                let mut app = make_live_app(CockpitTab::Work, dark);
-                let sorted_work = crate::core::filter_and_sort_work_scoped(
-                    &app.snapshot.work,
-                    &app.snapshot.work_meta,
-                    app.work_status_filter,
-                    app.work_repo_filter.as_deref(),
-                    &app.filter,
-                    app.work_sort_mode,
-                    None,
-                );
-                let picked = sorted_work
+                app.snapshot.merge_train = dense_fallback.merge_train.clone();
+            }
+            app.mq_show_enqueue_form = true;
+            app.mq_selected_pr = app
+                .snapshot
+                .merge_train
+                .as_ref()
+                .and_then(|mt| mt.queue.first().map(|e| e.pr_number))
+                .or(Some(706));
+            app.mq_eject_confirm_open = true;
+            let vp = Size::new(1100.0, 2300.0);
+            let ctx = format!("p1-lower merge_queue_full theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            render_app_to_png(
+                &app,
+                vp,
+                &out_dir.join(format!("p1_mq_lower_full_{theme_name}.png")),
+            )?;
+        }
+
+        // B4. Cairn lower half: (a) Create Cairn Change form + Dynamic Projects SHOW ALL 14 + Enroll form
+        {
+            let mut app = make_live_app(CockpitTab::Cairn, dark);
+            app.cairn_show_create_form = true;
+            app.project_show_enroll_form = true;
+            app.projects_show_all = true;
+            let vp_top = Size::new(1100.0, 1200.0);
+            let ctx_top = format!("p1-lower cairn_create theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp_top, &tags, &ctx_top));
+            render_app_to_png(
+                &app,
+                vp_top,
+                &out_dir.join(format!("p1_cairn_create_{theme_name}.png")),
+            )?;
+
+            let vp_bot = Size::new(1100.0, 1800.0);
+            let ctx_bot = format!("p1-lower cairn_projects_enroll theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp_bot, &tags, &ctx_bot));
+            render_app_to_png_scrolled(
+                &app,
+                vp_bot,
+                1.0,
+                &out_dir.join(format!("p1_cairn_projects_enroll_{theme_name}.png")),
+            )?;
+        }
+
+        // B5. Cairn Inspector + Promote form + Validation + Slurm Launch
+        {
+            let mut app = make_live_app(CockpitTab::Cairn, dark);
+            if let Some((repo, chg_id, archived, detail)) = &live_cairn_detail {
+                app.cairn_inspected = Some((repo.clone(), chg_id.clone(), *archived));
+                app.cairn_artifact_editor = text_editor::Content::with_text(&detail.proposal);
+                app.cairn_detail = Some(detail.clone());
+                app.cairn_validation = Some(CairnValidationResultView {
+                    repository: repo.clone(),
+                    change_id: chg_id.clone(),
+                    passed: false,
+                    stage: detail.stage.clone(),
+                    errors: vec!["tasks.md has unchecked verification item".to_owned()],
+                    warnings: vec!["missing rollback note in design.md".to_owned()],
+                    task_done: 2,
+                    task_total: 4,
+                });
+            } else {
+                attach_cairn_inspector(&mut app);
+            }
+            let vp = Size::new(1100.0, 2000.0);
+            let ctx = format!("p1-lower cairn_promote_inspector theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            render_app_to_png(
+                &app,
+                vp,
+                &out_dir.join(format!("p1_cairn_promote_inspector_{theme_name}.png")),
+            )?;
+        }
+
+        // B6. Cairn Archived changes view
+        {
+            let mut app = make_live_app(CockpitTab::Cairn, dark);
+            let _ = app.update(Message::SetCairnStageFilter(CairnStageFilter::Archived));
+            let archived_feed = if live_archived.is_empty() {
+                dense_fallback
+                    .cairn_changes
                     .iter()
-                    .find(|w| {
-                        app.snapshot
-                            .work_meta
-                            .get(&work_meta_key(&w.repository, &w.title))
-                            .and_then(|m| m.deferral_reason.as_deref())
-                            .is_some()
-                    })
-                    .or_else(|| sorted_work.first());
-                if let Some(first_work) = picked {
-                    app.filter = first_work.title.clone();
-                    app.work_inspected_key =
-                        Some(work_meta_key(&first_work.repository, &first_work.title));
-                }
-                let ctx = format!("live-drawer work_inspector {suffix}");
-                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
-                render_app_to_png(
-                    &app,
-                    Size::new(w, h.max(1150.0)),
-                    &out_dir.join(format!("drawer_work_inspector_{suffix}")),
-                )?;
-            }
+                    .filter(|c| c.archived)
+                    .cloned()
+                    .collect()
+            } else {
+                live_archived.clone()
+            };
+            let _ = app.update(Message::CairnArchivedLoaded(
+                app.endpoint_gen,
+                Ok(archived_feed),
+            ));
+            let vp = Size::new(1100.0, 1200.0);
+            let ctx = format!("p1-lower cairn_archived theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            render_app_to_png(
+                &app,
+                vp,
+                &out_dir.join(format!("p1_cairn_archived_{theme_name}.png")),
+            )?;
+        }
 
-            // 4. Work + Admit form open
-            {
-                let mut app = make_live_app(CockpitTab::Work, dark);
-                app.work_show_admit_form = true;
-                let ctx = format!("live-drawer work_admit {suffix}");
-                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
-                render_app_to_png(
-                    &app,
-                    vp,
-                    &out_dir.join(format!("drawer_work_admit_{suffix}")),
-                )?;
+        // B7. Work lower half: Admit Work form + Pagination footer + Populated PR Contributor Approvals panel
+        {
+            let mut app = make_live_app(CockpitTab::Work, dark);
+            app.work_show_admit_form = true;
+            if app.snapshot.approvals.is_empty() {
+                app.snapshot.approvals = dense_fallback.approvals.clone();
             }
+            let vp_top = Size::new(1100.0, 1000.0);
+            let ctx_top = format!("p1-lower work_admit theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp_top, &tags, &ctx_top));
+            render_app_to_png(
+                &app,
+                vp_top,
+                &out_dir.join(format!("p1_work_admit_{theme_name}.png")),
+            )?;
 
-            // 5. Merge Queue + Enqueue open
-            {
-                let mut app = make_live_app(CockpitTab::MergeQueue, dark);
-                app.mq_show_enqueue_form = true;
-                let ctx = format!("live-drawer mq_enqueue {suffix}");
-                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
-                render_app_to_png(
-                    &app,
-                    vp,
-                    &out_dir.join(format!("drawer_mq_enqueue_{suffix}")),
-                )?;
-            }
+            let vp_bot = Size::new(1100.0, 1200.0);
+            let ctx_bot = format!("p1-lower work_pagination_approvals theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp_bot, &tags, &ctx_bot));
+            render_app_to_png_scrolled(
+                &app,
+                vp_bot,
+                1.0,
+                &out_dir.join(format!("p1_work_lower_{theme_name}.png")),
+            )?;
+        }
 
-            // 6. Machines + Slurm submit panel visible (tall)
-            {
-                let app = make_live_app(CockpitTab::Machines, dark);
-                render_app_to_png(
-                    &app,
-                    Size::new(w, 1650.0),
-                    &out_dir.join(format!("drawer_machines_slurm_{suffix}")),
-                )?;
-            }
+        // B8. Panes lower half: + CONNECT HC drawer + Nudge bar + Rio Terminal + Takeover controls
+        {
+            let mut app = make_live_app(CockpitTab::Panes, dark);
+            app.hc_show_register_form = true;
+            attach_headless_rio(&mut app)?;
+            let vp = Size::new(1100.0, 2100.0);
+            let ctx = format!("p1-lower panes_rio_hc theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            render_app_to_png_scrolled(
+                &app,
+                vp,
+                1.0,
+                &out_dir.join(format!("p1_panes_lower_rio_hc_{theme_name}.png")),
+            )?;
+        }
 
-            // 7. Modules drawer open
+        // B9. Visual Editor: CAIRN PACKAGE + LOAD CAIRN PROJECT + Diagnostics + MD/JSON/NCL Export preview
+        {
+            let mut app = make_live_app(CockpitTab::Editor, dark);
+            let _ = app.update(Message::EditorSwitchDomain(EditorDomain::Cairn));
+            if let Some(repo) = app
+                .snapshot
+                .projects
+                .first()
+                .map(|pr| pr.repository.clone())
+                .or_else(|| {
+                    app.snapshot
+                        .cairn_changes
+                        .first()
+                        .map(|ch| ch.repository.clone())
+                })
             {
-                let mut app = make_live_app(CockpitTab::Machines, dark);
-                app.modules_drawer_open = true;
-                let ctx = format!("live-drawer modules {suffix}");
-                live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
-                render_app_to_png(&app, vp, &out_dir.join(format!("drawer_modules_{suffix}")))?;
+                let _ = app.update(Message::EditorLoadCairnProject(repo));
             }
+            let _ = app.update(Message::EditorSetExportFormat(
+                crate::graph_editor::ExportFormat::Markdown,
+            ));
+            app.editor_import_open = true;
+            let vp = Size::new(1100.0, 1500.0);
+            let ctx = format!("p1-lower editor_cairn_md theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            render_app_to_png(
+                &app,
+                vp,
+                &out_dir.join(format!("p1_editor_cairn_md_{theme_name}.png")),
+            )?;
+
+            let _ = app.update(Message::EditorSetExportFormat(
+                crate::graph_editor::ExportFormat::Json,
+            ));
+            render_app_to_png_scrolled(
+                &app,
+                vp,
+                1.0,
+                &out_dir.join(format!("p1_editor_cairn_json_{theme_name}.png")),
+            )?;
+
+            let _ = app.update(Message::EditorSwitchDomain(EditorDomain::Lattice));
+            let _ = app.update(Message::EditorSetExportFormat(
+                crate::graph_editor::ExportFormat::Nickel,
+            ));
+            let ctx_ncl = format!("p1-lower editor_lattice_ncl theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx_ncl));
+            render_app_to_png_scrolled(
+                &app,
+                vp,
+                1.0,
+                &out_dir.join(format!("p1_editor_lattice_ncl_{theme_name}.png")),
+            )?;
+        }
+
+        // B10. Egglog: Proof Receipt panel (PASS + FAIL)
+        {
+            let mut app = make_live_app(CockpitTab::Egglog, dark);
+            let _ = app.update(Message::RunEgglogOffline);
+            let vp = Size::new(1100.0, 1050.0);
+            let ctx_pass = format!("p1-lower egglog_pass theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx_pass));
+            render_app_to_png(
+                &app,
+                vp,
+                &out_dir.join(format!("p1_egglog_pass_{theme_name}.png")),
+            )?;
+
+            app.egglog_output = Some(
+                "FAILED: counterexample found — merge conflict between branch-a and branch-b on rule `gate_eval`\n  expected: Equivalent\n  actual: Divergent(2 nodes)"
+                    .to_owned(),
+            );
+            let ctx_fail = format!("p1-lower egglog_fail theme={theme_name}");
+            live_violations.extend(inspect_app_view(&app, vp, &tags, &ctx_fail));
+            render_app_to_png(
+                &app,
+                vp,
+                &out_dir.join(format!("p1_egglog_fail_{theme_name}.png")),
+            )?;
         }
     }
 
@@ -3873,5 +4143,139 @@ fn round3_runtime_invariants_cairn_lazy_archive_machines_drift_slots_and_editor_
         assert_eq!(ed_app.graph_editor.meta(nid).map(|m| m.timeout_ms), Some(0));
     }
 
+    Ok(())
+}
+
+#[test]
+fn pass1_narrow_800x600_and_lower_half_forms_drawers_pass_invariants() -> Result<(), String> {
+    let tags = WidgetTags::probe();
+    let mut violations = Vec::new();
+    let all_tabs = [
+        CockpitTab::Machines,
+        CockpitTab::Claims,
+        CockpitTab::Work,
+        CockpitTab::MergeQueue,
+        CockpitTab::Panes,
+        CockpitTab::Cairn,
+        CockpitTab::Editor,
+        CockpitTab::Egglog,
+    ];
+    let check_viewports = [
+        Size::new(800.0, 600.0),
+        Size::new(800.0, 2200.0),
+        Size::new(1100.0, 2300.0),
+    ];
+
+    for &tab in &all_tabs {
+        for &dark in &[false, true] {
+            let theme_name = if dark { "dark" } else { "paper" };
+            let mut app = build_populated_app(tab)?;
+            app.dark_mode = dark;
+            app.modules_drawer_open = true;
+
+            match tab {
+                CockpitTab::Machines => {
+                    // Dense app already populates slurm_status (with jobs), reconcile_plan,
+                    // remediation_preview, autoscale_decision, live_policy, workload_identity, finalizers.
+                }
+                CockpitTab::Claims => {
+                    app.claim_renew_session_input =
+                        "01a22d92-ae72-70c8-ad91-28a001425d56".to_owned();
+                }
+                CockpitTab::Work => {
+                    app.work_show_admit_form = true;
+                    if let Some(first_work) = app.snapshot.work.first() {
+                        app.work_inspected_key =
+                            Some(work_meta_key(&first_work.repository, &first_work.title));
+                    }
+                }
+                CockpitTab::MergeQueue => {
+                    app.mq_show_enqueue_form = true;
+                    app.mq_selected_pr = Some(706);
+                    app.mq_eject_confirm_open = true;
+                }
+                CockpitTab::Panes => {
+                    app.hc_show_register_form = true;
+                    attach_headless_rio(&mut app)?;
+                }
+                CockpitTab::Cairn => {
+                    app.projects_show_all = true;
+                    app.project_show_enroll_form = true;
+                    app.cairn_show_create_form = true;
+                    app.slurm_cairn_dag_open = true;
+                    attach_cairn_inspector(&mut app);
+                }
+                CockpitTab::Editor => {
+                    let _ = app.update(Message::EditorSwitchDomain(EditorDomain::Cairn));
+                    let _ = app.update(Message::EditorLoadCairnProject(
+                        "onixresearch/kiln".to_owned(),
+                    ));
+                    let _ = app.update(Message::EditorSetExportFormat(
+                        crate::graph_editor::ExportFormat::Markdown,
+                    ));
+                    app.editor_import_open = true;
+                }
+                CockpitTab::Egglog => {
+                    app.egglog_output = Some(
+                        "FAILED: counterexample found — merge conflict between branch-a and branch-b"
+                            .to_owned(),
+                    );
+                }
+            }
+
+            for &vp in &check_viewports {
+                let ctx = format!(
+                    "p1-offline tab={} {}x{} theme={theme_name}",
+                    tab.as_str(),
+                    vp.width as u32,
+                    vp.height as u32
+                );
+                violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+            }
+        }
+    }
+
+    // Also test Cairn Archived view at 800x600 & 1100x1600
+    for &dark in &[false, true] {
+        let mut app = build_populated_app(CockpitTab::Cairn)?;
+        app.dark_mode = dark;
+        let _ = app.update(Message::SetCairnStageFilter(CairnStageFilter::Archived));
+        for &vp in &[Size::new(800.0, 600.0), Size::new(1100.0, 1600.0)] {
+            let ctx = format!(
+                "p1-offline cairn_archived {}x{} dark={dark}",
+                vp.width as u32, vp.height as u32
+            );
+            violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+        }
+    }
+
+    // Also test Editor Lattice NCL & Cairn JSON export modes
+    for &dark in &[false, true] {
+        let mut app = build_populated_app(CockpitTab::Editor)?;
+        app.dark_mode = dark;
+        let _ = app.update(Message::EditorSetExportFormat(
+            crate::graph_editor::ExportFormat::Nickel,
+        ));
+        violations.extend(inspect_app_view(
+            &app,
+            Size::new(800.0, 1400.0),
+            &tags,
+            &format!("p1-offline editor_lattice_ncl 800x1400 dark={dark}"),
+        ));
+        let _ = app.update(Message::EditorSwitchDomain(EditorDomain::Cairn));
+        let _ = app.update(Message::EditorSetExportFormat(
+            crate::graph_editor::ExportFormat::Json,
+        ));
+        violations.extend(inspect_app_view(
+            &app,
+            Size::new(800.0, 1400.0),
+            &tags,
+            &format!("p1-offline editor_cairn_json 800x1400 dark={dark}"),
+        ));
+    }
+
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
     Ok(())
 }
