@@ -105,6 +105,50 @@ impl Drop for HcRioSession {
 }
 
 impl HcRioSession {
+    /// Construct an in-memory HTTP-snapshot Rio session for headless layout/UI tests
+    /// without spawning any PTY or background network thread.
+    #[cfg(test)]
+    pub fn new_headless_http_snapshot(
+        machine: &str,
+        pane_id: &str,
+        connection_id: &str,
+        cols: u16,
+        rows: u16,
+        sample_output: &str,
+    ) -> Result<Self, String> {
+        let cols = cols.clamp(MIN_SIDE, MAX_COLUMNS);
+        let rows = rows.clamp(MIN_SIDE, MAX_ROWS);
+        let mut terminal = RioTerminal::new(cols, rows, 256)
+            .map_err(|err| format!("failed to create headless RioTerminal: {err}"))?;
+        terminal.feed(sample_output.as_bytes());
+        let grid = terminal.snapshot();
+        Ok(Self {
+            machine: machine.to_owned(),
+            pane_id: pane_id.to_owned(),
+            connection_id: connection_id.to_owned(),
+            target_address: format!("{machine}:{pane_id}"),
+            interactive: false,
+            transport: HcTransportKind::HttpSnapshot,
+            terminal,
+            grid,
+            osc_summary: Some("agent=omp state=working".to_owned()),
+            last_error: None,
+            bytes_received: sample_output.len(),
+            needs_http_fallback: false,
+            http_truncated: false,
+            http_format: Some("ansi".to_owned()),
+            socket_path: None,
+            stream_url: None,
+            auth_header: None,
+            coordinator_stream_tried: true,
+            pty_master: None,
+            pty_writer: None,
+            pty_child: None,
+            rx: None,
+            stop_flag: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
     /// Attach to `(machine, pane_id)` via local `hc attach [--observe] --history 500 <addr>`
     /// (passing `HERDR_SOCKET=<socket_path>` when a per-user local socket is configured),
     /// automatically falling back to the coordinator SSE stream

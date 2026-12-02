@@ -131,6 +131,11 @@ impl CockpitApp {
                             .padding([6, 9])
                             .size(12)
                             .width(Length::FillPortion(3)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                    row![
                         button(
                             text(if form.dispatchable {
                                 "DISPATCHABLE"
@@ -138,22 +143,30 @@ impl CockpitApp {
                                 "OBSERVED"
                             })
                             .font(FONT_MONO_BOLD)
-                            .size(10),
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
                         )
                         .style(theme::action_button_style(p, form.dispatchable))
                         .padding([6, 10])
                         .on_press(Message::ToggleProjectEnrollMode),
-                        button(text("ENROLL").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::primary_button_style(p))
-                            .padding([6, 14])
-                            .on_press_maybe(
-                                perms
-                                    .can_manage_projects
-                                    .then_some(Message::SubmitProjectEnroll),
-                            ),
+                        horizontal_space(),
+                        button(
+                            text("ENROLL")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::primary_button_style(p))
+                        .padding([6, 14])
+                        .on_press_maybe(
+                            perms
+                                .can_manage_projects
+                                .then_some(Message::SubmitProjectEnroll),
+                        ),
                     ]
                     .spacing(8)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 ]
                 .spacing(8),
             )
@@ -201,53 +214,63 @@ impl CockpitApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("(no local checkout)");
 
-                let mut badges = row![
+                let mut header_strip = row![
+                    text(abbreviate_id(&proj.repository, 48))
+                        .font(FONT_MONO_BOLD)
+                        .size(12)
+                        .color(p.foreground)
+                        .wrapping(text::Wrapping::None),
+                    text(format!("({})", proj.project))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
                     signal_badge(p, mode_tone, mode_label.to_owned()),
                     signal_badge(p, SignalTone::Queued, source_label.to_owned()),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
                 if proj.cairn_detected {
-                    badges =
-                        badges.push(signal_badge(p, SignalTone::Success, "CAIRN ✓".to_owned()));
+                    header_strip = header_strip.push(signal_badge(
+                        p,
+                        SignalTone::Success,
+                        "CAIRN ✓".to_owned(),
+                    ));
                 }
                 if !proj.enabled {
-                    badges =
-                        badges.push(signal_badge(p, SignalTone::Warning, "DISABLED".to_owned()));
+                    header_strip = header_strip.push(signal_badge(
+                        p,
+                        SignalTone::Warning,
+                        "DISABLED".to_owned(),
+                    ));
                 }
 
                 let proj_row = row![
                     column![
-                        row![
-                            text(abbreviate_id(&proj.repository, 48))
-                                .font(FONT_MONO_BOLD)
-                                .size(12)
-                                .color(p.foreground),
-                            text(format!("({})", proj.project))
-                                .font(FONT_MONO)
-                                .size(11)
-                                .color(p.muted_foreground),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
+                        chip_strip(p, header_strip),
                         text(abbreviate_id(checkout_label, 84))
                             .font(FONT_MONO)
                             .size(10)
-                            .color(p.muted_foreground),
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     ]
-                    .spacing(2)
+                    .spacing(3)
                     .width(Length::Fill),
-                    badges,
-                    button(text("REMOVE").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::danger_button_style(p))
-                        .padding([4, 9])
-                        .on_press_maybe(perms.can_manage_projects.then(|| {
-                            Message::RequestMutation(PendingMutation::RemoveProject {
-                                repository: proj.repository.clone(),
-                                cancel_queued_work: false,
-                                expected_rv,
-                            })
-                        })),
+                    button(
+                        text("REMOVE")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([4, 9])
+                    .on_press_maybe(perms.can_manage_projects.then(|| {
+                        Message::RequestMutation(PendingMutation::RemoveProject {
+                            repository: proj.repository.clone(),
+                            cancel_queued_work: false,
+                            expected_rv,
+                        })
+                    })),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center)
@@ -611,11 +634,13 @@ impl CockpitApp {
                     text(&change.change_id)
                         .font(FONT_MONO_BOLD)
                         .size(13)
-                        .color(p.foreground),
+                        .color(p.foreground)
+                        .wrapping(text::Wrapping::None),
                     text(&change.repository)
                         .font(FONT_MONO)
                         .size(11)
-                        .color(p.muted_foreground),
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
@@ -626,11 +651,16 @@ impl CockpitApp {
                     self.snapshot.whoami.as_ref(),
                 );
                 if let Some(viewing_label) = format_viewing_indicator(&cairn_viewers) {
-                    title_row =
-                        title_row.push(text(viewing_label).font(FONT_MONO).size(10).color(p.info));
+                    title_row = title_row.push(
+                        text(viewing_label)
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.info)
+                            .wrapping(text::Wrapping::None),
+                    );
                 }
 
-                let mut info_col = column![title_row, chip_strip(p, stepper)]
+                let mut info_col = column![chip_strip(p, title_row), chip_strip(p, stepper)]
                     .spacing(6)
                     .width(Length::Fill);
 
@@ -706,19 +736,25 @@ impl CockpitApp {
                     })
                 }));
 
-                let card_row = row![
+                let card_col = column![
                     info_col,
-                    row![inspect_btn, validate_btn, promote_btn, archive_btn]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
+                    row![
+                        horizontal_space(),
+                        inspect_btn,
+                        validate_btn,
+                        promote_btn,
+                        archive_btn,
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 ]
-                .spacing(12)
-                .align_y(Alignment::Center)
+                .spacing(6)
                 .width(Length::Fill);
 
                 rows = rows
                     .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
-                    .push(container(card_row).padding([10, 16]).width(Length::Fill));
+                    .push(container(card_col).padding([10, 16]).width(Length::Fill));
             }
         }
 
@@ -1322,31 +1358,40 @@ impl CockpitApp {
                 );
             }
         }
-        let deps_row = row![
-            text("DEPENDENCIES:")
-                .font(FONT_MONO_BOLD)
-                .size(10)
-                .color(p.muted_foreground)
-                .wrapping(text::Wrapping::None),
-            chip_strip(p, dep_chips),
-            text_input("dep change-id", &self.cairn_depend_input)
-                .style(theme::input_style(p))
-                .on_input(Message::CairnDependInputChanged)
-                .padding([5, 8])
-                .size(11)
-                .width(Length::Fixed(180.0)),
-            button(
-                text("+ ADD DEP")
+        let deps_row = column![
+            row![
+                text("DEPENDENCIES:")
                     .font(FONT_MONO_BOLD)
                     .size(10)
+                    .color(p.muted_foreground)
                     .wrapping(text::Wrapping::None),
-            )
-            .style(theme::secondary_button_style(p))
-            .padding([5, 10])
-            .on_press_maybe(perms.can_write_cairn.then_some(Message::AddCairnDependency)),
+                chip_strip(p, dep_chips),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            row![
+                text_input("dep change-id", &self.cairn_depend_input)
+                    .style(theme::input_style(p))
+                    .on_input(Message::CairnDependInputChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fill),
+                button(
+                    text("+ ADD DEP")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 10])
+                .on_press_maybe(perms.can_write_cairn.then_some(Message::AddCairnDependency)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         ]
         .spacing(6)
-        .align_y(Alignment::Center)
         .width(Length::Fill);
 
         // Live Gate Validation box.
@@ -1422,78 +1467,92 @@ impl CockpitApp {
 
         // Promote controls + Archive button.
         let pform = &self.cairn_promote_form;
-        let promote_row = row![
-            text("PRIORITY")
-                .font(FONT_MONO)
-                .size(10)
-                .color(p.muted_foreground),
-            text_input("1..255", &pform.priority)
+        let promote_row = column![
+            row![
+                text("PRIORITY")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+                text_input("1..255", &pform.priority)
+                    .style(theme::input_style(p))
+                    .on_input(Message::CairnPromotePriorityChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(64.0)),
+                text("BUDGET")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::None),
+                text_input("1..10", &pform.budget_attempts)
+                    .style(theme::input_style(p))
+                    .on_input(Message::CairnPromoteBudgetChanged)
+                    .padding([5, 8])
+                    .size(11)
+                    .width(Length::Fixed(56.0)),
+                text_input(
+                    "Permitted paths (comma-sep, optional)",
+                    &pform.permitted_paths
+                )
                 .style(theme::input_style(p))
-                .on_input(Message::CairnPromotePriorityChanged)
+                .on_input(Message::CairnPromotePathsChanged)
                 .padding([5, 8])
                 .size(11)
-                .width(Length::Fixed(64.0)),
-            text("BUDGET")
-                .font(FONT_MONO)
-                .size(10)
-                .color(p.muted_foreground),
-            text_input("1..10", &pform.budget_attempts)
-                .style(theme::input_style(p))
-                .on_input(Message::CairnPromoteBudgetChanged)
-                .padding([5, 8])
-                .size(11)
-                .width(Length::Fixed(56.0)),
-            text_input(
-                "Permitted paths (comma-sep, optional)",
-                &pform.permitted_paths
-            )
-            .style(theme::input_style(p))
-            .on_input(Message::CairnPromotePathsChanged)
-            .padding([5, 8])
-            .size(11)
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
             .width(Length::Fill),
-            button(
-                text(if pform.interactive {
-                    "FLEET"
-                } else {
-                    "LATTICE"
-                })
-                .font(FONT_MONO_BOLD)
-                .size(10)
-                .wrapping(text::Wrapping::None),
-            )
-            .style(theme::action_button_style(p, pform.interactive))
-            .padding([5, 10])
-            .on_press(Message::ToggleCairnPromoteInteractive),
-            button(
-                text("PROMOTE TO WORK QUEUE")
+            row![
+                button(
+                    text(if pform.interactive {
+                        "FLEET"
+                    } else {
+                        "LATTICE"
+                    })
                     .font(FONT_MONO_BOLD)
                     .size(10)
                     .wrapping(text::Wrapping::None),
-            )
-            .style(theme::primary_button_style(p))
-            .padding([5, 12])
-            .on_press_maybe(
-                (!detail.archived && perms.can_write_cairn).then_some(Message::SubmitCairnPromote),
-            ),
-            button(
-                text("ARCHIVE CHANGE")
-                    .font(FONT_MONO_BOLD)
-                    .size(10)
-                    .wrapping(text::Wrapping::None),
-            )
-            .style(theme::danger_button_style(p))
-            .padding([5, 11])
-            .on_press_maybe((!detail.archived && perms.can_write_cairn).then(|| {
-                Message::RequestMutation(PendingMutation::CairnArchive {
-                    repository: detail.repository.clone(),
-                    change_id: detail.change_id.clone(),
-                    reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
-                })
-            })),
+                )
+                .style(theme::action_button_style(p, pform.interactive))
+                .padding([5, 10])
+                .on_press(Message::ToggleCairnPromoteInteractive),
+                horizontal_space(),
+                button(
+                    text("PROMOTE TO WORK QUEUE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::primary_button_style(p))
+                .padding([5, 12])
+                .on_press_maybe(
+                    (!detail.archived && perms.can_write_cairn)
+                        .then_some(Message::SubmitCairnPromote),
+                ),
+                button(
+                    text("ARCHIVE CHANGE")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::danger_button_style(p))
+                .padding([5, 11])
+                .on_press_maybe((!detail.archived && perms.can_write_cairn).then(|| {
+                    Message::RequestMutation(PendingMutation::CairnArchive {
+                        repository: detail.repository.clone(),
+                        change_id: detail.change_id.clone(),
+                        reason: Some(DEFAULT_CAIRN_ARCHIVE_REASON.to_owned()),
+                    })
+                })),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         ]
         .spacing(8)
-        .align_y(Alignment::Center);
+        .width(Length::Fill);
 
         body = body.push(
             container(

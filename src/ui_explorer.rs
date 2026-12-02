@@ -1,0 +1,2498 @@
+//! Bombadil-style headless property-based UI explorer & layout invariant fuzzer
+//! for `kiln-cockpit-gui`.
+//!
+//! Runs real `iced` 0.13 layout (`Widget::layout`) and `iced_tiny_skia` rendering
+//! (`Widget::draw`) headlessly against `CockpitApp::view()` with zero network or
+//! disk side effects, checking geometric, text-shaping, overlap, terminology, and
+//! behavioral state-machine invariants across all 8 views and 5 viewport sizes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use iced::advanced::graphics::text::Text as GraphicsText;
+use iced::advanced::layout::{Layout, Limits};
+use iced::advanced::renderer::{self};
+use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
+use iced::advanced::widget::{Id, Operation, Tree, tree};
+use iced::keyboard::{Key, Modifiers, key::Named};
+use iced::widget::{Space, button, scrollable, text, text_editor, text_input};
+use iced::{Element, Pixels, Point, Rectangle, Renderer, Size, Vector, mouse};
+use kiln_fleet_core::tokens::TokenRole;
+use kiln_fleet_core::wire_types::{
+    CallerWhoamiDto, FairnessStatusDto, HcConnectionProfileDto, PaneControlStateDto,
+    PresenceEntryDto, SlurmClusterStatusDto,
+};
+
+use crate::client::{MutationError, MutationOutcome, WatchStepOutcome};
+use crate::core::{
+    AutoscaleDecisionView, AutoscaleProviderKind, COCKPIT_MODULES, CairnArtifactTab,
+    CairnChangeDetailView, CairnChangeSummaryView, CairnStageFilter, CairnTaskItemView,
+    CairnValidationResultView, ClaimItemMeta, ClaimRow, CockpitModuleConfig, CockpitSnapshot,
+    CockpitTab, ConflictBanner, ConflictKind, FinalizerRow, HC_ALL_CONNECTION_ID, HerdrPaneMeta,
+    HerdrScrollMetrics, LivePolicyView, MachineConditionSummary, MachineRow, MergeQueueFilter,
+    MergeTrainActiveBatchView, MergeTrainAllowlistRuleView, MergeTrainBisectPhaseView,
+    MergeTrainBisectView, MergeTrainConflictLocationView, MergeTrainEntryView, MergeTrainEventView,
+    MergeTrainMetricsView, MergeTrainNextBatchPreviewView, MergeTrainPathMatchRuleView,
+    MergeTrainPolicySummaryView, MergeTrainSkippedPrPreviewView, MergeTrainStatusView, PaneRow,
+    PendingMutation, PrApprovalView, ProjectRecordView, ReconcilePlanSummary, RemediationPreview,
+    SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, WatchEventFrame, WatchPollBatch, WorkItemMeta,
+    WorkQueueSummary, WorkRow, WorkStatusFilter, WorkloadIdentityView, pane_meta_key,
+    work_meta_key,
+};
+use crate::graph_editor::{CairnNodeKind, EditorDomain, EditorNodeKind, LatticeNodeKind};
+use crate::rio_terminal::HcRioSession;
+use crate::views::FONT_SANS;
+use crate::{CockpitApp, Message};
+
+const VIEWPORTS: [(f32, f32); 5] = [
+    (900.0, 700.0),
+    (1100.0, 750.0),
+    (1280.0, 800.0),
+    (1440.0, 900.0),
+    (1920.0, 1080.0),
+];
+
+const HSCROLL_ID_STR: &str = "cockpit-hscroll";
+const EDGE_TOLERANCE_PX: f32 = 1.0;
+const TEXT_EDGE_TOLERANCE_PX: f32 = 1.5;
+const OVERLAP_TOLERANCE_PX: f32 = 1.0;
+const MIN_BUTTON_WIDTH_PX: f32 = 16.0;
+const MIN_BUTTON_HEIGHT_PX: f32 = 14.0;
+const MIN_INPUT_WIDTH_PX: f32 = 32.0;
+const MIN_INPUT_HEIGHT_PX: f32 = 16.0;
+const SQUISH_MAX_WIDTH_PX: f32 = 28.0;
+const SQUISH_MIN_HEIGHT_PX: f32 = 55.0;
+const RULE_THICKNESS_CUTOFF_PX: f32 = 4.0;
+
+#[derive(Clone, Debug)]
+struct WidgetTags {
+    button: tree::Tag,
+    text: tree::Tag,
+    text_input: tree::Tag,
+    text_editor: tree::Tag,
+    scrollable: tree::Tag,
+}
+
+impl WidgetTags {
+    fn probe() -> Self {
+        let btn: Element<'_, ()> = button(Space::new(0, 0)).into();
+        let txt: Element<'_, ()> = text("x").into();
+        let ti: Element<'_, ()> = text_input("", "").into();
+        let content = text_editor::Content::new();
+        let te: Element<'_, ()> = text_editor(&content).into();
+        let scr: Element<'_, ()> = scrollable(Space::new(0, 0)).into();
+        Self {
+            button: Tree::new(&btn).tag,
+            text: Tree::new(&txt).tag,
+            text_input: Tree::new(&ti).tag,
+            text_editor: Tree::new(&te).tag,
+            scrollable: Tree::new(&scr).tag,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScrolledRegion {
+    bounds: Rectangle,
+    content_bounds: Rectangle,
+    is_horizontal: bool,
+}
+
+struct ScrollableScanner {
+    hscroll_id: Id,
+    scrollables: Vec<ScrolledRegion>,
+}
+
+impl ScrollableScanner {
+    fn new() -> Self {
+        Self {
+            hscroll_id: Id::new(HSCROLL_ID_STR),
+            scrollables: Vec::new(),
+        }
+    }
+}
+
+impl Operation<()> for ScrollableScanner {
+    fn container(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        operate_on_children: &mut dyn FnMut(&mut dyn Operation<()>),
+    ) {
+        operate_on_children(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        _state: &mut dyn Scrollable,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        _translation: Vector,
+    ) {
+        let is_horizontal = id.is_some_and(|candidate| candidate == &self.hscroll_id);
+        self.scrollables.push(ScrolledRegion {
+            bounds,
+            content_bounds,
+            is_horizontal,
+        });
+    }
+
+    fn focusable(&mut self, _state: &mut dyn Focusable, _id: Option<&Id>) {}
+
+    fn text_input(&mut self, _state: &mut dyn TextInput, _id: Option<&Id>) {}
+
+    fn finish(&self) -> Outcome<()> {
+        Outcome::None
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DrawnTextSample {
+    content: String,
+    bounds: Rectangle,
+    clip_bounds: Rectangle,
+    min_bounds: Size,
+    from_canvas: bool,
+}
+
+#[derive(Clone, Debug)]
+struct InteractiveBox {
+    kind: &'static str,
+    bounds: Rectangle,
+    scroll_scope: usize,
+    label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ViolationKind {
+    InvalidBounds,
+    HorizontalOverflow,
+    VerticalTextSquish,
+    CrushedInteractive,
+    SiblingOverlap,
+    StaleTerminology,
+    BehavioralInvariant,
+}
+
+#[derive(Clone, Debug)]
+struct Violation {
+    kind: ViolationKind,
+    context: String,
+    detail: String,
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{:?}] {} :: {}", self.kind, self.context, self.detail)
+    }
+}
+
+fn rect_approx_eq(a: Rectangle, b: Rectangle) -> bool {
+    (a.x - b.x).abs() < 0.75
+        && (a.y - b.y).abs() < 0.75
+        && (a.width - b.width).abs() < 0.75
+        && (a.height - b.height).abs() < 0.75
+}
+
+fn rect_overlap_wh(a: Rectangle, b: Rectangle) -> (f32, f32) {
+    let left = a.x.max(b.x);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let top = a.y.max(b.y);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    ((right - left).max(0.0), (bottom - top).max(0.0))
+}
+
+fn rect_is_valid(r: Rectangle) -> bool {
+    r.x.is_finite()
+        && r.y.is_finite()
+        && r.width.is_finite()
+        && r.height.is_finite()
+        && r.width >= 0.0
+        && r.height >= 0.0
+}
+
+fn point_inside_rect(p: Point, r: Rectangle, tol: f32) -> bool {
+    p.x >= r.x - tol
+        && p.x <= r.x + r.width + tol
+        && p.y >= r.y - tol
+        && p.y <= r.y + r.height + tol
+}
+
+fn nearest_text_for_rect(rect: Rectangle, texts: &[DrawnTextSample]) -> String {
+    let mut matched: Vec<&str> = Vec::new();
+    for sample in texts {
+        let (ow, oh) = rect_overlap_wh(rect, sample.bounds);
+        if ow > 0.5 && oh > 0.5 {
+            let trimmed = sample.content.trim();
+            if !trimmed.is_empty() {
+                matched.push(trimmed);
+                if matched.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if matched.is_empty() {
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        let mut best: Option<(f32, &str)> = None;
+        for sample in texts {
+            let sx = sample.bounds.x + sample.bounds.width * 0.5;
+            let sy = sample.bounds.y + sample.bounds.height * 0.5;
+            let dist = (cx - sx).hypot(cy - sy);
+            if dist < 120.0
+                && best.is_none_or(|(best_d, _)| dist < best_d)
+                && !sample.content.trim().is_empty()
+            {
+                best = Some((dist, sample.content.trim()));
+            }
+        }
+        if let Some((_, snippet)) = best {
+            return format!("near '{snippet}'");
+        }
+        return "(no text)".to_owned();
+    }
+    let joined = matched.join(" | ");
+    let truncated: String = joined.chars().take(72).collect();
+    format!("'{truncated}'")
+}
+
+fn extract_drawn_texts(renderer: &mut Renderer) -> Vec<DrawnTextSample> {
+    let mut out = Vec::new();
+    for layer in renderer.layers() {
+        for item in &layer.text {
+            let item_clip = item.clip_bounds();
+            let item_tx = item.transformation();
+            for txt in item.as_slice() {
+                match txt {
+                    GraphicsText::Paragraph {
+                        paragraph,
+                        position,
+                        clip_bounds,
+                        transformation,
+                        ..
+                    } => {
+                        let tx = *transformation * item_tx;
+                        let mut pos = *position * tx;
+                        let min_bounds = paragraph.min_bounds * tx.scale_factor();
+                        match paragraph.horizontal_alignment {
+                            iced::alignment::Horizontal::Center => pos.x -= min_bounds.width * 0.5,
+                            iced::alignment::Horizontal::Right => pos.x -= min_bounds.width,
+                            iced::alignment::Horizontal::Left => {}
+                        }
+                        match paragraph.vertical_alignment {
+                            iced::alignment::Vertical::Center => pos.y -= min_bounds.height * 0.5,
+                            iced::alignment::Vertical::Bottom => pos.y -= min_bounds.height,
+                            iced::alignment::Vertical::Top => {}
+                        }
+                        let clip = (*clip_bounds * tx)
+                            .intersection(&item_clip)
+                            .unwrap_or(*clip_bounds * tx);
+                        let content = paragraph
+                            .upgrade()
+                            .map(|p| {
+                                p.buffer()
+                                    .lines
+                                    .iter()
+                                    .map(|line| line.text())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        out.push(DrawnTextSample {
+                            content,
+                            bounds: Rectangle::new(pos, min_bounds),
+                            clip_bounds: clip,
+                            min_bounds,
+                            from_canvas: false,
+                        });
+                    }
+                    GraphicsText::Cached {
+                        content,
+                        bounds,
+                        clip_bounds,
+                        ..
+                    } => {
+                        let b = *bounds * item_tx;
+                        out.push(DrawnTextSample {
+                            content: content.clone(),
+                            bounds: b,
+                            clip_bounds: *clip_bounds * item_tx,
+                            min_bounds: b.size(),
+                            from_canvas: true,
+                        });
+                    }
+                    GraphicsText::Editor {
+                        editor,
+                        position,
+                        clip_bounds,
+                        transformation,
+                        ..
+                    } => {
+                        let tx = *transformation * item_tx;
+                        let pos = *position * tx;
+                        let clip = (*clip_bounds * tx)
+                            .intersection(&item_clip)
+                            .unwrap_or(*clip_bounds * tx);
+                        let _ = editor;
+                        out.push(DrawnTextSample {
+                            content: String::new(),
+                            bounds: Rectangle::new(pos, clip.size()),
+                            clip_bounds: clip,
+                            min_bounds: Size::ZERO,
+                            from_canvas: false,
+                        });
+                    }
+                    GraphicsText::Raw { .. } => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+struct WalkCtx<'a> {
+    tags: &'a WidgetTags,
+    viewport: Size,
+    context_label: &'a str,
+    scrollables: &'a [ScrolledRegion],
+    drawn_texts: &'a [DrawnTextSample],
+    interactives: Vec<InteractiveBox>,
+    violations: Vec<Violation>,
+    next_scroll_scope: usize,
+    hscroll_rects: Vec<Rectangle>,
+    input_or_editor_rects: Vec<Rectangle>,
+}
+
+fn layout_max_depth(layout: Layout<'_>) -> usize {
+    let mut best = 0usize;
+    for child in layout.children() {
+        best = best.max(1 + layout_max_depth(child));
+    }
+    best
+}
+
+fn tree_max_depth(tree: &Tree) -> usize {
+    let mut best = 0usize;
+    for child in &tree.children {
+        best = best.max(1 + tree_max_depth(child));
+    }
+    best
+}
+
+impl<'a> WalkCtx<'a> {
+    fn is_hscroll_node(&self, bounds: Rectangle, child_layouts: &[Layout<'_>]) -> bool {
+        let Some(first_child) = child_layouts.first() else {
+            return false;
+        };
+        if child_layouts.len() != 1 {
+            return false;
+        }
+        self.scrollables.iter().any(|s| {
+            s.is_horizontal
+                && rect_approx_eq(s.bounds, bounds)
+                && rect_approx_eq(s.content_bounds, first_child.bounds())
+        })
+    }
+
+    fn is_any_scrollable_node(&self, bounds: Rectangle, child_layouts: &[Layout<'_>]) -> bool {
+        let Some(first_child) = child_layouts.first() else {
+            return false;
+        };
+        if child_layouts.len() != 1 {
+            return false;
+        }
+        self.scrollables.iter().any(|s| {
+            rect_approx_eq(s.bounds, bounds)
+                && rect_approx_eq(s.content_bounds, first_child.bounds())
+        })
+    }
+
+    fn walk(
+        &mut self,
+        layout: Layout<'_>,
+        tree: Option<&Tree>,
+        in_hscroll: bool,
+        in_input_or_editor: bool,
+        active_left: f32,
+        active_right: f32,
+        scroll_scope: usize,
+        depth: usize,
+    ) {
+        let bounds = layout.bounds();
+
+        // 1. Validity check: no NaN / infinite / negative dimensions
+        if !rect_is_valid(bounds) {
+            self.violations.push(Violation {
+                kind: ViolationKind::InvalidBounds,
+                context: self.context_label.to_owned(),
+                detail: format!("invalid node bounds at depth {depth}: {bounds:?}"),
+            });
+            return;
+        }
+
+        let child_layouts: Vec<Layout<'_>> = layout.children().collect();
+        let child_is_scrollable = child_layouts.first().is_some_and(|c| {
+            let grand: Vec<Layout<'_>> = c.children().collect();
+            self.is_any_scrollable_node(c.bounds(), &grand)
+        });
+        let is_scrollable = !child_is_scrollable
+            && tree.is_some_and(|t| t.tag == self.tags.scrollable)
+            && self.is_any_scrollable_node(bounds, &child_layouts);
+        let is_hscroll = is_scrollable && self.is_hscroll_node(bounds, &child_layouts);
+
+        // `iced::widget::Container` wraps its content in a Layout::Node without adding
+        // a Tree node (its Tree IS its content's Tree). Detect transparent container
+        // wrappers so Tree stays aligned with Layout through arbitrary nesting.
+        let is_transparent_container = if let Some(t) = tree {
+            child_layouts.len() == 1
+                && !is_scrollable
+                && t.tag != self.tags.button
+                && t.tag != self.tags.text_input
+                && t.tag != self.tags.text_editor
+                && t.tag != self.tags.text
+                && (child_is_scrollable
+                    || t.children.len() != 1
+                    || layout_max_depth(layout) > tree_max_depth(t))
+        } else {
+            false
+        };
+
+        let effective_tree = if is_transparent_container { None } else { tree };
+        let is_button = effective_tree.is_some_and(|t| t.tag == self.tags.button);
+        let is_text = effective_tree.is_some_and(|t| t.tag == self.tags.text);
+        let is_text_input = effective_tree.is_some_and(|t| t.tag == self.tags.text_input);
+        let is_text_editor = effective_tree.is_some_and(|t| t.tag == self.tags.text_editor);
+
+        if is_hscroll {
+            self.hscroll_rects.push(bounds);
+        }
+        if is_text_input || is_text_editor {
+            self.input_or_editor_rects.push(bounds);
+        }
+
+        // 2. Horizontal overflow / right-edge clipping check (for non-horizontally-scrollable widgets)
+        if !in_hscroll && !in_input_or_editor && bounds.width > 0.0 && bounds.height > 0.0 {
+            let right = bounds.x + bounds.width;
+            if right > self.viewport.width + EDGE_TOLERANCE_PX {
+                let label = nearest_text_for_rect(bounds, self.drawn_texts);
+                self.violations.push(Violation {
+                    kind: ViolationKind::HorizontalOverflow,
+                    context: self.context_label.to_owned(),
+                    detail: format!(
+                        "widget overflows viewport right ({right:.1} > {:.1}) bounds={bounds:?} {label}",
+                        self.viewport.width
+                    ),
+                });
+            } else if right > active_right + EDGE_TOLERANCE_PX {
+                let label = nearest_text_for_rect(bounds, self.drawn_texts);
+                self.violations.push(Violation {
+                    kind: ViolationKind::HorizontalOverflow,
+                    context: self.context_label.to_owned(),
+                    detail: format!(
+                        "widget overflows parent right ({right:.1} > {active_right:.1}) bounds={bounds:?} {label}"
+                    ),
+                });
+            }
+            if bounds.x < active_left - EDGE_TOLERANCE_PX {
+                let label = nearest_text_for_rect(bounds, self.drawn_texts);
+                self.violations.push(Violation {
+                    kind: ViolationKind::HorizontalOverflow,
+                    context: self.context_label.to_owned(),
+                    detail: format!(
+                        "widget overflows parent left ({:.1} < {active_left:.1}) bounds={bounds:?} {label}",
+                        bounds.x
+                    ),
+                });
+            }
+        }
+
+        // 3. Crushed interactive elements check + interactive registry
+        if is_button {
+            let label = nearest_text_for_rect(bounds, self.drawn_texts);
+            if bounds.width < MIN_BUTTON_WIDTH_PX || bounds.height < MIN_BUTTON_HEIGHT_PX {
+                self.violations.push(Violation {
+                    kind: ViolationKind::CrushedInteractive,
+                    context: self.context_label.to_owned(),
+                    detail: format!(
+                        "button crushed to {:.1}x{:.1} {label}",
+                        bounds.width, bounds.height
+                    ),
+                });
+            }
+            if !in_hscroll {
+                // Check that single-line button text actually clipped within this button fits inside button width
+                for sample in self.drawn_texts {
+                    if sample.from_canvas || sample.content.trim().is_empty() {
+                        continue;
+                    }
+                    let (clip_ow, clip_oh) = rect_overlap_wh(sample.clip_bounds, bounds);
+                    if clip_ow <= 1.0 || clip_oh <= 1.0 {
+                        continue;
+                    }
+                    let center = Point::new(
+                        sample.bounds.x + sample.bounds.width.min(bounds.width) * 0.5,
+                        sample.bounds.y + sample.bounds.height * 0.5,
+                    );
+                    if point_inside_rect(center, bounds, 1.0)
+                        && point_inside_rect(center, sample.clip_bounds, 1.0)
+                        && !sample.content.contains('\n')
+                        && sample.min_bounds.width > bounds.width + 2.5
+                    {
+                        self.violations.push(Violation {
+                            kind: ViolationKind::HorizontalOverflow,
+                            context: self.context_label.to_owned(),
+                            detail: format!(
+                                "button label '{}' text width {:.1} overflows button width {:.1} (bounds={bounds:?})",
+                                sample.content.trim(),
+                                sample.min_bounds.width,
+                                bounds.width
+                            ),
+                        });
+                    }
+                }
+            }
+            self.interactives.push(InteractiveBox {
+                kind: "button",
+                bounds,
+                scroll_scope,
+                label,
+            });
+        }
+        if is_text_input {
+            let label = nearest_text_for_rect(bounds, self.drawn_texts);
+            if bounds.width < MIN_INPUT_WIDTH_PX || bounds.height < MIN_INPUT_HEIGHT_PX {
+                self.violations.push(Violation {
+                    kind: ViolationKind::CrushedInteractive,
+                    context: self.context_label.to_owned(),
+                    detail: format!(
+                        "text_input crushed to {:.1}x{:.1} {label}",
+                        bounds.width, bounds.height
+                    ),
+                });
+            }
+            self.interactives.push(InteractiveBox {
+                kind: "text_input",
+                bounds,
+                scroll_scope,
+                label,
+            });
+        }
+
+        // 4. Vertical 1-char text squish check on leaf text / narrow badge nodes
+        let is_leaf = child_layouts.is_empty();
+        if (is_text || (is_leaf && !is_text_input && !is_text_editor))
+            && bounds.width > RULE_THICKNESS_CUTOFF_PX
+            && bounds.width < SQUISH_MAX_WIDTH_PX
+            && bounds.height > SQUISH_MIN_HEIGHT_PX
+        {
+            let label = nearest_text_for_rect(bounds, self.drawn_texts);
+            self.violations.push(Violation {
+                kind: ViolationKind::VerticalTextSquish,
+                context: self.context_label.to_owned(),
+                detail: format!(
+                    "narrow vertical tower {:.1}x{:.1} at ({:.1}, {:.1}) {label}",
+                    bounds.width, bounds.height, bounds.x, bounds.y
+                ),
+            });
+        }
+
+        // 5. Sibling overlap check (direct children of a layout container)
+        if child_layouts.len() > 1 && !is_text_input && !is_text_editor {
+            for (i, a) in child_layouts.iter().enumerate() {
+                let ba = a.bounds();
+                if ba.width <= 0.5 || ba.height <= 0.5 {
+                    continue;
+                }
+                for b in child_layouts.iter().skip(i + 1) {
+                    let bb = b.bounds();
+                    if bb.width <= 0.5 || bb.height <= 0.5 {
+                        continue;
+                    }
+                    let (ow, oh) = rect_overlap_wh(ba, bb);
+                    if ow > OVERLAP_TOLERANCE_PX && oh > OVERLAP_TOLERANCE_PX {
+                        let la = nearest_text_for_rect(ba, self.drawn_texts);
+                        let lb = nearest_text_for_rect(bb, self.drawn_texts);
+                        self.violations.push(Violation {
+                            kind: ViolationKind::SiblingOverlap,
+                            context: self.context_label.to_owned(),
+                            detail: format!(
+                                "siblings overlap by {ow:.1}x{oh:.1}px: {ba:?} ({la}) vs {bb:?} ({lb})"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Determine bounds propagated to children
+        let next_in_hscroll = in_hscroll || is_hscroll;
+        let next_in_input = in_input_or_editor || is_text_input || is_text_editor;
+        let next_scope = if is_scrollable {
+            self.next_scroll_scope += 1;
+            self.next_scroll_scope
+        } else {
+            scroll_scope
+        };
+        let next_left = if next_in_hscroll {
+            f32::NEG_INFINITY
+        } else {
+            active_left.max(bounds.x)
+        };
+        let next_right = if next_in_hscroll {
+            f32::INFINITY
+        } else {
+            active_right.min(bounds.x + bounds.width)
+        };
+
+        // Recurse into children, keeping Tree aligned across transparent Container wrappers
+        let child_count = child_layouts.len();
+        for (idx, child_layout) in child_layouts.into_iter().enumerate() {
+            let child_tree = if is_transparent_container {
+                tree
+            } else {
+                tree.and_then(|t| {
+                    if t.children.len() == child_count {
+                        t.children.get(idx)
+                    } else {
+                        None
+                    }
+                })
+            };
+            self.walk(
+                child_layout,
+                child_tree,
+                next_in_hscroll,
+                next_in_input,
+                next_left,
+                next_right,
+                next_scope,
+                depth + 1,
+            );
+        }
+    }
+
+    fn finalize_global_checks(&mut self) {
+        // A. Vertical scrollables must never overflow horizontally!
+        for region in self.scrollables {
+            if !region.is_horizontal
+                && region.content_bounds.width > region.bounds.width + EDGE_TOLERANCE_PX
+            {
+                let label = nearest_text_for_rect(region.bounds, self.drawn_texts);
+                self.violations.push(Violation {
+                    kind: ViolationKind::HorizontalOverflow,
+                    context: self.context_label.to_owned(),
+                    detail: format!(
+                        "vertical scrollable content_width {:.1} exceeds bounds_width {:.1} (bounds={:?}) {label}",
+                        region.content_bounds.width, region.bounds.width, region.bounds
+                    ),
+                });
+            }
+        }
+
+        // B. Interactive widgets within the same scroll scope must never overlap!
+        for (i, a) in self.interactives.iter().enumerate() {
+            for b in self.interactives.iter().skip(i + 1) {
+                if a.scroll_scope != b.scroll_scope {
+                    continue;
+                }
+                let (ow, oh) = rect_overlap_wh(a.bounds, b.bounds);
+                if ow > OVERLAP_TOLERANCE_PX && oh > OVERLAP_TOLERANCE_PX {
+                    self.violations.push(Violation {
+                        kind: ViolationKind::SiblingOverlap,
+                        context: self.context_label.to_owned(),
+                        detail: format!(
+                            "interactive overlap ({ow:.1}x{oh:.1}px): {} {:?} ({}) vs {} {:?} ({})",
+                            a.kind, a.bounds, a.label, b.kind, b.bounds, b.label
+                        ),
+                    });
+                }
+            }
+        }
+
+        // C. Drawn text checks: stale terminology, vertical 1-char squish, and viewport right-edge clipping
+        for sample in self.drawn_texts {
+            let trimmed = sample.content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.to_ascii_lowercase().contains("cordon") {
+                self.violations.push(Violation {
+                    kind: ViolationKind::StaleTerminology,
+                    context: self.context_label.to_owned(),
+                    detail: format!("stale 'cordon'/'uncordon' text rendered: '{trimmed}'"),
+                });
+            }
+            if !sample.from_canvas {
+                let inside_hscroll = self.hscroll_rects.iter().any(|hr| {
+                    sample.bounds.y >= hr.y - 2.0
+                        && sample.bounds.y <= hr.y + hr.height + 2.0
+                        && sample.clip_bounds.x >= hr.x - 1.5
+                        && sample.clip_bounds.x + sample.clip_bounds.width <= hr.x + hr.width + 1.5
+                });
+                let inside_input = self.input_or_editor_rects.iter().any(|ir| {
+                    let (ow, oh) = rect_overlap_wh(sample.bounds, *ir);
+                    ow > 0.5 && oh > 0.5
+                });
+                if trimmed.chars().count() >= 3
+                    && sample.min_bounds.width > RULE_THICKNESS_CUTOFF_PX
+                    && sample.min_bounds.width < SQUISH_MAX_WIDTH_PX
+                    && sample.min_bounds.height > SQUISH_MIN_HEIGHT_PX
+                {
+                    let snippet: String = trimmed.chars().take(48).collect();
+                    self.violations.push(Violation {
+                        kind: ViolationKind::VerticalTextSquish,
+                        context: self.context_label.to_owned(),
+                        detail: format!(
+                            "text paragraph squished vertically ({:.1}x{:.1}): '{snippet}'",
+                            sample.min_bounds.width, sample.min_bounds.height
+                        ),
+                    });
+                }
+                if !inside_hscroll
+                    && !inside_input
+                    && sample.bounds.x + sample.min_bounds.width
+                        > self.viewport.width + TEXT_EDGE_TOLERANCE_PX
+                {
+                    let snippet: String = trimmed.chars().take(48).collect();
+                    self.violations.push(Violation {
+                        kind: ViolationKind::HorizontalOverflow,
+                        context: self.context_label.to_owned(),
+                        detail: format!(
+                            "text paints past viewport right ({:.1} > {:.1}): '{snippet}'",
+                            sample.bounds.x + sample.min_bounds.width,
+                            self.viewport.width
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn inspect_app_view(
+    app: &CockpitApp,
+    viewport: Size,
+    tags: &WidgetTags,
+    context_label: &str,
+) -> Vec<Violation> {
+    let mut renderer = Renderer::new(FONT_SANS, Pixels(14.0));
+    let theme = app.theme();
+    let element = app.view();
+    let mut tree = Tree::new(&element);
+    let limits = Limits::new(Size::ZERO, viewport);
+    let node = element.as_widget().layout(&mut tree, &renderer, &limits);
+    let layout = Layout::new(&node);
+
+    // 1. Scan scrollables via iced Operation
+    let mut scanner = ScrollableScanner::new();
+    element
+        .as_widget()
+        .operate(&mut tree, layout, &renderer, &mut scanner);
+
+    // 2. Render into tiny-skia layers (exercises all canvas draws + text shaping!)
+    let viewport_rect = Rectangle::with_size(viewport);
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        layout,
+        mouse::Cursor::Unavailable,
+        &viewport_rect,
+    );
+    let drawn_texts = extract_drawn_texts(&mut renderer);
+
+    // 3. Walk layout + tree and check all invariants
+    let mut ctx = WalkCtx {
+        tags,
+        viewport,
+        context_label,
+        scrollables: &scanner.scrollables,
+        drawn_texts: &drawn_texts,
+        interactives: Vec::new(),
+        violations: Vec::new(),
+        next_scroll_scope: 0,
+        hscroll_rects: Vec::new(),
+        input_or_editor_rects: Vec::new(),
+    };
+    ctx.walk(layout, Some(&tree), false, false, 0.0, viewport.width, 0, 0);
+    ctx.finalize_global_checks();
+    if ctx.interactives.is_empty() {
+        ctx.violations.push(Violation {
+            kind: ViolationKind::BehavioralInvariant,
+            context: context_label.to_owned(),
+            detail: "tree alignment lost: zero interactive widgets detected in view".to_owned(),
+        });
+    }
+    ctx.violations
+}
+
+/// Construct a dense, realistic Kiln Factory snapshot with 15 enrolled repos,
+/// 220 queued work items, active merge train with conflict groups & bisect lanes,
+/// long repo/change names, active swarms/panes, machines with drift/pause/taints/conditions,
+/// Cairn DAGs, and Slurm cluster + jobs.
+fn dense_cockpit_snapshot() -> Result<CockpitSnapshot, String> {
+    let now_ms = crate::client::unix_now_ms();
+
+    let repos = [
+        ("onixresearch/kiln", "kiln"),
+        ("onixresearch/kiln-cockpit-gui", "kiln-cockpit-gui"),
+        ("onixresearch/onix-core", "onix-core"),
+        ("onixresearch/herdr-core", "herdr-core"),
+        ("onixresearch/lattice-ci", "lattice-ci"),
+        ("onixresearch/aspen-microvm", "aspen-microvm"),
+        ("onixresearch/mantle-storage", "mantle-storage"),
+        ("onixresearch/cairn-lifecycle", "cairn-lifecycle"),
+        ("onixresearch/noble-lang", "noble-lang"),
+        ("onixresearch/rsi-lab", "rsi-lab"),
+        ("onixresearch/rat-nodegraph", "rat-nodegraph"),
+        ("onixresearch/meteorite-ui", "meteorite-ui"),
+        ("onixresearch/egglog-verifier", "egglog-verifier"),
+        ("onixresearch/nix-factory-infra", "nix-factory-infra"),
+        (
+            "onixresearch/ultra-long-repository-name-stress-test",
+            "ultra-long-repo",
+        ),
+    ];
+
+    let machines = vec![
+        MachineRow {
+            name: "britton-desktop-primary-workstation".to_owned(),
+            health: "available".to_owned(),
+            draining: false,
+            cpu_pct: Some(42),
+            mem_pct: Some(58),
+            gpu_pct: Some(31),
+            overloaded: false,
+            free_slots: 6,
+            cap_slots: 12,
+            drift_state: Some("in_sync".to_owned()),
+            drift_detail: Some("rev 48fa219c matches main generation 812".to_owned()),
+            conditions: vec![
+                MachineConditionSummary {
+                    kind: "Ready".to_owned(),
+                    status: "True".to_owned(),
+                    observed_generation: Some(812),
+                    reason: String::new(),
+                },
+                MachineConditionSummary {
+                    kind: "MemoryPressure".to_owned(),
+                    status: "False".to_owned(),
+                    observed_generation: Some(812),
+                    reason: String::new(),
+                },
+                MachineConditionSummary {
+                    kind: "DiskPressure".to_owned(),
+                    status: "False".to_owned(),
+                    observed_generation: Some(812),
+                    reason: String::new(),
+                },
+                MachineConditionSummary {
+                    kind: "NixDaemonHealthy".to_owned(),
+                    status: "True".to_owned(),
+                    observed_generation: Some(812),
+                    reason: String::new(),
+                },
+            ],
+            pause_reason: None,
+            taint_count: 0,
+        },
+        MachineRow {
+            name: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+            health: "available".to_owned(),
+            draining: true,
+            cpu_pct: Some(92),
+            mem_pct: Some(88),
+            gpu_pct: Some(97),
+            overloaded: true,
+            free_slots: 0,
+            cap_slots: 16,
+            drift_state: Some("drifted".to_owned()),
+            drift_detail: Some(
+                "generation 799 != target 812 (pending kernel + cuda-12.6 activation on reboot)"
+                    .to_owned(),
+            ),
+            conditions: vec![
+                MachineConditionSummary {
+                    kind: "Ready".to_owned(),
+                    status: "True".to_owned(),
+                    observed_generation: Some(799),
+                    reason: String::new(),
+                },
+                MachineConditionSummary {
+                    kind: "Degraded".to_owned(),
+                    status: "True".to_owned(),
+                    observed_generation: Some(799),
+                    reason: "gpu thermal throttling on device 1 (87C)".to_owned(),
+                },
+                MachineConditionSummary {
+                    kind: "NixStorePressure".to_owned(),
+                    status: "True".to_owned(),
+                    observed_generation: Some(799),
+                    reason: "92% store usage — gc scheduled".to_owned(),
+                },
+                MachineConditionSummary {
+                    kind: "SlurmNodeOnline".to_owned(),
+                    status: "True".to_owned(),
+                    observed_generation: Some(799),
+                    reason: String::new(),
+                },
+                MachineConditionSummary {
+                    kind: "HerdrDaemon".to_owned(),
+                    status: "True".to_owned(),
+                    observed_generation: Some(799),
+                    reason: String::new(),
+                },
+            ],
+            pause_reason: Some(
+                "operator paused during NixOS 25.05 GPU driver validation window".to_owned(),
+            ),
+            taint_count: 3,
+        },
+        MachineRow {
+            name: "aspen4-aarch64-builder-node".to_owned(),
+            health: "unavailable".to_owned(),
+            draining: false,
+            cpu_pct: None,
+            mem_pct: None,
+            gpu_pct: None,
+            overloaded: false,
+            free_slots: 0,
+            cap_slots: 8,
+            drift_state: Some("degraded".to_owned()),
+            drift_detail: Some("heartbeat missed 94s ago; tailscale peer unreachable".to_owned()),
+            conditions: vec![MachineConditionSummary {
+                kind: "Ready".to_owned(),
+                status: "False".to_owned(),
+                observed_generation: Some(805),
+                reason: "heartbeat timeout exceeded 60s threshold".to_owned(),
+            }],
+            pause_reason: Some("auto-paused after 3 consecutive probe failures".to_owned()),
+            taint_count: 2,
+        },
+    ];
+
+    let mut claims = Vec::new();
+    let mut claim_meta = BTreeMap::new();
+    for i in 0..10usize {
+        let (repo, _) = repos
+            .get(i % repos.len())
+            .copied()
+            .unwrap_or(("onixresearch/kiln", "kiln"));
+        let id = format!("claim-{i:03}-deadbeefcafebabe");
+        let scope =
+            format!("{repo} crates/kiln-web-service/src/components/module_{i:02}_subsystem");
+        claims.push(ClaimRow {
+            identity: id.clone(),
+            fence: 1900 + i as u64,
+            scope,
+            holder: format!("antigravity on aspen3, session agy-session-{i:02}"),
+            purpose: format!(
+                "Implementing deterministic layout verification and property-based fuzzer pass #{i}"
+            ),
+        });
+        let ttl_offset_ms = match i % 3 {
+            0 => 4 * 60 * 1_000,
+            1 => 18 * 60 * 1_000,
+            _ => 55 * 60 * 1_000,
+        };
+        claim_meta.insert(
+            id,
+            ClaimItemMeta {
+                expires_ms: Some(now_ms.saturating_add(ttl_offset_ms)),
+                session: Some(format!("agy-session-{:02}", i % 4)),
+                tool: Some("antigravity".to_owned()),
+                host: Some("aspen3".to_owned()),
+            },
+        );
+    }
+
+    let tokens = vec![
+        crate::core::ApiTokenView {
+            token_id: "tok_0196f8e2a7b4c9d0e1f2a3b4c5d6e7f8".to_owned(),
+            label: "britton-desktop-operator-primary".to_owned(),
+            owner: "britton".to_owned(),
+            role: "admin".to_owned(),
+            allowed_repos: vec![
+                "onixresearch/kiln".to_owned(),
+                "onixresearch/kiln-cockpit-gui".to_owned(),
+                "onixresearch/onix-core".to_owned(),
+            ],
+            created_ms: now_ms.saturating_sub(86_400_000),
+            expires_ms: now_ms.saturating_add(86_400_000 * 30),
+            revoked_at_ms: None,
+        },
+        crate::core::ApiTokenView {
+            token_id: "tok_revoked_99112233445566778899".to_owned(),
+            label: "old-ci-runner-token".to_owned(),
+            owner: "ci-bot".to_owned(),
+            role: "operator".to_owned(),
+            allowed_repos: vec!["onixresearch/lattice-ci".to_owned()],
+            created_ms: now_ms.saturating_sub(86_400_000 * 10),
+            expires_ms: now_ms.saturating_add(86_400_000),
+            revoked_at_ms: Some(now_ms.saturating_sub(3_600_000)),
+        },
+    ];
+
+    let mut work = Vec::new();
+    let mut work_meta = BTreeMap::new();
+    for i in 0..220usize {
+        let (repo, slug) = repos
+            .get(i % repos.len())
+            .copied()
+            .unwrap_or(("onixresearch/kiln", "kiln"));
+        let title = format!(
+            "[{slug}] Fix deterministic reconciliation edge case #{i:03} across multi-host merge train and cairn pipeline"
+        );
+        let blocked = i % 9 == 0;
+        let exhausted = !blocked && i % 7 == 0;
+        let interactive = i % 4 != 0;
+        let priority = (10 + (i as u64 * 17) % 120).max(1);
+        work.push(WorkRow {
+            repository: repo.to_owned(),
+            title: title.clone(),
+            priority,
+            interactive,
+            blocked,
+            ..WorkRow::default()
+        });
+        let key = work_meta_key(repo, &title);
+        work_meta.insert(
+            key,
+            WorkItemMeta {
+                identity: format!("work-{i:04}-abcdef123456"),
+                work_id: format!("wrk_{i:04}_0196f8"),
+                requested_outcome: Some(format!(
+                    "Ensure {slug} passes full cargo test + clippy + layout property suite without regressions"
+                )),
+                revision: Some(800 + i as u64),
+                sources: vec![format!("cairn:{slug}-change-{i:03}"), "github:pr".to_owned()],
+                exhausted,
+                attempt_count: if exhausted { 3 } else { (i % 3) as u32 },
+                budget_attempts: Some(3),
+                dispatch_target: if blocked {
+                    "blocked".to_owned()
+                } else if interactive {
+                    "fleet".to_owned()
+                } else {
+                    "lattice".to_owned()
+                },
+                deferral_reason: blocked.then(|| "waiting on claim fence #1901".to_owned()),
+                permitted_paths: vec![
+                    format!("crates/{slug}/src"),
+                    "docs/architecture.md".to_owned(),
+                ],
+                source_kind: "cairn".to_owned(),
+                blocked_reasons: if blocked {
+                    vec!["dependency cairn-001 incomplete".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                has_server_budget: true,
+                tenant: Some(if i % 2 == 0 {
+                    "britton".to_owned()
+                } else {
+                    "onix-core-team".to_owned()
+                }),
+                owner: Some(if i % 3 == 0 {
+                    "britton".to_owned()
+                } else {
+                    "swarm-worker".to_owned()
+                }),
+            },
+        );
+    }
+
+    let approvals = vec![
+        PrApprovalView {
+            approval_id: "apr_0196f8e2a1".to_owned(),
+            repository: "onixresearch/kiln".to_owned(),
+            pull_request_number: 412,
+            candidate_id: "cand_abcdef0123456789".to_owned(),
+            revision: "a735b1466dd6d3011af1091ebcdc60e661e60572".to_owned(),
+            author: "external-contributor-handle".to_owned(),
+            status: "pending".to_owned(),
+            decided_by: None,
+            reason: None,
+        },
+        PrApprovalView {
+            approval_id: "apr_0196f8e2a2".to_owned(),
+            repository: "onixresearch/kiln-cockpit-gui".to_owned(),
+            pull_request_number: 89,
+            candidate_id: "cand_9876543210fedcba".to_owned(),
+            revision: "b6b245b611223344556677889900aabbccddeeff".to_owned(),
+            author: "britton".to_owned(),
+            status: "approved".to_owned(),
+            decided_by: Some("britton".to_owned()),
+            reason: Some("LGTM after Bombadil pass".to_owned()),
+        },
+    ];
+
+    let active_entries = vec![
+        MergeTrainEntryView {
+            position: 1,
+            pr_number: 701,
+            repository: "onixresearch/kiln".to_owned(),
+            target_branch: "dev".to_owned(),
+            head_sha: "1111aaaa2222bbbb3333cccc4444dddd".to_owned(),
+            change_id: Some("kxyzmnpqrstu".to_owned()),
+            author: "britton".to_owned(),
+            reviewed: true,
+            status: "testing".to_owned(),
+            last_green_ms: now_ms.saturating_sub(25 * 60 * 1_000),
+            enqueued_at_ms: now_ms.saturating_sub(15 * 60 * 1_000),
+            touched_paths: vec![
+                "crates/kiln-fleet/src/api.rs".to_owned(),
+                "Cargo.lock".to_owned(),
+            ],
+            fifo_skips: 0,
+        },
+        MergeTrainEntryView {
+            position: 2,
+            pr_number: 702,
+            repository: "onixresearch/kiln".to_owned(),
+            target_branch: "dev".to_owned(),
+            head_sha: "2222bbbb3333cccc4444dddd5555eeee".to_owned(),
+            change_id: Some("mnopqrstuvwx".to_owned()),
+            author: "swarm-builder".to_owned(),
+            reviewed: true,
+            status: "testing".to_owned(),
+            last_green_ms: now_ms.saturating_sub(6 * 3_600_000 + 20 * 60 * 1_000),
+            enqueued_at_ms: now_ms.saturating_sub(12 * 60 * 1_000),
+            touched_paths: vec![
+                "crates/kiln-core/src/gating.rs".to_owned(),
+                "Cargo.lock".to_owned(),
+            ],
+            fifo_skips: 0,
+        },
+    ];
+
+    let mut mq_queue = Vec::new();
+    for idx in 0..10usize {
+        let pr = 705 + idx as u64;
+        mq_queue.push(MergeTrainEntryView {
+            position: idx + 1,
+            pr_number: pr,
+            repository: "onixresearch/kiln".to_owned(),
+            target_branch: "dev".to_owned(),
+            head_sha: format!("{pr:08x}abcdef1234567890abcdef12"),
+            change_id: Some(format!("chg{pr:04}vwxyz")),
+            author: if idx % 2 == 0 {
+                "britton".to_owned()
+            } else {
+                "agent-long-identifier-bot".to_owned()
+            },
+            reviewed: idx != 4,
+            status: "queued".to_owned(),
+            last_green_ms: now_ms.saturating_sub(match idx % 4 {
+                0 => 15 * 60 * 1_000,
+                1 => 6 * 3_600_000 + 30 * 60 * 1_000,
+                2 => 7 * 3_600_000 + 45 * 60 * 1_000,
+                _ => 9 * 3_600_000,
+            }),
+            enqueued_at_ms: now_ms.saturating_sub((10 - idx as u64) * 60 * 1_000),
+            touched_paths: vec![
+                if idx < 3 {
+                    "crates/kiln-fleet/src/api.rs".to_owned()
+                } else {
+                    format!("crates/kiln-module-{idx}/src/lib.rs")
+                },
+                "Cargo.lock".to_owned(),
+            ],
+            fifo_skips: if idx == 1 {
+                3
+            } else if idx == 2 {
+                1
+            } else {
+                0
+            },
+        });
+    }
+
+    let merge_train = MergeTrainStatusView {
+        schema_version: 2,
+        repository: Some("onixresearch/kiln".to_owned()),
+        target_branch: "dev".to_owned(),
+        target_base_sha: Some("a735b1466dd6d3011af1091ebcdc60e661e60572".to_owned()),
+        paused: false,
+        paused_by: None,
+        paused_reason: None,
+        paused_at_ms: None,
+        active_batch_id: Some("batch-0196f8e2-speculative-09".to_owned()),
+        active_batch_prs: vec![701, 702],
+        active_batch_is_bisect: true,
+        active_batch: Some(MergeTrainActiveBatchView {
+            batch_id: "batch-0196f8e2-speculative-09".to_owned(),
+            repository: "onixresearch/kiln".to_owned(),
+            target_branch: "dev".to_owned(),
+            base_sha: "a735b1466dd6d3011af1091ebcdc60e661e60572".to_owned(),
+            entries: active_entries.clone(),
+            planned_at_ms: now_ms.saturating_sub(4 * 60 * 1_000),
+            is_bisect_probe: true,
+            conflict_iterations: 2,
+        }),
+        bisect_phase: Some("probing_left".to_owned()),
+        bisect_root_batch_id: Some("batch-0196f8e2-root-07".to_owned()),
+        bisect: Some(MergeTrainBisectView {
+            root_batch_id: "batch-0196f8e2-root-07".to_owned(),
+            base_sha: "a735b1466dd6d3011af1091ebcdc60e661e60572".to_owned(),
+            phase: MergeTrainBisectPhaseView::ProbingLeft {
+                left: active_entries.get(0..1).unwrap_or_default().to_vec(),
+                right: active_entries.get(1..2).unwrap_or_default().to_vec(),
+            },
+            deferred: mq_queue.get(0..1).unwrap_or_default().to_vec(),
+        }),
+        queue: mq_queue,
+        metrics: MergeTrainMetricsView {
+            enqueued_total: 142,
+            landed_total: 118,
+            auto_dequeued_sync_total: 4,
+            mechanical_autofix_total: 19,
+            logic_kickback_total: 6,
+            batch_ci_runs_total: 47,
+            bisect_ejected_total: 3,
+            interacting_pair_ejected_total: 1,
+            target_drift_invalidations_total: 5,
+            total_wait_ms: 48 * 60 * 1_000,
+            conflict_iterations_total: 23,
+            conflict_aware_reorders_total: 11,
+        },
+        policy: Some(MergeTrainPolicySummaryView {
+            grouping_mode: "conflict_aware_disjoint".to_owned(),
+            max_batch_size: 4,
+            batch_wait_ms: 1_800_000,
+            green_window_ms: 28_800_000,
+            max_conflict_iterations: 3,
+            max_fifo_skips: 3,
+            allowlist_rules_count: 2,
+            allowlist_rules: vec![
+                MergeTrainAllowlistRuleView {
+                    matcher: MergeTrainPathMatchRuleView::Exact("Cargo.lock".to_owned()),
+                    regenerator_id: "cargo-generate-lockfile".to_owned(),
+                },
+                MergeTrainAllowlistRuleView {
+                    matcher: MergeTrainPathMatchRuleView::Prefix("generated/".to_owned()),
+                    regenerator_id: "codegen-sync".to_owned(),
+                },
+            ],
+        }),
+        next_batch_preview: Some(MergeTrainNextBatchPreviewView {
+            planned_prs: vec![705, 708, 709],
+            skipped_prs: vec![
+                MergeTrainSkippedPrPreviewView {
+                    pr_number: 706,
+                    overlapping_paths: vec!["crates/kiln-fleet/src/api.rs".to_owned()],
+                    overlapping_prs: vec![705],
+                    fifo_skips: 3,
+                    is_barrier: true,
+                },
+                MergeTrainSkippedPrPreviewView {
+                    pr_number: 707,
+                    overlapping_paths: vec!["crates/kiln-fleet/src/api.rs".to_owned()],
+                    overlapping_prs: vec![705],
+                    fifo_skips: 1,
+                    is_barrier: false,
+                },
+            ],
+            barrier_pr: Some(706),
+            wait_remaining_ms: 9 * 60 * 1_000,
+            flush_ready: false,
+        }),
+        recent_events: vec![
+            MergeTrainEventView {
+                schema_version: 1,
+                kind: "bisect_started".to_owned(),
+                repository: "onixresearch/kiln".to_owned(),
+                target_branch: "dev".to_owned(),
+                timestamp_ms: now_ms.saturating_sub(120_000),
+                batch_id: Some("batch-0196f8e2-speculative-09".to_owned()),
+                pr_numbers: vec![701, 702],
+                landed_sha: None,
+                base_sha: Some("a735b146".to_owned()),
+                conflicts: vec![MergeTrainConflictLocationView {
+                    path: "crates/kiln-fleet/src/api.rs".to_owned(),
+                    line: Some(412),
+                }],
+                actor: Some("kiln-merge-train".to_owned()),
+                details: Some(
+                    "Batch CI failed on integration test; bisecting left/right".to_owned(),
+                ),
+            },
+            MergeTrainEventView {
+                schema_version: 1,
+                kind: "batch_landed".to_owned(),
+                repository: "onixresearch/kiln".to_owned(),
+                target_branch: "dev".to_owned(),
+                timestamp_ms: now_ms.saturating_sub(600_000),
+                batch_id: Some("batch-0196f8e2-speculative-08".to_owned()),
+                pr_numbers: vec![698, 699, 700],
+                landed_sha: Some("a735b1466dd6d301".to_owned()),
+                base_sha: Some("99887766".to_owned()),
+                conflicts: Vec::new(),
+                actor: Some("britton".to_owned()),
+                details: Some("CAS fast-forward succeeded with 0 mechanical retries".to_owned()),
+            },
+        ],
+    };
+
+    let mut attempts = Vec::new();
+    let mut panes = Vec::new();
+    let mut pane_meta = BTreeMap::new();
+    for i in 0..8usize {
+        let host = if i < 4 {
+            "aspen3-gpu-cluster-node-us-east-01"
+        } else {
+            "britton-desktop-primary-workstation"
+        };
+        let pane_id = format!("pane-{i:02}");
+        let ws = format!("ws-factory-{}", i / 2);
+        let tab = format!("tab-swarm-{}", i % 2);
+        let (repo, _) = repos
+            .get(i % repos.len())
+            .copied()
+            .unwrap_or(("onixresearch/kiln", "kiln"));
+        panes.push(PaneRow {
+            machine: host.to_owned(),
+            pane_id: pane_id.clone(),
+            command: format!("omp --workspace /home/brittonr/git/{repo}"),
+            title: format!("agent-worker-{i:02} · running tests"),
+            ..PaneRow::default()
+        });
+        pane_meta.insert(
+            pane_meta_key(host, &pane_id),
+            HerdrPaneMeta {
+                machine: host.to_owned(),
+                pane_id: pane_id.clone(),
+                workspace_id: ws.clone(),
+                tab_id: tab,
+                agent_status: Some(match i % 4 {
+                    0 => "blocked".to_owned(),
+                    1 => "working".to_owned(),
+                    2 => "done".to_owned(),
+                    _ => "idle".to_owned(),
+                }),
+                agent: Some("omp".to_owned()),
+                name: Some(format!("swarm-worker-{i:02}-verifier")),
+                pane_label: Some(format!("pane-label-{i:02}")),
+                cwd: Some(format!("/home/brittonr/git/{repo}")),
+                foreground_cwd: Some(format!("/home/brittonr/git/{repo}")),
+                focused: i == 0,
+                seen: i != 0,
+                terminal_title: Some(format!("omp: {repo}")),
+                terminal_title_stripped: Some(format!("omp: {repo}")),
+                scroll: Some(HerdrScrollMetrics {
+                    offset_from_bottom: if i == 1 { 42 } else { 0 },
+                    max_offset_from_bottom: 500,
+                    viewport_rows: 25,
+                }),
+                revision: Some(900 + i as u64),
+                terminal_id: Some(format!("term-{i:02}")),
+            },
+        );
+        if i < 5 {
+            attempts.push(crate::core::AttemptRow {
+                attempt_id: format!("att_0196f8_{i:02}"),
+                repository: repo.to_owned(),
+                phase: if i == 0 {
+                    "running".to_owned()
+                } else {
+                    "verifying".to_owned()
+                },
+                state: "running".to_owned(),
+                machine: host.to_owned(),
+                agent_name: format!("swarm-agent-long-name-{i:02}"),
+                kind: "coding".to_owned(),
+                fence: 1920 + i as u64,
+                pane_id: Some(pane_id),
+                workspace_id: Some(ws),
+            });
+        }
+    }
+    // Add one unlinked active attempt
+    attempts.push(crate::core::AttemptRow {
+        attempt_id: "att_unlinked_99".to_owned(),
+        repository: "onixresearch/ultra-long-repository-name-stress-test".to_owned(),
+        phase: "starting".to_owned(),
+        state: "running".to_owned(),
+        machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+        agent_name: "unlinked-orchestrator-worker-99".to_owned(),
+        kind: "verify".to_owned(),
+        fence: 1999,
+        pane_id: None,
+        workspace_id: None,
+    });
+
+    let projects: Vec<ProjectRecordView> = repos
+        .iter()
+        .enumerate()
+        .map(|(idx, (repo, slug))| ProjectRecordView {
+            repository: (*repo).to_owned(),
+            project: (*slug).to_owned(),
+            checkout: Some(format!("/home/brittonr/git/{repo}")),
+            mode: if idx % 4 == 0 {
+                "observed".to_owned()
+            } else {
+                "dispatchable".to_owned()
+            },
+            source: if idx < 5 {
+                "static".to_owned()
+            } else {
+                "dynamic".to_owned()
+            },
+            enabled: idx != 13,
+            cairn_detected: idx % 3 != 2,
+            added_at_ms: now_ms.saturating_sub(idx as u64 * 3_600_000),
+        })
+        .collect();
+
+    let stages = ["proposal", "design", "tasks", "ready", "archived"];
+    let mut cairn_changes = Vec::new();
+    for i in 0..15usize {
+        let (repo, slug) = repos
+            .get(i % repos.len())
+            .copied()
+            .unwrap_or(("onixresearch/kiln", "kiln"));
+        let stage = stages.get(i % stages.len()).copied().unwrap_or("ready");
+        let archived = stage == "archived";
+        cairn_changes.push(CairnChangeSummaryView {
+            repository: repo.to_owned(),
+            change_id: format!("add-{slug}-deterministic-fuzzer-pipeline-{i:02}"),
+            stage: stage.to_owned(),
+            archived,
+            has_proposal: true,
+            has_design: i % 5 >= 1,
+            has_tasks: i % 5 >= 2,
+            task_done: if stage == "ready" || archived { 6 } else { (i % 5) as u32 },
+            task_total: 6,
+            depends_on: if i > 0 {
+                vec![
+                    format!("dep-base-{:02}", i - 1),
+                    format!("dep-shared-schema-{:02}", i % 3),
+                ]
+            } else {
+                Vec::new()
+            },
+            summary: format!(
+                "Implement end-to-end Cairn lifecycle automation & Bombadil layout invariant verification for {slug}"
+            ),
+            updated_ms: now_ms.saturating_sub(i as u64 * 60_000),
+        });
+    }
+
+    let finalizers = vec![
+        FinalizerRow {
+            attempt: "att_stuck_0196f8a1b2c3".to_owned(),
+            phase: "finalizer_stuck".to_owned(),
+            pending_count: 3,
+            stuck_key: Some("worktree_pruned".to_owned()),
+            last_error: Some("worktree lock held by stale pid 41920".to_owned()),
+        },
+        FinalizerRow {
+            attempt: "att_term_0196f8d4e5f6".to_owned(),
+            phase: "terminating".to_owned(),
+            pending_count: 1,
+            stuck_key: None,
+            last_error: None,
+        },
+    ];
+    let mut finalizer_pending_keys = BTreeMap::new();
+    finalizer_pending_keys.insert(
+        "att_stuck_0196f8a1b2c3".to_owned(),
+        vec![
+            "worktree_pruned".to_owned(),
+            "claim_released".to_owned(),
+            "herdr_pane_closed".to_owned(),
+        ],
+    );
+    finalizer_pending_keys.insert(
+        "att_term_0196f8d4e5f6".to_owned(),
+        vec!["artifact_flushed".to_owned()],
+    );
+
+    let whoami = CallerWhoamiDto {
+        principal: "britton@onix.dev".to_owned(),
+        machine: "britton-desktop-primary-workstation".to_owned(),
+        user_login: Some("britton@onix.dev".to_owned()),
+        token_id: Some("tok_0196f8e2a7b4".to_owned()),
+        role: TokenRole::Admin,
+        allowed_repos: vec!["*".to_owned()],
+        can_mutate_work: true,
+        can_write_cairn: true,
+        can_manage_projects: true,
+        can_control_panes: true,
+        is_admin: true,
+    };
+
+    let fairness: FairnessStatusDto = serde_json::from_value(serde_json::json!({
+        "total_attempt_slots": 36,
+        "active_attempts": 22,
+        "total_gpu_slots": 8,
+        "active_gpu_slots": 5,
+        "tenants": [
+            { "tenant": "britton", "weight": 2, "active_attempts": 10, "max_active_attempts": 16, "active_gpu_slots": 3, "max_gpu_slots": 4, "queued_work": 42, "dominant_share_pct": 38 },
+            { "tenant": "onix-core", "weight": 1, "active_attempts": 6, "max_active_attempts": 12, "active_gpu_slots": 1, "max_gpu_slots": 2, "queued_work": 31, "dominant_share_pct": 17 },
+            { "tenant": "rsi-lab", "weight": 1, "active_attempts": 4, "max_active_attempts": 8, "active_gpu_slots": 1, "max_gpu_slots": 2, "queued_work": 25, "dominant_share_pct": 13 },
+            { "tenant": "noble-lang", "weight": 1, "active_attempts": 2, "max_active_attempts": 8, "active_gpu_slots": 0, "max_gpu_slots": 1, "queued_work": 19, "dominant_share_pct": 6 },
+            { "tenant": "cairn-ci", "weight": 1, "active_attempts": 0, "max_active_attempts": 6, "active_gpu_slots": 0, "max_gpu_slots": 0, "queued_work": 14, "dominant_share_pct": 0 }
+        ]
+    }))
+    .map_err(|e| format!("fairness fixture json: {e}"))?;
+
+    let presence = vec![
+        PresenceEntryDto {
+            principal: "alice@onix.dev".to_owned(),
+            machine_of_caller: "alice-laptop".to_owned(),
+            view: "panes".to_owned(),
+            target_machine: Some("aspen3-gpu-cluster-node-us-east-01".to_owned()),
+            pane_id: Some("pane-00".to_owned()),
+            repository: None,
+            change_id: None,
+            expires_ms: now_ms.saturating_add(60_000),
+        },
+        PresenceEntryDto {
+            principal: "bob@onix.dev".to_owned(),
+            machine_of_caller: "bob-workstation".to_owned(),
+            view: "cairn".to_owned(),
+            target_machine: None,
+            pane_id: None,
+            repository: Some("onixresearch/kiln".to_owned()),
+            change_id: Some("add-kiln-deterministic-fuzzer-pipeline-00".to_owned()),
+            expires_ms: now_ms.saturating_add(60_000),
+        },
+    ];
+
+    let slurm_status: SlurmClusterStatusDto = serde_json::from_value(serde_json::json!({
+        "configured": true,
+        "enabled": true,
+        "cluster": "aspen-hpc-prod",
+        "default_partition": "gpu-h100",
+        "allowed_partitions": ["gpu-h100", "batch-cpu", "debug-fast"],
+        "active_jobs": 4,
+        "max_in_flight": 16,
+        "cached_at_ms": now_ms,
+        "partitions": [
+            { "name": "gpu-h100", "state": "up", "nodes_total": 4, "nodes_idle": 2, "nodes_allocated": 2, "cpus_total": 256, "cpus_idle": 128, "gpus_total": 8, "gpus_idle": 3, "max_time_minutes": 1440 },
+            { "name": "batch-cpu", "state": "up", "nodes_total": 8, "nodes_idle": 5, "nodes_allocated": 3, "cpus_total": 512, "cpus_idle": 320, "gpus_total": 0, "gpus_idle": 0, "max_time_minutes": 720 },
+            { "name": "debug-fast", "state": "drain", "nodes_total": 2, "nodes_idle": 0, "nodes_allocated": 2, "cpus_total": 64, "cpus_idle": 0, "gpus_total": 0, "gpus_idle": 0, "max_time_minutes": 30 }
+        ],
+        "jobs": [
+            {
+                "correlation_id": "slurm-corr-0196f8aabbccdd",
+                "external_ref": "slurm:48291",
+                "name": "kiln-cairn-dag-verify-onixresearch-kiln",
+                "partition": "gpu-h100",
+                "state": "RUNNING",
+                "phase": "running",
+                "cpus": 16,
+                "memory_mb": 32768,
+                "gpus": 2,
+                "elapsed_secs": 420,
+                "time_limit_minutes": 120,
+                "tenant": "britton"
+            },
+            {
+                "correlation_id": "slurm-corr-0196f8eeff0011",
+                "external_ref": "slurm:48292",
+                "name": "noble-lang-gpu-lowering-property-sweep",
+                "partition": "batch-cpu",
+                "state": "PENDING",
+                "phase": "pending",
+                "cpus": 8,
+                "memory_mb": 16384,
+                "gpus": 0,
+                "elapsed_secs": 0,
+                "time_limit_minutes": 60,
+                "tenant": "rsi-lab"
+            }
+        ],
+        "error": null
+    }))
+    .map_err(|e| format!("slurm fixture json: {e}"))?;
+
+    let hc_connections: Vec<HcConnectionProfileDto> = serde_json::from_value(serde_json::json!([
+        {
+            "id": HC_ALL_CONNECTION_ID,
+            "owner": "all",
+            "label": "All Fleet Hosts",
+            "scope": "all",
+            "backend": "herdr",
+            "active": true,
+            "source": "builtin",
+            "created_at_ms": 0
+        },
+        {
+            "id": "hc-britton-local",
+            "owner": "britton",
+            "label": "britton-desktop-local",
+            "scope": "user",
+            "backend": "herdr",
+            "socket_path": "/run/user/1000/herdr-core/daemon.sock",
+            "herdr_machine": "britton-desktop",
+            "machine": "britton-desktop-primary-workstation",
+            "active": true,
+            "source": "dynamic",
+            "created_at_ms": now_ms
+        },
+        {
+            "id": "hc-aspen3-gpu",
+            "owner": "britton",
+            "label": "aspen3-gpu-prod",
+            "scope": "user",
+            "backend": "herdr",
+            "herdr_machine": "aspen3",
+            "machine": "aspen3-gpu-cluster-node-us-east-01",
+            "active": true,
+            "source": "dynamic",
+            "created_at_ms": now_ms
+        }
+    ]))
+    .map_err(|e| format!("hc_connections fixture json: {e}"))?;
+
+    Ok(CockpitSnapshot {
+        machines,
+        claims,
+        claim_meta,
+        work,
+        work_meta,
+        work_summary: WorkQueueSummary {
+            ready_unclaimed: 148,
+            total_ranked: 220,
+            total_blocked: 25,
+            truncated: true,
+        },
+        attempts,
+        panes,
+        pane_meta,
+        dispatch_state: "running".to_owned(),
+        error: None,
+        observed_at_ms: now_ms,
+        head_rv: 48_921,
+        finalizers,
+        finalizer_pending_keys,
+        reconcile_plan: Some(ReconcilePlanSummary {
+            dry_run: true,
+            drift_action_count: 2,
+            halted: false,
+            halt_reason: None,
+            finalizer_action_count: 2,
+            terminating_attempts: 2,
+            stuck_attempts: 1,
+            in_sync_count: 1,
+            drifted_count: 1,
+            degraded_count: 1,
+        }),
+        tokens,
+        approvals,
+        merge_train: Some(merge_train),
+        workload_identity: Some(WorkloadIdentityView {
+            issuer: "https://kiln.blr.dev/oidc".to_owned(),
+            jwks_uri: "https://kiln.blr.dev/.well-known/jwks.json".to_owned(),
+            key_count: 2,
+            active_kid: Some("kid-2026-12-ed25519-primary".to_owned()),
+        }),
+        projects,
+        cairn_changes,
+        whoami: Some(whoami),
+        fairness: Some(fairness),
+        presence,
+        slurm_status: Some(slurm_status),
+        hc_connections,
+        hc_connections_rv: 14,
+    })
+}
+
+fn build_populated_app(tab: CockpitTab) -> Result<CockpitApp, String> {
+    let mut modules = CockpitModuleConfig::default();
+    modules.enable(CockpitTab::Egglog);
+    let (mut app, _) = CockpitApp::new("http://127.0.0.1:8095".to_owned(), modules, tab);
+    app.loading = false;
+    app.snapshot = dense_cockpit_snapshot()?;
+    app.last_watch_rv = app.snapshot.head_rv;
+    app.gauges.set_targets(&app.snapshot.machines);
+    app.live_policy = Some(LivePolicyView {
+        generation: 17,
+        autonomous_reconcile: true,
+        auto_remediate: false,
+        machine_slot_overrides: BTreeMap::from([(
+            "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+            12,
+        )]),
+    });
+    app.remediation_preview = Some(RemediationPreview {
+        fingerprint: "fp_0196f8e2aabbccddeeff".to_owned(),
+        action: "retry_with_clean_nix_store".to_owned(),
+        reason: "matched transient nix-eval cache miss signature".to_owned(),
+    });
+    app.autoscale_decision = Some(AutoscaleDecisionView {
+        pool_id: "nix-builders".to_owned(),
+        action: "scale_up".to_owned(),
+        delta: 2,
+        current_workers: 4,
+        target_workers: 6,
+        reason: "queue depth 148 exceeds target 2/worker under 92% pressure".to_owned(),
+    });
+    app.egglog_editor = Some(text_editor::Content::with_text(SAMPLE_EGGLOG_WORKFLOW));
+    app.egglog_output =
+        Some("EQUIVALENT: workflow e-graphs saturated in 3 iterations (0 diffs)".to_owned());
+    let _ = app.update(Message::Noop);
+    Ok(app)
+}
+
+fn attach_headless_rio(app: &mut CockpitApp) -> Result<(), String> {
+    let now_ms = crate::client::unix_now_ms();
+    let session = HcRioSession::new_headless_http_snapshot(
+        "aspen3-gpu-cluster-node-us-east-01",
+        "pane-00",
+        "hc-aspen3-gpu",
+        110,
+        25,
+        "\x1b[32m✓\x1b[0m cargo test --offline: 73 passed; 0 failed\r\n$ ",
+    )?;
+    app.rio_session = Some(session);
+    app.pane_control = Some(PaneControlStateDto {
+        machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+        pane_id: "pane-00".to_owned(),
+        controller: Some("alice@onix.dev".to_owned()),
+        controller_machine: Some("alice-laptop".to_owned()),
+        fence: 42,
+        expires_ms: Some(now_ms.saturating_add(45_000)),
+        observers: vec!["britton@onix.dev".to_owned(), "bob@onix.dev".to_owned()],
+        observer_count: 2,
+    });
+    Ok(())
+}
+
+fn attach_cairn_inspector(app: &mut CockpitApp) {
+    let repo = "onixresearch/kiln".to_owned();
+    let change_id = "add-kiln-deterministic-fuzzer-pipeline-00".to_owned();
+    app.cairn_inspected = Some((repo.clone(), change_id.clone(), false));
+    app.cairn_detail = Some(CairnChangeDetailView {
+        repository: repo.clone(),
+        change_id: change_id.clone(),
+        stage: "tasks".to_owned(),
+        archived: false,
+        proposal: "# Proposal\nBuild Bombadil-style layout fuzzer.".to_owned(),
+        design: "# Design\nHeadless iced layout + tiny-skia text check.".to_owned(),
+        tasks: "- [x] Inspect layout\n- [ ] Fix every overflow".to_owned(),
+        proposal_blake3: Some("aaaabbbbccccdddd1111222233334444".to_owned()),
+        design_blake3: Some("bbbbccccddddeeee2222333344445555".to_owned()),
+        tasks_blake3: Some("ccccddddeeeeffff3333444455556666".to_owned()),
+        task_items: vec![
+            CairnTaskItemView {
+                index: 0,
+                done: true,
+                text: "Construct dense realistic Kiln Factory snapshot fixture".to_owned(),
+            },
+            CairnTaskItemView {
+                index: 1,
+                done: false,
+                text: "Verify zero right-edge clipping across 900x700 through 1920x1080".to_owned(),
+            },
+        ],
+        depends_on: vec!["dep-base-00".to_owned(), "dep-schema-01".to_owned()],
+        specs: vec!["specs/ui-layout-invariants.md".to_owned()],
+    });
+    app.cairn_artifact_editor =
+        text_editor::Content::with_text("# Proposal\nBuild Bombadil-style layout fuzzer.");
+    app.cairn_validation = Some(CairnValidationResultView {
+        repository: repo,
+        change_id,
+        passed: false,
+        stage: "tasks".to_owned(),
+        errors: vec!["tasks.md has 1 unchecked verification item".to_owned()],
+        warnings: vec!["consider adding 900x700 narrow viewport coverage".to_owned()],
+        task_done: 1,
+        task_total: 2,
+    });
+}
+
+fn format_violations_report(violations: &[Violation]) -> String {
+    let mut unique: BTreeSet<String> = BTreeSet::new();
+    let mut lines = Vec::new();
+    for v in violations {
+        let s = v.to_string();
+        if unique.insert(s.clone()) {
+            lines.push(s);
+        }
+    }
+    format!(
+        "UI Explorer detected {} total violations ({} unique):\n{}",
+        violations.len(),
+        lines.len(),
+        lines.join("\n")
+    )
+}
+
+#[derive(Clone, Copy)]
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn pick(&mut self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % len
+    }
+}
+
+#[test]
+fn exhaustive_sweep_all_views_and_viewports_passes_invariants() -> Result<(), String> {
+    let tags = WidgetTags::probe();
+    let mut all_violations = Vec::new();
+    let all_tabs = [
+        CockpitTab::Machines,
+        CockpitTab::Claims,
+        CockpitTab::Work,
+        CockpitTab::MergeQueue,
+        CockpitTab::Panes,
+        CockpitTab::Cairn,
+        CockpitTab::Editor,
+        CockpitTab::Egglog,
+    ];
+
+    for &tab in &all_tabs {
+        for &(w, h) in &VIEWPORTS {
+            let vp = Size::new(w, h);
+            for &dark in &[false, true] {
+                // State A: Dense populated snapshot, baseline forms closed
+                let mut app = build_populated_app(tab)?;
+                app.dark_mode = dark;
+                let ctx = format!(
+                    "dense tab={} {}x{} theme={}",
+                    tab.as_str(),
+                    w as u32,
+                    h as u32,
+                    if dark { "dark" } else { "light" }
+                );
+                all_violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+
+                // State B: Dense snapshot with ALL drawers, banners, forms & inspectors open
+                app.modules_drawer_open = true;
+                app.pending = Some(PendingMutation::PauseMachine {
+                    machine: "aspen3-gpu-cluster-node-us-east-01".to_owned(),
+                    pause: true,
+                    reason: "scheduled kernel update".to_owned(),
+                });
+                app.conflict_banner = Some(ConflictBanner {
+                    kind: ConflictKind::FleetCas,
+                    title: "CONFLICT 409 · STALE RV".to_owned(),
+                    detail: "Resource version 48921 superseded by 48924; reload latest state."
+                        .to_owned(),
+                    current_rv: Some(48_924),
+                    current_blake3: None,
+                    holder: None,
+                });
+                app.notice = Some(
+                    "Dispatched dry-run verification across 15 enrolled repositories.".to_owned(),
+                );
+                app.filter = "kiln".to_owned();
+                match tab {
+                    CockpitTab::Work => {
+                        app.work_show_admit_form = true;
+                        app.work_mine_only = true;
+                        if let Some(first_work) = app.snapshot.work.first() {
+                            app.work_inspected_key =
+                                Some(work_meta_key(&first_work.repository, &first_work.title));
+                        }
+                    }
+                    CockpitTab::MergeQueue => {
+                        app.mq_show_enqueue_form = true;
+                        app.mq_selected_pr = Some(706);
+                        app.mq_eject_confirm_open = true;
+                    }
+                    CockpitTab::Panes => {
+                        app.hc_show_register_form = true;
+                        attach_headless_rio(&mut app)?;
+                    }
+                    CockpitTab::Cairn => {
+                        app.project_show_enroll_form = true;
+                        app.cairn_show_create_form = true;
+                        app.slurm_cairn_dag_open = true;
+                        attach_cairn_inspector(&mut app);
+                    }
+                    CockpitTab::Editor => {
+                        app.editor_import_open = true;
+                        let _ = app.update(Message::EditorSwitchDomain(EditorDomain::Cairn));
+                    }
+                    _ => {}
+                }
+                let ctx_open = format!(
+                    "dense-open tab={} {}x{} theme={}",
+                    tab.as_str(),
+                    w as u32,
+                    h as u32,
+                    if dark { "dark" } else { "light" }
+                );
+                all_violations.extend(inspect_app_view(&app, vp, &tags, &ctx_open));
+            }
+        }
+    }
+
+    if !all_violations.is_empty() {
+        return Err(format_violations_report(&all_violations));
+    }
+    Ok(())
+}
+
+#[test]
+fn bombadil_randomized_explorer_multi_seed_600_steps() -> Result<(), String> {
+    let tags = WidgetTags::probe();
+    let seeds: [u64; 3] = [0xCAFE_BABE_0001, 0xD1CE_F00D_0002, 0xB0BB_AD11_0003];
+    let steps_per_seed: usize = 200;
+    let mut violations = Vec::new();
+    let mut total_steps = 0usize;
+
+    let all_tabs = [
+        CockpitTab::Machines,
+        CockpitTab::Claims,
+        CockpitTab::Work,
+        CockpitTab::MergeQueue,
+        CockpitTab::Panes,
+        CockpitTab::Cairn,
+        CockpitTab::Editor,
+        CockpitTab::Egglog,
+    ];
+    let filter_samples = [
+        "",
+        "kiln",
+        "aspen3",
+        "no-match-zzz-9999",
+        "ultra-long-filter-query-for-stress-testing-horizontal-layout-width",
+    ];
+    let work_filters = [
+        WorkStatusFilter::All,
+        WorkStatusFilter::FleetReady,
+        WorkStatusFilter::Exhausted,
+        WorkStatusFilter::Blocked,
+        WorkStatusFilter::Lattice,
+    ];
+    let mq_filters = [
+        MergeQueueFilter::All,
+        MergeQueueFilter::InFlight,
+        MergeQueueFilter::Queued,
+        MergeQueueFilter::Skipped,
+        MergeQueueFilter::GreenUnder2h,
+    ];
+    let cairn_filters = [
+        CairnStageFilter::All,
+        CairnStageFilter::Proposal,
+        CairnStageFilter::Design,
+        CairnStageFilter::Tasks,
+        CairnStageFilter::Ready,
+        CairnStageFilter::Archived,
+    ];
+
+    for seed in seeds {
+        let mut rng = XorShift64::new(seed);
+        let mut app = build_populated_app(CockpitTab::Machines)?;
+        let mut viewport = Size::new(1280.0, 800.0);
+
+        for step in 0..steps_per_seed {
+            total_steps += 1;
+            let action = rng.pick(28);
+            match action {
+                0 => {
+                    // Resize viewport
+                    let &(w, h) = VIEWPORTS
+                        .get(rng.pick(VIEWPORTS.len()))
+                        .unwrap_or(&(1280.0, 800.0));
+                    viewport = Size::new(w, h);
+                }
+                1 => {
+                    // Select random tab (ensure enabled)
+                    let &t = all_tabs
+                        .get(rng.pick(all_tabs.len()))
+                        .unwrap_or(&CockpitTab::Machines);
+                    if !app.modules.is_enabled(t) {
+                        let _ = app.update(Message::ToggleModule(t));
+                    }
+                    let _ = app.update(Message::SelectTab(t));
+                }
+                2 => {
+                    let _ = app.update(Message::ToggleTheme);
+                }
+                3 => {
+                    let _ = app.update(Message::ToggleModulesDrawer);
+                }
+                4 => {
+                    // Toggle a module & verify min-1 module invariant!
+                    let &t = all_tabs
+                        .get(rng.pick(all_tabs.len()))
+                        .unwrap_or(&CockpitTab::Egglog);
+                    let _ = app.update(Message::ToggleModule(t));
+                    if app.modules.enabled_tabs().is_empty() {
+                        violations.push(Violation {
+                            kind: ViolationKind::BehavioralInvariant,
+                            context: format!("seed={seed:#x} step={step}"),
+                            detail: "module config became empty after ToggleModule".to_owned(),
+                        });
+                    }
+                    if !app.modules.is_enabled(app.tab) {
+                        violations.push(Violation {
+                            kind: ViolationKind::BehavioralInvariant,
+                            context: format!("seed={seed:#x} step={step}"),
+                            detail: format!("active tab {:?} is disabled", app.tab),
+                        });
+                    }
+                }
+                5 => {
+                    let _ = app.update(Message::ResetModulesDefault);
+                    let _ = app.update(Message::ToggleModule(CockpitTab::Egglog));
+                }
+                6 => {
+                    let &f = filter_samples
+                        .get(rng.pick(filter_samples.len()))
+                        .unwrap_or(&"");
+                    let _ = app.update(Message::FilterChanged(f.to_owned()));
+                }
+                7 => {
+                    // Request a confirmation modal, inspect it, then press Escape and verify it ALWAYS closes!
+                    let _ = app.update(Message::RequestMutation(PendingMutation::DispatchPause {
+                        pause: true,
+                    }));
+                    let ctx = format!(
+                        "seed={seed:#x} step={step}-modal tab={} {}x{}",
+                        app.tab.as_str(),
+                        viewport.width as u32,
+                        viewport.height as u32
+                    );
+                    violations.extend(inspect_app_view(&app, viewport, &tags, &ctx));
+                    let prev_focused = app.rio_focused;
+                    app.rio_focused = false;
+                    let _ = app.update(Message::KeyPressed(
+                        Key::Named(Named::Escape),
+                        Modifiers::empty(),
+                    ));
+                    app.rio_focused = prev_focused;
+                    if app.pending.is_some() {
+                        violations.push(Violation {
+                            kind: ViolationKind::BehavioralInvariant,
+                            context: ctx,
+                            detail: "Esc failed to close pending mutation confirmation modal"
+                                .to_owned(),
+                        });
+                    }
+                }
+                8 => {
+                    // Press Esc to dismiss drawer or filter
+                    let _ = app.update(Message::KeyPressed(
+                        Key::Named(Named::Escape),
+                        Modifiers::empty(),
+                    ));
+                }
+                9 => {
+                    // Ctrl+Tab cycles enabled modules
+                    let _ =
+                        app.update(Message::KeyPressed(Key::Named(Named::Tab), Modifiers::CTRL));
+                }
+                10 => {
+                    // Work queue filters & forms
+                    let &wf = work_filters
+                        .get(rng.pick(work_filters.len()))
+                        .unwrap_or(&WorkStatusFilter::All);
+                    let _ = app.update(Message::SetWorkStatusFilter(wf));
+                    let _ = app.update(Message::CycleWorkSortMode);
+                    let _ = app.update(Message::ToggleWorkMineOnly);
+                }
+                11 => {
+                    let _ = app.update(Message::ToggleWorkAdmitForm);
+                    // Submit malformed work admit form (must not panic)
+                    let _ = app.update(Message::WorkAdmitPriorityChanged("999999".to_owned()));
+                    let _ = app.update(Message::SubmitWorkAdmit);
+                }
+                12 => {
+                    if let Some(w) = app
+                        .snapshot
+                        .work
+                        .get(rng.pick(app.snapshot.work.len().min(10)))
+                    {
+                        let key = work_meta_key(&w.repository, &w.title);
+                        let _ = app.update(Message::ToggleInspectWork(key));
+                    }
+                }
+                13 => {
+                    // Merge queue filters, enqueue form, eject confirm
+                    let &mf = mq_filters
+                        .get(rng.pick(mq_filters.len()))
+                        .unwrap_or(&MergeQueueFilter::All);
+                    let _ = app.update(Message::SetMergeQueueFilter(mf));
+                    let _ = app.update(Message::SelectMergeQueuePr(Some(706)));
+                }
+                14 => {
+                    let _ = app.update(Message::ToggleMergeQueueEnqueueForm);
+                    // Malformed enqueue input
+                    let _ = app.update(Message::MergeQueueEnqueuePrChanged(
+                        "not-a-number".to_owned(),
+                    ));
+                    let _ = app.update(Message::SubmitMergeQueueEnqueue);
+                }
+                15 => {
+                    if app.mq_eject_confirm_open {
+                        let _ = app.update(Message::CloseMergeQueueEjectConfirm);
+                    } else {
+                        let _ = app.update(Message::OpenMergeQueueEjectConfirm(701));
+                    }
+                }
+                16 => {
+                    // Panes: hc register form & headless Rio session
+                    let _ = app.update(Message::ToggleHcRegisterForm);
+                    if app.rio_session.is_none() {
+                        attach_headless_rio(&mut app)?;
+                    } else {
+                        let _ = app.update(Message::DetachRio);
+                    }
+                }
+                17 => {
+                    // Cairn forms, filters, inspector, Slurm DAG panel
+                    let &cf = cairn_filters
+                        .get(rng.pick(cairn_filters.len()))
+                        .unwrap_or(&CairnStageFilter::All);
+                    let _ = app.update(Message::SetCairnStageFilter(cf));
+                    let _ = app.update(Message::ToggleProjectEnrollForm);
+                    let _ = app.update(Message::ToggleCairnCreateForm);
+                }
+                18 => {
+                    let _ = app.update(Message::ToggleSlurmCairnDagPanel);
+                    if app.cairn_inspected.is_none() {
+                        attach_cairn_inspector(&mut app);
+                    } else {
+                        let _ = app.update(Message::CloseCairnInspector);
+                    }
+                }
+                19 => {
+                    // Cycle Cairn artifact tabs
+                    let tab_choice = match rng.pick(3) {
+                        0 => CairnArtifactTab::Proposal,
+                        1 => CairnArtifactTab::Design,
+                        _ => CairnArtifactTab::Tasks,
+                    };
+                    let _ = app.update(Message::SelectCairnArtifactTab(tab_choice));
+                }
+                20 => {
+                    // Visual editor operations
+                    let dom = if rng.pick(2) == 0 {
+                        EditorDomain::Lattice
+                    } else {
+                        EditorDomain::Cairn
+                    };
+                    let _ = app.update(Message::EditorSwitchDomain(dom));
+                    let node_kind = match dom {
+                        EditorDomain::Lattice => EditorNodeKind::Lattice(LatticeNodeKind::Test),
+                        EditorDomain::Cairn => EditorNodeKind::Cairn(CairnNodeKind::Task),
+                    };
+                    let _ = app.update(Message::EditorAddNode(node_kind));
+                    let _ = app.update(Message::EditorAutoLayout);
+                    let _ = app.update(Message::EditorToggleLayoutDirection);
+                    let _ = app.update(Message::EditorUndo);
+                    let _ = app.update(Message::EditorRedo);
+                }
+                21 => {
+                    let _ = app.update(Message::EditorToggleImportBox);
+                    let _ = app.update(Message::EditorImportDraftChanged(
+                        "{not-valid-json".to_owned(),
+                    ));
+                    let _ = app.update(Message::EditorApplyImportJson);
+                }
+                22 => {
+                    // Egglog offline check & sample loading
+                    let sample = if rng.pick(2) == 0 {
+                        SAMPLE_EGGLOG_WORKFLOW
+                    } else {
+                        SAMPLE_EGGLOG_MERGE
+                    };
+                    let _ = app.update(Message::LoadEgglogSample(sample));
+                    let _ = app.update(Message::RunEgglogOffline);
+                }
+                23 => {
+                    // Apply incremental watch delta batch
+                    let next_rv = app.last_watch_rv.saturating_add(1);
+                    let batch = WatchPollBatch {
+                        head_rv: next_rv,
+                        bookmark_rv: next_rv,
+                        events: vec![WatchEventFrame {
+                            rv: next_rv,
+                            kind: "bookmark".to_owned(),
+                            resource: "system".to_owned(),
+                            key: "head".to_owned(),
+                            payload_json: None,
+                        }],
+                        resync_required: false,
+                    };
+                    let ep_gen = app.endpoint_gen;
+                    let _ = app.update(Message::WatchChecked(
+                        ep_gen,
+                        WatchStepOutcome::Batch(batch),
+                    ));
+                }
+                24 => {
+                    // Simulate 409 conflict & dismissal
+                    let ep_gen = app.endpoint_gen;
+                    let _ = app.update(Message::MutationFinished(
+                        ep_gen,
+                        Err(MutationError::Conflict(ConflictBanner {
+                            kind: ConflictKind::FleetCas,
+                            title: "CONFLICT 409".to_owned(),
+                            detail: "CAS revision mismatch during randomized step".to_owned(),
+                            current_rv: Some(48_925),
+                            current_blake3: None,
+                            holder: None,
+                        })),
+                    ));
+                    let _ = app.update(Message::DismissConflict);
+                }
+                25 => {
+                    // Simulate successful mutation outcome notice & dismissal
+                    let ep_gen = app.endpoint_gen;
+                    let _ = app.update(Message::MutationFinished(
+                        ep_gen,
+                        Ok(MutationOutcome {
+                            message: "Action completed cleanly.".to_owned(),
+                            live_policy: None,
+                            autoscale_decision: None,
+                            cairn_validation: None,
+                            slurm_cairn_dag_wave: None,
+                            registered_hc_connection: None,
+                            removed_hc_connection_id: None,
+                        }),
+                    ));
+                    app.loading = false;
+                }
+                26 => {
+                    // Machines: cycle compute scale provider + malformed slurm form
+                    let provider = match rng.pick(5) {
+                        0 => AutoscaleProviderKind::MicroVmPool,
+                        1 => AutoscaleProviderKind::Slurm,
+                        2 => AutoscaleProviderKind::CloudApi,
+                        3 => AutoscaleProviderKind::BareMetalWake,
+                        _ => AutoscaleProviderKind::DryRun,
+                    };
+                    let _ = app.update(Message::SelectComputeScaleProvider(provider));
+                    let _ = app.update(Message::SlurmCpusChanged("0".to_owned()));
+                    let _ = app.update(Message::SubmitSlurmJobForm);
+                }
+                _ => {
+                    // Malformed finalizer reason / empty prompt validation
+                    let _ = app.update(Message::FinalizerReasonChanged("   ".to_owned()));
+                    let _ = app.update(Message::RequestMutation(
+                        PendingMutation::ForceClearFinalizer {
+                            attempt_id: "att_stuck_0196f8a1b2c3".to_owned(),
+                            key: "worktree_pruned".to_owned(),
+                            reason: "   ".to_owned(),
+                        },
+                    ));
+                    let _ = app.update(Message::DismissNotice);
+                }
+            }
+
+            let ctx = format!(
+                "seed={seed:#x} step={step} action={action} tab={} {}x{}",
+                app.tab.as_str(),
+                viewport.width as u32,
+                viewport.height as u32
+            );
+            violations.extend(inspect_app_view(&app, viewport, &tags, &ctx));
+        }
+
+        // Verify all 8 modules remain valid in registry
+        if COCKPIT_MODULES.len() != 8 {
+            return Err("unexpected COCKPIT_MODULES count".to_owned());
+        }
+    }
+
+    assert!(total_steps >= 600);
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_readonly_paused_and_wave_receipt_edge_states_pass_invariants() -> Result<(), String> {
+    let tags = WidgetTags::probe();
+    let mut violations = Vec::new();
+    let all_tabs = [
+        CockpitTab::Machines,
+        CockpitTab::Claims,
+        CockpitTab::Work,
+        CockpitTab::MergeQueue,
+        CockpitTab::Panes,
+        CockpitTab::Cairn,
+        CockpitTab::Editor,
+        CockpitTab::Egglog,
+    ];
+    let edge_viewports = [Size::new(900.0, 700.0), Size::new(1280.0, 800.0)];
+
+    // 1. Empty / disconnected / paused dispatch snapshot across all 8 views
+    for &tab in &all_tabs {
+        let mut modules = CockpitModuleConfig::default();
+        modules.enable(CockpitTab::Egglog);
+        let (mut app, _) = CockpitApp::new("https://kiln.blr.dev".to_owned(), modules, tab);
+        app.loading = false;
+        app.snapshot.dispatch_state = "paused".to_owned();
+        app.snapshot.error = Some(
+            "coordinator unreachable at https://kiln.blr.dev: connection timed out after 5000ms"
+                .to_owned(),
+        );
+        for &vp in &edge_viewports {
+            let ctx = format!(
+                "empty-paused tab={} {}x{}",
+                tab.as_str(),
+                vp.width as u32,
+                vp.height as u32
+            );
+            violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+        }
+    }
+
+    // 2. Read-only caller role + paused merge train + PairProbeSecond bisect + Slurm Cairn DAG wave receipt
+    let mut app = build_populated_app(CockpitTab::Machines)?;
+    app.snapshot.whoami = Some(CallerWhoamiDto {
+        principal: "readonly-auditor@onix.dev".to_owned(),
+        machine: "audit-laptop".to_owned(),
+        user_login: Some("readonly-auditor@onix.dev".to_owned()),
+        token_id: Some("tok_readonly_001".to_owned()),
+        role: TokenRole::ReadOnly,
+        allowed_repos: vec!["onixresearch/kiln".to_owned()],
+        can_mutate_work: false,
+        can_write_cairn: false,
+        can_manage_projects: false,
+        can_control_panes: false,
+        is_admin: false,
+    });
+    if let Some(mt) = app.snapshot.merge_train.as_mut() {
+        mt.paused = true;
+        mt.paused_by = Some("britton@onix.dev".to_owned());
+        mt.paused_reason =
+            Some("holding merge train while investigating flaky integration runner".to_owned());
+        if let Some(first_entry) = mt.queue.first().cloned()
+            && let Some(second_entry) = mt.queue.get(1).cloned()
+            && let Some(bisect) = mt.bisect.as_mut()
+        {
+            bisect.phase = MergeTrainBisectPhaseView::PairProbeSecond {
+                first: first_entry,
+                first_landed_sha: "abcdef1234567890".to_owned(),
+                first_completed_at_ms: app.snapshot.observed_at_ms.saturating_sub(30_000),
+                first_conflict_iterations: 1,
+                second: second_entry,
+            };
+        }
+    }
+    app.slurm_cairn_dag_open = true;
+    let wave_resp: kiln_fleet_core::wire_types::SlurmCairnDagLaunchResponse =
+        serde_json::from_value(serde_json::json!({
+            "wave_id": "wave-0196f8-dryrun-01",
+            "repository": "onixresearch/kiln",
+            "agent_kind": "omp",
+            "partition": "gpu-h100",
+            "dry_run": true,
+            "submitted_count": 2,
+            "skipped_count": 1,
+            "nodes": [
+                {
+                    "change_id": "add-kiln-deterministic-fuzzer-pipeline-00",
+                    "stage": "ready",
+                    "slurm_job_id": "slurm:55001",
+                    "dependency_expr": null,
+                    "depends_on": [],
+                    "skipped_reason": null
+                },
+                {
+                    "change_id": "add-kiln-cockpit-gui-deterministic-fuzzer-pipeline-01",
+                    "stage": "tasks",
+                    "slurm_job_id": null,
+                    "dependency_expr": "afterok:55001",
+                    "depends_on": ["add-kiln-deterministic-fuzzer-pipeline-00"],
+                    "skipped_reason": null
+                },
+                {
+                    "change_id": "archived-legacy-cairn-migration-02",
+                    "stage": "proposal",
+                    "slurm_job_id": null,
+                    "dependency_expr": null,
+                    "depends_on": [],
+                    "skipped_reason": "proposal incomplete"
+                }
+            ]
+        }))
+        .map_err(|e| format!("wave receipt fixture json: {e}"))?;
+    app.slurm_cairn_dag_form.last_wave = Some(wave_resp);
+
+    for &tab in &all_tabs {
+        let _ = app.update(Message::SelectTab(tab));
+        for &vp in &edge_viewports {
+            let ctx = format!(
+                "readonly-edge tab={} {}x{}",
+                tab.as_str(),
+                vp.width as u32,
+                vp.height as u32
+            );
+            violations.extend(inspect_app_view(&app, vp, &tags, &ctx));
+        }
+    }
+
+    // 3. Behavioral invariant: Esc priority chain (pending -> modules drawer -> filter)
+    //    and min-1 enabled module enforcement.
+    let _ = app.update(Message::SelectTab(CockpitTab::Machines));
+    app.pending = Some(PendingMutation::DispatchPause { pause: true });
+    app.modules_drawer_open = true;
+    app.filter = "aspen3".to_owned();
+
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(Named::Escape),
+        Modifiers::empty(),
+    ));
+    if app.pending.is_some() || !app.modules_drawer_open || app.filter.is_empty() {
+        return Err("Esc #1 should close pending mutation only".to_owned());
+    }
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(Named::Escape),
+        Modifiers::empty(),
+    ));
+    if app.modules_drawer_open || app.filter.is_empty() {
+        return Err("Esc #2 should close modules drawer only".to_owned());
+    }
+    let _ = app.update(Message::KeyPressed(
+        Key::Named(Named::Escape),
+        Modifiers::empty(),
+    ));
+    if !app.filter.is_empty() {
+        return Err("Esc #3 should clear filter".to_owned());
+    }
+
+    // Attempt to disable every module — last remaining module must stay enabled.
+    for &tab in &all_tabs {
+        let _ = app.update(Message::ToggleModule(tab));
+    }
+    if app.modules.enabled_tabs().len() != 1 {
+        return Err(format!(
+            "expected exactly 1 remaining enabled module, got {}",
+            app.modules.enabled_tabs().len()
+        ));
+    }
+    if !app.modules.is_enabled(app.tab) {
+        return Err("active tab fell out of enabled modules".to_owned());
+    }
+
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
+    Ok(())
+}

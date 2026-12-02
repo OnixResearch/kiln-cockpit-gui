@@ -14,9 +14,7 @@ use iced::mouse;
 use iced::widget::canvas::{
     self, Canvas, Event as CanvasEvent, Frame, Geometry, Path, Stroke, Text,
 };
-use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, row, scrollable, text, text_input,
-};
+use iced::widget::{button, column, container, horizontal_rule, row, scrollable, text, text_input};
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
 use rat_nodegraph::layout::LayoutDirection;
 use rat_nodegraph::model::{NodeId, PortDirection, PortId};
@@ -951,7 +949,7 @@ impl CockpitApp {
         .height(Length::Fill);
 
         let canvas_panel = container(canvas_widget)
-            .width(Length::FillPortion(7))
+            .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::framed_panel_style(p));
 
@@ -969,19 +967,35 @@ impl CockpitApp {
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .width(Length::FillPortion(3))
+        .width(Length::Fixed(312.0))
         .height(Length::Fill)
         .style(theme::framed_panel_style(p));
+
+        let workspace_height = if self.modules_drawer_open
+            || self.pending.is_some()
+            || self.conflict_banner.is_some()
+            || self.snapshot.error.is_some()
+            || self.notice.is_some()
+        {
+            Length::Fixed(480.0)
+        } else {
+            Length::Fill
+        };
 
         let workspace = row![canvas_panel, right_panel]
             .spacing(12)
             .width(Length::Fill)
-            .height(Length::Fill);
+            .height(workspace_height);
+
+        let root_height = match workspace_height {
+            Length::Fixed(_) => Length::Shrink,
+            _ => Length::Fill,
+        };
 
         column![toolbar_panel, workspace]
             .spacing(10)
             .width(Length::Fill)
-            .height(Length::Fill)
+            .height(root_height)
             .into()
     }
 
@@ -1018,19 +1032,37 @@ impl CockpitApp {
 
             let mut props = column![
                 row![
-                    signal_badge(p, SignalTone::Info, format!("{badge_label} · {kind_label}")),
-                    horizontal_space(),
-                    button(text("SNAP").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::secondary_button_style(p))
-                        .padding([4, 7])
-                        .on_press(Message::EditorSnapSelectedNode),
-                    button(text("DELETE").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::danger_button_style(p))
-                        .padding([4, 8])
-                        .on_press(Message::EditorDeleteSelected),
+                    chip_strip(
+                        p,
+                        row![signal_badge(
+                            p,
+                            SignalTone::Info,
+                            format!("{badge_label} · {kind_label}"),
+                        )]
+                        .align_y(Alignment::Center),
+                    ),
+                    button(
+                        text("SNAP")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::secondary_button_style(p))
+                    .padding([4, 7])
+                    .on_press(Message::EditorSnapSelectedNode),
+                    button(
+                        text("DELETE")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([4, 8])
+                    .on_press(Message::EditorDeleteSelected),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
                 text("TITLE")
                     .font(FONT_MONO)
                     .size(10)
@@ -1175,14 +1207,21 @@ impl CockpitApp {
                                 .font(FONT_MONO)
                                 .size(10)
                                 .color(p.foreground)
+                                .wrapping(text::Wrapping::WordOrGlyph)
                                 .width(Length::Fill),
-                            button(text("UNWIRE").font(FONT_MONO_BOLD).size(9))
-                                .style(theme::danger_button_style(p))
-                                .padding([2, 6])
-                                .on_press(Message::EditorDisconnectEdge(edge_id)),
+                            button(
+                                text("UNWIRE")
+                                    .font(FONT_MONO_BOLD)
+                                    .size(9)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .style(theme::danger_button_style(p))
+                            .padding([2, 6])
+                            .on_press(Message::EditorDisconnectEdge(edge_id)),
                         ]
                         .spacing(6)
-                        .align_y(Alignment::Center),
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
                     );
                 }
             }
@@ -1236,16 +1275,23 @@ impl CockpitApp {
                         .font(FONT_MONO)
                         .size(10)
                         .color(p.foreground)
+                        .wrapping(text::Wrapping::WordOrGlyph)
                         .width(Length::Fill),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center);
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
                 if let Some(nid) = diag.node_id {
                     drow = drow.push(
-                        button(text("FOCUS").font(FONT_MONO_BOLD).size(9))
-                            .style(theme::ghost_button_style(p))
-                            .padding([2, 6])
-                            .on_press(Message::EditorSelectNode(nid)),
+                        button(
+                            text("FOCUS")
+                                .font(FONT_MONO_BOLD)
+                                .size(9)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::ghost_button_style(p))
+                        .padding([2, 6])
+                        .on_press(Message::EditorSelectNode(nid)),
                     );
                 }
                 diag_body = diag_body.push(drow);
@@ -1311,21 +1357,35 @@ impl CockpitApp {
                         .padding([5, 8])
                         .size(10)
                         .width(Length::Fill),
-                    button(text("APPLY").font(FONT_MONO_BOLD).size(10))
-                        .style(theme::primary_button_style(p))
-                        .padding([5, 9])
-                        .on_press(Message::EditorApplyImportJson),
+                    button(
+                        text("APPLY")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 9])
+                    .on_press(Message::EditorApplyImportJson),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
             );
         }
 
         let preview = ed.render_export_preview();
         export_body = export_body.push(
             container(
-                scrollable(text(preview).font(FONT_MONO).size(10).color(EDITOR_FG))
-                    .height(Length::Fixed(210.0)),
+                scrollable(
+                    text(preview)
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(EDITOR_FG)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(210.0)),
             )
             .padding(10)
             .width(Length::Fill)

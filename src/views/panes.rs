@@ -181,16 +181,26 @@ impl CockpitApp {
                             .width(Length::FillPortion(2))
                             .padding([6, 10])
                             .size(12),
-                        button(text("REGISTER").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::primary_button_style(p))
-                            .padding([6, 12])
-                            .on_press_maybe(
-                                perms.can_control_panes.then_some(Message::SubmitHcRegister)
-                            ),
-                        button(text("CANCEL").font(FONT_MONO_BOLD).size(11))
-                            .style(theme::secondary_button_style(p))
-                            .padding([6, 10])
-                            .on_press(Message::ToggleHcRegisterForm),
+                        button(
+                            text("REGISTER")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::primary_button_style(p))
+                        .padding([6, 12])
+                        .on_press_maybe(
+                            perms.can_control_panes.then_some(Message::SubmitHcRegister),
+                        ),
+                        button(
+                            text("CANCEL")
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::secondary_button_style(p))
+                        .padding([6, 10])
+                        .on_press(Message::ToggleHcRegisterForm),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -530,54 +540,69 @@ impl CockpitApp {
             for a in &model.unlinked_attempts {
                 list_rows = list_rows.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
                 let nudge = self.nudge_text.clone();
-                let attempt_row = row![
-                    column![
-                        row![
-                            text(&a.agent_name)
-                                .font(FONT_MONO_BOLD)
-                                .size(13)
-                                .color(p.foreground),
-                            signal_badge(
-                                p,
-                                classify_attempt_phase_tone(&a.phase),
-                                a.phase.to_uppercase(),
-                            ),
-                            text(format!("{}@{}  #{}", a.kind, a.machine, a.fence))
-                                .font(FONT_MONO)
-                                .size(11)
-                                .color(p.muted_foreground),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        text(&a.repository)
-                            .font(FONT_MONO)
-                            .size(11)
-                            .color(p.muted_foreground),
-                    ]
-                    .spacing(4)
-                    .width(Length::Fill),
-                    button(text("PROMPT").font(FONT_MONO_BOLD).size(11))
-                        .style(theme::primary_button_style(p))
-                        .padding([5, 10])
-                        .on_press_maybe(perms.can_control_panes.then(|| {
-                            Message::RequestMutation(PendingMutation::PromptAttempt {
-                                attempt_id: a.attempt_id.clone(),
-                                agent_name: a.agent_name.clone(),
-                                message: nudge,
-                            })
-                        })),
-                    button(text("INTERRUPT").font(FONT_MONO_BOLD).size(11))
-                        .style(theme::danger_button_style(p))
-                        .padding([5, 10])
-                        .on_press_maybe(perms.can_control_panes.then(|| {
-                            Message::RequestMutation(PendingMutation::InterruptAttempt {
-                                attempt_id: a.attempt_id.clone(),
-                                agent_name: a.agent_name.clone(),
-                            })
-                        })),
+                let unlinked_title = row![
+                    text(&a.agent_name)
+                        .font(FONT_MONO_BOLD)
+                        .size(13)
+                        .color(p.foreground)
+                        .wrapping(text::Wrapping::None),
+                    signal_badge(
+                        p,
+                        classify_attempt_phase_tone(&a.phase),
+                        a.phase.to_uppercase(),
+                    ),
+                    text(format!("{}@{}  #{}", a.kind, a.machine, a.fence))
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
+                let attempt_row = row![
+                    column![
+                        chip_strip(p, unlinked_title),
+                        text(&a.repository)
+                            .font(FONT_MONO)
+                            .size(11)
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    button(
+                        text("PROMPT")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::primary_button_style(p))
+                    .padding([5, 10])
+                    .on_press_maybe(perms.can_control_panes.then(|| {
+                        Message::RequestMutation(PendingMutation::PromptAttempt {
+                            attempt_id: a.attempt_id.clone(),
+                            agent_name: a.agent_name.clone(),
+                            message: nudge,
+                        })
+                    })),
+                    button(
+                        text("INTERRUPT")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::danger_button_style(p))
+                    .padding([5, 10])
+                    .on_press_maybe(perms.can_control_panes.then(|| {
+                        Message::RequestMutation(PendingMutation::InterruptAttempt {
+                            attempt_id: a.attempt_id.clone(),
+                            agent_name: a.agent_name.clone(),
+                        })
+                    })),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
 
                 list_rows =
                     list_rows.push(container(attempt_row).padding([10, 16]).width(Length::Fill));

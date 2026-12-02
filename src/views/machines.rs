@@ -53,11 +53,12 @@ impl CockpitApp {
             };
 
             let is_paused = m.pause_reason.is_some();
-            let mut header = row![
+            let mut identity_strip = row![
                 text(&m.name)
                     .font(FONT_MONO_BOLD)
                     .size(15)
-                    .color(p.foreground),
+                    .color(p.foreground)
+                    .wrapping(text::Wrapping::None),
                 signal_badge(p, tone, state_label.to_owned()),
             ]
             .spacing(8)
@@ -70,10 +71,14 @@ impl CockpitApp {
                     "degraded" => ("DEGRADED".to_owned(), SignalTone::Danger),
                     other => (other.to_uppercase(), SignalTone::Queued),
                 };
-                header = header.push(signal_badge(p, drift_tone, drift_label));
+                identity_strip = identity_strip.push(signal_badge(p, drift_tone, drift_label));
             }
             if is_paused {
-                header = header.push(signal_badge(p, SignalTone::Warning, "[PAUSED]".to_owned()));
+                identity_strip = identity_strip.push(signal_badge(
+                    p,
+                    SignalTone::Warning,
+                    "[PAUSED]".to_owned(),
+                ));
             }
 
             let live_slot_override = self
@@ -89,41 +94,41 @@ impl CockpitApp {
             let dec_slots = effective_cap.saturating_sub(1);
             let inc_slots = effective_cap.saturating_add(1).min(MAX_MACHINE_SLOT_CAP);
 
-            header = header
-                .push(horizontal_space())
-                .push(
-                    button(
-                        text(if is_paused { "RESUME" } else { "PAUSE" })
-                            .font(FONT_MONO_BOLD)
-                            .size(11)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .style(theme::action_button_style(p, is_paused))
-                    .padding([5, 11])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::PauseMachine {
-                            machine: m.name.clone(),
-                            pause: !is_paused,
-                            reason: "kiln-cockpit-gui operator pause".to_owned(),
-                        },
-                    )),
+            let header = row![
+                chip_strip(p, identity_strip),
+                button(
+                    text(if is_paused { "RESUME" } else { "PAUSE" })
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .wrapping(text::Wrapping::None),
                 )
-                .push(
-                    button(
-                        text(if m.draining { "UNDRAIN" } else { "DRAIN" })
-                            .font(FONT_MONO_BOLD)
-                            .size(11)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .style(theme::action_button_style(p, m.draining))
-                    .padding([5, 11])
-                    .on_press(Message::RequestMutation(
-                        PendingMutation::DrainMachine {
-                            machine: m.name.clone(),
-                            draining: !m.draining,
-                        },
-                    )),
-                );
+                .style(theme::action_button_style(p, is_paused))
+                .padding([5, 11])
+                .on_press(Message::RequestMutation(
+                    PendingMutation::PauseMachine {
+                        machine: m.name.clone(),
+                        pause: !is_paused,
+                        reason: "kiln-cockpit-gui operator pause".to_owned(),
+                    }
+                )),
+                button(
+                    text(if m.draining { "UNDRAIN" } else { "DRAIN" })
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, m.draining))
+                .padding([5, 11])
+                .on_press(Message::RequestMutation(
+                    PendingMutation::DrainMachine {
+                        machine: m.name.clone(),
+                        draining: !m.draining,
+                    }
+                )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
             let mut meta_row = row![
                 text(format!("SLOTS {}/{}", m.free_slots, m.cap_slots))
@@ -565,11 +570,11 @@ impl CockpitApp {
         ];
 
         // Status header + active / max_in_flight
-        let mut status_row = row![].spacing(8).align_y(Alignment::Center);
+        let mut status_chips = row![].spacing(8).align_y(Alignment::Center);
         match slurm_opt {
             Some(slurm) if slurm.enabled => {
                 let cluster = slurm.cluster.as_deref().unwrap_or("default");
-                status_row = status_row
+                status_chips = status_chips
                     .push(signal_badge(
                         p,
                         SignalTone::Success,
@@ -581,40 +586,45 @@ impl CockpitApp {
                         format!("JOBS {}/{}", slurm.active_jobs, slurm.max_in_flight),
                     ));
                 if let Some(def_part) = slurm.default_partition.as_deref() {
-                    status_row = status_row.push(
+                    status_chips = status_chips.push(
                         text(format!("DEFAULT: {def_part}"))
                             .font(FONT_MONO)
                             .size(11)
-                            .color(p.muted_foreground),
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::None),
                     );
                 }
             }
             Some(slurm) if slurm.configured => {
                 let cluster = slurm.cluster.as_deref().unwrap_or("default");
-                status_row = status_row.push(signal_badge(
+                status_chips = status_chips.push(signal_badge(
                     p,
                     SignalTone::Warning,
                     format!("SLURM DISABLED · {cluster}"),
                 ));
             }
             _ => {
-                status_row = status_row.push(signal_badge(
+                status_chips = status_chips.push(signal_badge(
                     p,
                     SignalTone::Queued,
                     "SLURM UNCONFIGURED".to_owned(),
                 ));
             }
         }
-        status_row = status_row.push(horizontal_space());
         if let Some(err) = slurm_opt.and_then(|s| s.error.as_deref()) {
-            status_row = status_row.push(
+            status_chips = status_chips.push(
                 text(format!("ERR: {err}"))
                     .font(FONT_MONO)
                     .size(10)
-                    .color(p.danger),
+                    .color(p.danger)
+                    .wrapping(text::Wrapping::None),
             );
         }
-        panel = panel.push(container(status_row).padding([10, 16]).width(Length::Fill));
+        panel = panel.push(
+            container(chip_strip(p, status_chips))
+                .padding([10, 16])
+                .width(Length::Fill),
+        );
 
         // Partition summary cards
         if let Some(slurm) = slurm_opt
@@ -792,31 +802,36 @@ impl CockpitApp {
                     .on_input(Message::SlurmPartitionChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(104.0)),
+                    .width(Length::FillPortion(2)),
                 text_input("cpus", &form.cpus)
                     .style(theme::input_style(p))
                     .on_input(Message::SlurmCpusChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(64.0)),
+                    .width(Length::FillPortion(1)),
                 text_input("mem_mb", &form.mem_mb)
                     .style(theme::input_style(p))
                     .on_input(Message::SlurmMemChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(86.0)),
+                    .width(Length::FillPortion(1)),
                 text_input("gpus", &form.gpus)
                     .style(theme::input_style(p))
                     .on_input(Message::SlurmGpusChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(62.0)),
+                    .width(Length::FillPortion(1)),
                 text_input("time_min", &form.time_min)
                     .style(theme::input_style(p))
                     .on_input(Message::SlurmTimeChanged)
                     .padding([5, 8])
                     .size(11)
-                    .width(Length::Fixed(78.0)),
+                    .width(Length::FillPortion(1)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            row![
                 text_input("command (e.g. nix build .#check)", &form.command)
                     .style(theme::input_style(p))
                     .on_input(Message::SlurmCommandChanged)
@@ -834,7 +849,8 @@ impl CockpitApp {
                 .on_press_maybe(submit_enabled.then_some(Message::SubmitSlurmJobForm)),
             ]
             .spacing(6)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         ]
         .spacing(6);
 

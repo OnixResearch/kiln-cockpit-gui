@@ -1032,7 +1032,8 @@ impl CockpitApp {
         .width(Length::Fill)
         .style(theme::framed_panel_style(p));
 
-        // 4. Main Split: Unified Queue Table (Left ~65%) + Inspector & Event Audit Rail (Right ~35%)
+        // 4. Full-width Unified Queue Table above 2-column Inspector + Live Event Audit split
+        //    so all 6 table columns stay spacious and legible down to 900px viewports.
         let table_card = self.view_mq_unified_table(
             p,
             mt,
@@ -1045,9 +1046,8 @@ impl CockpitApp {
             perms.can_mutate_work,
             actor.clone(),
         );
-        let right_rail = self.view_mq_right_rail(
+        let inspector_card = self.view_mq_inspector_card(
             p,
-            mt,
             selected_row,
             selected_path_info.as_deref().unwrap_or(&[]),
             now_ms,
@@ -1056,10 +1056,11 @@ impl CockpitApp {
             perms.can_mutate_work,
             actor,
         );
+        let events_card = view_mq_events_card(p, &mt.recent_events);
 
-        let split_body = row![
-            container(table_card).width(Length::FillPortion(13)),
-            container(right_rail).width(Length::FillPortion(7)),
+        let detail_split = row![
+            container(inspector_card).width(Length::FillPortion(11)),
+            container(events_card).width(Length::FillPortion(9)),
         ]
         .spacing(14)
         .width(Length::Fill);
@@ -1071,7 +1072,8 @@ impl CockpitApp {
         page = page
             .push(kpi_strip)
             .push(train_canvas_card)
-            .push(split_body);
+            .push(table_card)
+            .push(detail_split);
         page.into()
     }
 
@@ -1309,19 +1311,25 @@ impl CockpitApp {
                 .on_input(Message::MergeQueueEnqueueAuthorChanged)
                 .padding([6, 8])
                 .size(11)
-                .width(Length::Fixed(130.0)),
+                .width(Length::FillPortion(2)),
             text_input("Change ID (optional)", &form.change_id)
                 .style(theme::input_style(p))
                 .on_input(Message::MergeQueueEnqueueChangeIdChanged)
                 .padding([6, 8])
                 .size(11)
-                .width(Length::Fixed(150.0)),
+                .width(Length::FillPortion(2)),
             text_input("Touched paths (comma-separated)", &form.touched_paths)
                 .style(theme::input_style(p))
                 .on_input(Message::MergeQueueEnqueuePathsChanged)
                 .padding([6, 8])
                 .size(11)
-                .width(Length::Fill),
+                .width(Length::FillPortion(4)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let row3 = row![
             button(
                 text(if form.reviewed {
                     "REVIEWED ✓"
@@ -1335,6 +1343,7 @@ impl CockpitApp {
             .style(theme::action_button_style(p, form.reviewed))
             .padding([6, 10])
             .on_press(Message::ToggleMergeQueueEnqueueReviewed),
+            horizontal_space(),
             button(
                 text("ENQUEUE PR")
                     .font(FONT_MONO_BOLD)
@@ -1355,7 +1364,8 @@ impl CockpitApp {
             .on_press(Message::ToggleMergeQueueEnqueueForm),
         ]
         .spacing(8)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         container(column![
             panel_header(
@@ -1364,7 +1374,7 @@ impl CockpitApp {
                 "POST /V1/MERGE-TRAIN/ENQUEUE · DEV-ONLY GUARD",
             ),
             horizontal_rule(1).style(theme::hairline_rule_style(p)),
-            container(column![row1, row2].spacing(8)).padding([10, 14]),
+            container(column![row1, row2, row3].spacing(8)).padding([10, 14]),
         ])
         .width(Length::Fill)
         .style(theme::framed_panel_style(p))
@@ -1709,36 +1719,6 @@ impl CockpitApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn view_mq_right_rail<'a>(
-        &'a self,
-        p: KilnPalette,
-        mt: &'a MergeTrainStatusView,
-        selected_row: Option<&MergeQueueUnifiedRow>,
-        path_infos: &[crate::core::PathOverlapInfo],
-        now_ms: u64,
-        green_window_ms: u64,
-        max_fifo_skips: u32,
-        can_mutate: bool,
-        actor: Option<String>,
-    ) -> Element<'a, Message> {
-        let inspector_card = self.view_mq_inspector_card(
-            p,
-            selected_row,
-            path_infos,
-            now_ms,
-            green_window_ms,
-            max_fifo_skips,
-            can_mutate,
-            actor,
-        );
-        let events_card = view_mq_events_card(p, &mt.recent_events);
-        column![inspector_card, events_card]
-            .spacing(14)
-            .width(Length::Fill)
-            .into()
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn view_mq_inspector_card(
         &self,
         p: KilnPalette,
@@ -1792,37 +1772,41 @@ impl CockpitApp {
             None => row_item.kind.badge_label().to_owned(),
         };
 
+        let pr_badge_strip = row![
+            text(format!("PR #{pr}"))
+                .font(FONT_MONO_BOLD)
+                .size(13)
+                .color(p.foreground)
+                .wrapping(text::Wrapping::None),
+            signal_badge(
+                p,
+                row_item.kind.tone(),
+                row_item.kind.badge_label().to_owned()
+            ),
+            signal_badge(
+                p,
+                if entry.reviewed {
+                    SignalTone::Success
+                } else {
+                    SignalTone::Danger
+                },
+                if entry.reviewed {
+                    "REVIEWED".to_owned()
+                } else {
+                    "UNREVIEWED".to_owned()
+                }
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
         let mut body = column![
-            row![
-                text(format!("PR #{pr}"))
-                    .font(FONT_MONO_BOLD)
-                    .size(13)
-                    .color(p.foreground),
-                signal_badge(
-                    p,
-                    row_item.kind.tone(),
-                    row_item.kind.badge_label().to_owned()
-                ),
-                signal_badge(
-                    p,
-                    if entry.reviewed {
-                        SignalTone::Success
-                    } else {
-                        SignalTone::Danger
-                    },
-                    if entry.reviewed {
-                        "REVIEWED".to_owned()
-                    } else {
-                        "UNREVIEWED".to_owned()
-                    }
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            chip_strip(p, pr_badge_strip),
             text(format!("{pos_meta} · @{} · {short_sha}", entry.author))
                 .font(FONT_MONO)
                 .size(11)
-                .color(p.muted_foreground),
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::WordOrGlyph),
             text(format!(
                 "Change: {}  ·  Enqueued: {enqueued_age}",
                 entry
@@ -1911,14 +1895,15 @@ impl CockpitApp {
 
         // Inline Reorder & Eject Controls
         body = body.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
-        let mut ctrl_row = row![].spacing(6).align_y(Alignment::Center);
+        let mut reorder_strip = row![].spacing(6).align_y(Alignment::Center);
         if let Some(pos) = row_item.position {
-            ctrl_row = ctrl_row
+            reorder_strip = reorder_strip
                 .push(
                     text("POS")
                         .font(FONT_MONO)
                         .size(10)
-                        .color(p.muted_foreground),
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
                 )
                 .push(
                     text_input(&format!("{pos}"), &self.mq_reorder_pos_input)
@@ -1957,7 +1942,8 @@ impl CockpitApp {
                     ))),
                 );
         }
-        ctrl_row = ctrl_row.push(horizontal_space()).push(
+        let ctrl_row = row![
+            chip_strip(p, reorder_strip),
             button(
                 text("EJECT…")
                     .font(FONT_MONO_BOLD)
@@ -1967,7 +1953,10 @@ impl CockpitApp {
             .style(theme::danger_button_style(p))
             .padding([5, 10])
             .on_press_maybe(can_mutate.then_some(Message::OpenMergeQueueEjectConfirm(pr))),
-        );
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
         body = body.push(ctrl_row);
 
         // Tier-3 Eject Confirmation Panel (required reason + in-flight unwind danger banner)
@@ -2223,16 +2212,22 @@ fn view_mq_events_card<'a>(
 
             let mut ev_col = column![
                 row![
-                    text(ts).font(FONT_MONO).size(10).color(p.muted_foreground),
+                    text(ts)
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
                     signal_badge(p, tone, badge_label.to_owned()),
                     text(summary_parts.join(" "))
                         .font(FONT_MONO_BOLD)
                         .size(10)
                         .color(p.foreground)
-                        .wrapping(text::Wrapping::WordOrGlyph),
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
             ]
             .spacing(2);
 

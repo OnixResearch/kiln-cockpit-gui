@@ -94,20 +94,23 @@ impl CockpitApp {
             count += 1;
 
             let claim_meta = self.snapshot.claim_meta.get(&c.identity);
-            let mut title_row = row![
-                text(&c.scope)
-                    .font(FONT_MONO_BOLD)
-                    .size(13)
-                    .color(p.foreground),
-                signal_badge(p, SignalTone::Info, format!("#{}", c.fence)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+            let mut title_row = row![signal_badge(p, SignalTone::Info, format!("#{}", c.fence)),]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
 
             if let Some(expires_ms) = claim_meta.and_then(|m| m.expires_ms) {
                 let ttl = classify_claim_ttl_badge(expires_ms, now_ms);
                 title_row = title_row.push(signal_badge(p, ttl.tone, ttl.label));
             }
+            title_row = title_row.push(
+                text(&c.scope)
+                    .font(FONT_MONO_BOLD)
+                    .size(13)
+                    .color(p.foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+            );
 
             let claim_row = row![
                 column![
@@ -224,15 +227,18 @@ impl CockpitApp {
             let mut tok_row = row![
                 column![
                     row![
+                        signal_badge(p, SignalTone::Info, tok.role.to_uppercase()),
+                        signal_badge(p, status_tone, status_label.to_owned()),
                         text(abbreviate_id(&tok.token_id, 22))
                             .font(FONT_MONO_BOLD)
                             .size(13)
-                            .color(p.foreground),
-                        signal_badge(p, SignalTone::Info, tok.role.to_uppercase()),
-                        signal_badge(p, status_tone, status_label.to_owned()),
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
                     ]
                     .spacing(8)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                     text(format!(
                         "{label_prefix}owner: {}  ·  {repos_summary}",
                         tok.owner

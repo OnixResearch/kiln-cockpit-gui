@@ -13,6 +13,8 @@ mod core;
 mod graph_editor;
 mod rio_terminal;
 mod theme;
+#[cfg(test)]
+mod ui_explorer;
 mod views;
 
 use std::collections::BTreeMap;
@@ -20,6 +22,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::clipboard;
+#[cfg(not(test))]
 use iced::futures::channel::oneshot;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
@@ -100,16 +103,23 @@ fn load_persisted_modules() -> Option<CockpitModuleConfig> {
 }
 
 fn save_persisted_modules(config: &CockpitModuleConfig) {
-    let Some(path) = module_config_path() else {
-        return;
-    };
-    let Ok(payload) = config.to_json_pretty() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    #[cfg(test)]
+    {
+        let _ = config;
     }
-    let _ = std::fs::write(path, payload);
+    #[cfg(not(test))]
+    {
+        let Some(path) = module_config_path() else {
+            return;
+        };
+        let Ok(payload) = config.to_json_pretty() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, payload);
+    }
 }
 
 /// Run a blocking operation on an OS thread without stalling the 60 FPS UI
@@ -120,14 +130,22 @@ where
     F: FnOnce() -> T + Send + 'static,
     M: Fn(T) -> Message + Send + 'static,
 {
-    let (tx, rx) = oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    Task::perform(async move { rx.await.ok() }, move |opt| match opt {
-        Some(value) => map(value),
-        None => Message::Noop,
-    })
+    #[cfg(test)]
+    {
+        let _ = (work, map);
+        Task::none()
+    }
+    #[cfg(not(test))]
+    {
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        Task::perform(async move { rx.await.ok() }, move |opt| match opt {
+            Some(value) => map(value),
+            None => Message::Noop,
+        })
+    }
 }
 
 fn main() -> iced::Result {
@@ -458,7 +476,7 @@ pub(crate) enum Message {
 }
 
 impl CockpitApp {
-    fn new(
+    pub(crate) fn new(
         url: String,
         modules: CockpitModuleConfig,
         initial_tab: CockpitTab,
@@ -658,7 +676,7 @@ impl CockpitApp {
         format!("Kiln — {} ({})", tab_label(self.tab), self.url)
     }
 
-    fn theme(&self) -> Theme {
+    pub(crate) fn theme(&self) -> Theme {
         KilnPalette::for_mode(self.dark_mode).iced_theme()
     }
 
@@ -694,7 +712,7 @@ impl CockpitApp {
         Subscription::batch(subs)
     }
 
-    fn update(&mut self, message: Message) -> Task<Message> {
+    pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Noop => Task::none(),
             Message::Frame(now) => {
@@ -3266,7 +3284,7 @@ impl CockpitApp {
         }
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    pub(crate) fn view(&self) -> Element<'_, Message> {
         let p = KilnPalette::for_mode(self.dark_mode);
         let sidebar = self.view_sidebar(p);
         let workspace = self.view_workspace(p);
@@ -3684,9 +3702,16 @@ impl CockpitApp {
             content = content.push(filter_row);
         }
 
+        let editor_needs_scroll = self.tab == CockpitTab::Editor
+            && (self.modules_drawer_open
+                || self.pending.is_some()
+                || self.conflict_banner.is_some()
+                || self.snapshot.error.is_some()
+                || self.notice.is_some());
+
         let body = views::render_active_view(self, p);
 
-        if self.tab == CockpitTab::Editor {
+        if self.tab == CockpitTab::Editor && !editor_needs_scroll {
             content = content.push(container(body).width(Length::Fill).height(Length::Fill));
         } else {
             content = content.push(

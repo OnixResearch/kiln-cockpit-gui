@@ -228,10 +228,12 @@ pub(crate) fn panel_header<'a, M: 'a>(
             text(subtitle)
                 .font(FONT_MONO)
                 .size(10)
-                .color(p.muted_foreground),
+                .color(p.muted_foreground)
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(12)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     )
     .padding([8, 16])
     .width(Length::Fill)
@@ -291,6 +293,7 @@ pub(crate) fn signal_badge<'a, M: 'a>(
 /// Callers must pass a `Row` containing only shrink-width children (never `horizontal_space()`).
 pub(crate) fn chip_strip<'a, M: 'a>(p: KilnPalette, row_content: Row<'a, M>) -> Element<'a, M> {
     scrollable(row_content.width(Length::Shrink))
+        .id(scrollable::Id::new("cockpit-hscroll"))
         .direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new()
                 .width(4)
