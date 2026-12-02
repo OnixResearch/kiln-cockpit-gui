@@ -10732,6 +10732,250 @@ pub fn parse_slurm_job_summary_json(value: &Value) -> Option<SlurmJobSummaryDto>
     serde_json::from_value::<SlurmJobSummaryDto>(target.clone()).ok()
 }
 
+/// Active sub-view within `03 WORK QUEUE`: queued work items vs. live Slurm cluster monitor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkQueueSubView {
+    #[default]
+    WorkItems,
+    LiveSlurm,
+}
+
+/// Filter chips for the Live Slurm jobs table.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SlurmJobFilter {
+    #[default]
+    All,
+    Running,
+    Pending,
+    Terminal,
+}
+
+impl SlurmJobFilter {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Running => "RUNNING",
+            Self::Pending => "PENDING",
+            Self::Terminal => "TERMINAL",
+        }
+    }
+}
+
+/// Stream filter for the Live Slurm job log tail inspector.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SlurmLogStream {
+    #[default]
+    Both,
+    Stdout,
+    Stderr,
+}
+
+impl SlurmLogStream {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Both => "BOTH",
+            Self::Stdout => "STDOUT",
+            Self::Stderr => "STDERR",
+        }
+    }
+}
+
+/// Decoded live Slurm job detail returned by `GET /v1/slurm/jobs/{id}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmJobDetailView {
+    pub job: SlurmJobSummaryDto,
+    #[serde(default)]
+    pub stdout_tail: Option<String>,
+    #[serde(default)]
+    pub stderr_tail: Option<String>,
+}
+
+/// Parse `GET /v1/slurm/jobs/{id}` JSON into [`SlurmJobDetailView`].
+#[must_use]
+pub fn parse_slurm_job_detail_json(value: &Value) -> Option<SlurmJobDetailView> {
+    if let Ok(detail) = serde_json::from_value::<SlurmJobDetailView>(value.clone()) {
+        return Some(detail);
+    }
+    let job = parse_slurm_job_summary_json(value)?;
+    let stdout_tail = value
+        .get("stdout_tail")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let stderr_tail = value
+        .get("stderr_tail")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some(SlurmJobDetailView {
+        job,
+        stdout_tail,
+        stderr_tail,
+    })
+}
+
+/// Build a validated `/slurm/jobs/{id}` subpath for `GET /v1/slurm/jobs/{id}`.
+pub fn build_slurm_job_detail_subpath(id: &str) -> Result<String, String> {
+    let valid = validate_slurm_job_id(id)?;
+    Ok(format!("/slurm/jobs/{valid}"))
+}
+
+/// Classify whether a Slurm job belongs to a [`SlurmJobFilter`] bucket.
+#[must_use]
+pub fn slurm_job_matches_filter(
+    job: &SlurmJobSummaryDto,
+    filter: SlurmJobFilter,
+    query: &str,
+) -> bool {
+    let phase = job.phase.to_ascii_lowercase();
+    let state = job.state.to_ascii_lowercase();
+    let phase_ok = match filter {
+        SlurmJobFilter::All => true,
+        SlurmJobFilter::Running => {
+            phase == "running" || state.starts_with("run") || state == "completing"
+        }
+        SlurmJobFilter::Pending => {
+            phase == "queued" || phase == "pending" || state.starts_with("pend")
+        }
+        SlurmJobFilter::Terminal => {
+            matches!(
+                phase.as_str(),
+                "completed" | "failed" | "cancelled" | "canceled" | "timeout"
+            ) || state.starts_with("comp")
+                || state.starts_with("fail")
+                || state.starts_with("cancel")
+                || state.starts_with("time")
+        }
+    };
+    if !phase_ok {
+        return false;
+    }
+    if query.trim().is_empty() {
+        return true;
+    }
+    matches_filter(query, &job.external_ref)
+        || matches_filter(query, &job.correlation_id)
+        || matches_filter(query, &job.name)
+        || matches_filter(query, &job.partition)
+        || matches_filter(query, &job.state)
+        || matches_filter(query, &job.phase)
+        || job
+            .node_list
+            .as_deref()
+            .is_some_and(|n| matches_filter(query, n))
+        || job
+            .work_id
+            .as_deref()
+            .is_some_and(|w| matches_filter(query, w))
+}
+
+/// Count active (running + pending) jobs in a Slurm cluster snapshot.
+#[must_use]
+pub fn count_slurm_active_jobs(status: Option<&SlurmClusterStatusDto>) -> (usize, usize) {
+    let Some(s) = status.filter(|s| s.enabled) else {
+        return (0, 0);
+    };
+    let active = s
+        .jobs
+        .iter()
+        .filter(|j| {
+            slurm_job_matches_filter(j, SlurmJobFilter::Running, "")
+                || slurm_job_matches_filter(j, SlurmJobFilter::Pending, "")
+        })
+        .count();
+    (active, s.jobs.len())
+}
+
+/// Strip ANSI CSI/OSC escape sequences and unsafe control bytes while
+/// preserving newlines and tabs for clean terminal log display.
+#[must_use]
+pub fn strip_ansi_escape_sequences(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+        } else if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Render bounded, ANSI-stripped log text for the Live Slurm terminal panel.
+#[must_use]
+pub fn format_slurm_job_log_text(detail: &SlurmJobDetailView, stream: SlurmLogStream) -> String {
+    let clean = |raw: &str| -> String {
+        let stripped = strip_ansi_escape_sequences(raw);
+        let trimmed = stripped.trim_end();
+        const MAX_CHARS: usize = 24_000;
+        if trimmed.chars().count() > MAX_CHARS {
+            let tail: String = trimmed
+                .chars()
+                .rev()
+                .take(MAX_CHARS)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("...(truncated earlier output)...\n{tail}")
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let stdout = detail
+        .stdout_tail
+        .as_deref()
+        .map(clean)
+        .filter(|s| !s.is_empty());
+    let stderr = detail
+        .stderr_tail
+        .as_deref()
+        .map(clean)
+        .filter(|s| !s.is_empty());
+    match stream {
+        SlurmLogStream::Stdout => {
+            stdout.unwrap_or_else(|| "(no stdout output captured yet)".to_owned())
+        }
+        SlurmLogStream::Stderr => {
+            stderr.unwrap_or_else(|| "(no stderr output captured yet)".to_owned())
+        }
+        SlurmLogStream::Both => match (stdout, stderr) {
+            (Some(out), Some(err)) => format!("=== STDOUT ===\n{out}\n\n=== STDERR ===\n{err}"),
+            (Some(out), None) => out,
+            (None, Some(err)) => format!("=== STDERR ===\n{err}"),
+            (None, None) => {
+                "(no stdout/stderr output captured yet — waiting for job logs)".to_owned()
+            }
+        },
+    }
+}
+
 /// Validate a Slurm job / Kiln correlation path segment (`[A-Za-z0-9_-]`, `1..=128` bytes).
 pub fn validate_slurm_job_id(id: &str) -> Result<String, String> {
     let trimmed = id.trim();

@@ -40,11 +40,12 @@ use crate::core::{
     build_reload_config_payload, build_remediate_apply_payload, build_remove_project_request_cas,
     build_renew_claim_request, build_renew_session_request, build_reprioritize_work_typed_cas,
     build_reset_work_budget_typed, build_resume_machine_request, build_revoke_token_request,
-    build_slurm_cancel_request, build_window_interrupt_request_for_connection,
-    build_window_keys_typed_for_connection, build_window_send_typed_for_connection,
-    build_windows_list_subpath, check_claim_mutation_outcome, classify_conflict_response,
-    enrich_work_meta_with_fallbacks, extract_origin, format_http_status_error,
-    format_renew_claim_notice, format_renew_session_notice, format_slurm_cairn_dag_launch_notice,
+    build_slurm_cancel_request, build_slurm_job_detail_subpath,
+    build_window_interrupt_request_for_connection, build_window_keys_typed_for_connection,
+    build_window_send_typed_for_connection, build_windows_list_subpath,
+    check_claim_mutation_outcome, classify_conflict_response, enrich_work_meta_with_fallbacks,
+    extract_origin, format_http_status_error, format_renew_claim_notice,
+    format_renew_session_notice, format_slurm_cairn_dag_launch_notice,
     format_transport_error_message, normalize_base_url, pane_meta_key, parse_approvals_json,
     parse_attempts_json, parse_autoscale_decision_json, parse_bulk_windows_json,
     parse_cairn_changes_json, parse_cairn_detail_json, parse_cairn_validation_json,
@@ -54,11 +55,11 @@ use crate::core::{
     parse_presence_list_json, parse_projects_json, parse_projects_sync_cairns_response_json,
     parse_reconcile_plan_json, parse_remediation_plan_json, parse_renew_claim_bumped_fence,
     parse_renew_session_response_json, parse_slurm_cairn_dag_launch_response_json,
-    parse_slurm_job_summary_json, parse_slurm_status_json, parse_snapshot_json, parse_tokens_json,
-    parse_watch_poll_batch, parse_whoami_json, parse_windows_json, parse_windows_meta_json,
-    parse_work_json, parse_work_meta_and_summary, parse_workload_identity_json, resolve_egglog_url,
-    sanitize_bearer_token, summarize_pane_osc7501, synthetic_all_hc_connections_response,
-    validate_compute_scale_input,
+    parse_slurm_job_detail_json, parse_slurm_job_summary_json, parse_slurm_status_json,
+    parse_snapshot_json, parse_tokens_json, parse_watch_poll_batch, parse_whoami_json,
+    parse_windows_json, parse_windows_meta_json, parse_work_json, parse_work_meta_and_summary,
+    parse_workload_identity_json, resolve_egglog_url, sanitize_bearer_token,
+    summarize_pane_osc7501, synthetic_all_hc_connections_response, validate_compute_scale_input,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -672,6 +673,41 @@ fn fetch_slurm_status_global(
 ) -> Option<FetchOutcome<Option<SlurmClusterStatusDto>>> {
     let mut guard = etag_cache().lock().ok()?;
     fetch_slurm_status(base_url, &mut guard).ok()
+}
+
+/// Unconditional `GET {prefix}/slurm/status` for live Slurm monitor refresh.
+pub fn fetch_slurm_status_live(base_url: &str) -> Result<Option<SlurmClusterStatusDto>, String> {
+    let url = endpoint_url(base_url, "/slurm/status");
+    match apply_auth(agent().get(&url)).call() {
+        Ok(resp) => {
+            let val = resp
+                .into_json::<Value>()
+                .map_err(|err| format!("decode {url}: {err}"))?;
+            Ok(parse_slurm_status_json(&val))
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(err) => Err(format_ureq_error("GET", &url, err)),
+    }
+}
+
+/// Fetch a single Slurm job's live metadata and stdout/stderr log tails via
+/// `GET {prefix}/slurm/jobs/{id}`.
+pub fn fetch_slurm_job_detail(
+    base_url: &str,
+    job_id: &str,
+) -> Result<crate::core::SlurmJobDetailView, String> {
+    let subpath = build_slurm_job_detail_subpath(job_id)?;
+    let url = endpoint_url(base_url, &subpath);
+    match apply_auth(agent().get(&url)).call() {
+        Ok(resp) => {
+            let val = resp
+                .into_json::<Value>()
+                .map_err(|err| format!("decode {url}: {err}"))?;
+            parse_slurm_job_detail_json(&val)
+                .ok_or_else(|| format!("decode {url}: unexpected slurm job detail payload"))
+        }
+        Err(err) => Err(format_ureq_error("GET", &url, err)),
+    }
 }
 
 /// Submit a bounded Slurm batch job via `POST {prefix}/slurm/submit` (handling `409 Conflict`

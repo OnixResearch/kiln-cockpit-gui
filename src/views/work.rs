@@ -1,20 +1,26 @@
 //! Work queue, PR approvals, and work inspector view.
 
 use iced::widget::{
-    Space, button, column, container, horizontal_rule, horizontal_space, row, text, text_input,
+    Space, button, column, container, horizontal_rule, horizontal_space, row, scrollable, text,
+    text_input,
 };
 use iced::{Alignment, Element, Length};
 
 use crate::core::{
-    CockpitTab, DEFAULT_WORK_CANCEL_REASON, MAX_TOP_WORK_REPOS, MAX_WORK_PRIORITY, PendingMutation,
-    WORK_PAGE_SIZE, WorkQueueSummary, WorkStatusFilter, abbreviate_id, classify_work_badge,
-    extract_cairn_change_id_from_work, filter_and_sort_work_scoped, format_work_secondary_meta,
-    matches_filter, merge_train_in_flight_count, slurm_mutation_allowed, summarize_fairness_strip,
+    CockpitTab, DEFAULT_SLURM_CANCEL_REASON, DEFAULT_WORK_CANCEL_REASON, MAX_TOP_WORK_REPOS,
+    MAX_WORK_PRIORITY, PendingMutation, SlurmJobFilter, SlurmLogStream, WORK_PAGE_SIZE,
+    WorkQueueSubView, WorkQueueSummary, WorkStatusFilter, abbreviate_id,
+    classify_slurm_partition_tone, classify_slurm_phase_tone, classify_work_badge,
+    count_slurm_active_jobs, extract_cairn_change_id_from_work, filter_and_sort_work_scoped,
+    format_slurm_elapsed_limit, format_slurm_job_log_text, format_slurm_max_time,
+    format_work_secondary_meta, matches_filter, merge_train_in_flight_count,
+    slurm_job_matches_filter, slurm_mutation_allowed, summarize_fairness_strip,
     summarize_work_queue, summarize_work_repos, work_matches_mine, work_meta_key,
 };
-use crate::theme::{self, KilnPalette, SignalTone};
+use crate::theme::{self, EDITOR_FG, KilnPalette, SignalTone};
 use crate::views::{
-    FONT_MONO, FONT_MONO_BOLD, FONT_SANS, FONT_SANS_SEMI, panel_header, signal_badge, wrap_row,
+    AdaptiveSplitRatio, FONT_MONO, FONT_MONO_BOLD, FONT_SANS, FONT_SANS_SEMI, adaptive_split,
+    meter_block, panel_header, signal_badge, wrap_row,
 };
 use crate::{CockpitApp, Message};
 
@@ -90,9 +96,81 @@ impl CockpitApp {
             .into()
     }
 
+    fn view_work_subview_bar(&self, p: KilnPalette, total_work: usize) -> Element<'_, Message> {
+        let (slurm_active, slurm_total) =
+            count_slurm_active_jobs(self.snapshot.slurm_status.as_ref());
+        let slurm_label = if slurm_active > 0 {
+            format!("LIVE SLURM ({slurm_active} ACTIVE / {slurm_total})")
+        } else {
+            format!("LIVE SLURM ({slurm_total})")
+        };
+
+        let mut left_tabs: Vec<Element<'_, Message>> = vec![
+            button(
+                text(format!("WORK ITEMS ({total_work})"))
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(
+                p,
+                self.work_sub_view == WorkQueueSubView::WorkItems,
+            ))
+            .padding([6, 12])
+            .on_press(Message::SetWorkSubView(WorkQueueSubView::WorkItems))
+            .into(),
+            button(
+                text(slurm_label)
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(
+                p,
+                self.work_sub_view == WorkQueueSubView::LiveSlurm,
+            ))
+            .padding([6, 12])
+            .on_press(Message::SetWorkSubView(WorkQueueSubView::LiveSlurm))
+            .into(),
+        ];
+
+        if let Some(slurm) = self.snapshot.slurm_status.as_ref().filter(|s| s.enabled) {
+            for part in slurm.partitions.iter().take(4) {
+                let tone = classify_slurm_partition_tone(&part.state);
+                left_tabs.push(signal_badge(
+                    p,
+                    tone,
+                    format!(
+                        "{}: {}/{} idle · {}c",
+                        part.name, part.nodes_idle, part.nodes_total, part.cpus_idle
+                    ),
+                ));
+            }
+        } else {
+            left_tabs.push(signal_badge(
+                p,
+                SignalTone::Queued,
+                "SLURM: UNCONFIGURED".to_owned(),
+            ));
+        }
+
+        container(wrap_row(left_tabs).spacing(8.0).line_spacing(6.0))
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into()
+    }
+
     pub(crate) fn view_work(&self, p: KilnPalette) -> Element<'_, Message> {
         let perms = self.caller_permissions();
         let expected_rv = self.current_expected_rv();
+        let subview_bar = self.view_work_subview_bar(p, self.snapshot.work.len());
+        if self.work_sub_view == WorkQueueSubView::LiveSlurm {
+            return column![subview_bar, self.view_live_slurm_panel(p)]
+                .spacing(12)
+                .width(Length::Fill)
+                .into();
+        }
         let mine_whoami = self
             .work_mine_only
             .then_some(self.snapshot.whoami.as_ref())
@@ -730,6 +808,7 @@ impl CockpitApp {
             .style(theme::framed_panel_style(p));
 
         column![
+            subview_bar,
             self.view_merge_train_panel(p),
             self.view_pr_approvals_panel(p),
             work_panel,
@@ -1171,6 +1250,638 @@ impl CockpitApp {
         container(rows)
             .width(Length::Fill)
             .style(theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn view_live_slurm_panel(&self, p: KilnPalette) -> Element<'_, Message> {
+        let perms = self.caller_permissions();
+        let can_mutate = slurm_mutation_allowed(perms);
+
+        let Some(slurm) = self.snapshot.slurm_status.as_ref().filter(|s| s.enabled) else {
+            return container(column![
+                panel_header(p, "LIVE SLURM CLUSTER MONITOR", "UNCONFIGURED / DISABLED"),
+                horizontal_rule(1).style(theme::hairline_rule_style(p)),
+                container(
+                    text("Slurm is disabled or unavailable on this coordinator. Check `/v1/slurm/status` or switch to the coordinator endpoint.")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                )
+                .padding(16),
+            ])
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p))
+            .into();
+        };
+
+        let cluster_name = slurm.cluster.as_deref().unwrap_or("slurm-cluster");
+        let default_part = slurm.default_partition.as_deref().unwrap_or("batch");
+        let (active_jobs, total_jobs) = count_slurm_active_jobs(Some(slurm));
+
+        // --- 1. Cluster & Partition Telemetry Header ---
+        let mut header_controls: Vec<Element<'_, Message>> = vec![
+            signal_badge(
+                p,
+                if self.slurm_live_tail {
+                    SignalTone::Success
+                } else {
+                    SignalTone::Queued
+                },
+                if self.slurm_live_tail {
+                    "LIVE POLL 2S".to_owned()
+                } else {
+                    "POLL PAUSED".to_owned()
+                },
+            ),
+            button(
+                text(if self.slurm_live_tail {
+                    "PAUSE TAIL"
+                } else {
+                    "RESUME TAIL"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::ToggleSlurmLiveTail)
+            .into(),
+            button(
+                text("REFRESH")
+                    .font(FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(text::Wrapping::None),
+            )
+            .style(theme::secondary_button_style(p))
+            .padding([5, 10])
+            .on_press(Message::RefreshSlurmLive)
+            .into(),
+            button(
+                text(if self.slurm_work_submit_open {
+                    "HIDE SUBMIT"
+                } else {
+                    "+ SUBMIT BATCH JOB"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(text::Wrapping::None),
+            )
+            .style(theme::action_button_style(p, self.slurm_work_submit_open))
+            .padding([5, 10])
+            .on_press_maybe(can_mutate.then_some(Message::ToggleSlurmWorkSubmitForm))
+            .into(),
+        ];
+        if self.modules.is_enabled(CockpitTab::Cairn) {
+            header_controls.push(
+                button(
+                    text("LAUNCH CAIRN DAG ->")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([5, 10])
+                .on_press(Message::SelectTab(CockpitTab::Cairn))
+                .into(),
+            );
+        }
+
+        let mut part_cards: Vec<Element<'_, Message>> = Vec::new();
+        for part in &slurm.partitions {
+            let tone = classify_slurm_partition_tone(&part.state);
+            let used_cpus = part.cpus_total.saturating_sub(part.cpus_idle);
+            let cpu_pct = if part.cpus_total > 0 {
+                (used_cpus as f32 / part.cpus_total as f32) * 100.0
+            } else {
+                0.0
+            };
+            let gpu_suffix = if part.gpus_total > 0 {
+                format!(" · GPUs {}/{} idle", part.gpus_idle, part.gpus_total)
+            } else {
+                String::new()
+            };
+            let time_str = format_slurm_max_time(part.max_time_minutes);
+            let card = container(
+                column![
+                    row![
+                        text(part.name.to_uppercase())
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        horizontal_space(),
+                        signal_badge(p, tone, part.state.to_uppercase()),
+                    ]
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                    text(format!(
+                        "NODES: {} idle / {} alloc / {} total · MAX {}",
+                        part.nodes_idle, part.nodes_allocated, part.nodes_total, time_str
+                    ))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+                    text(format!(
+                        "CPUS: {} idle / {} total{}",
+                        part.cpus_idle, part.cpus_total, gpu_suffix
+                    ))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground),
+                    meter_block(p, "CPU ALLOC", cpu_pct),
+                ]
+                .spacing(5)
+                .width(Length::Fill),
+            )
+            .padding([10, 12])
+            .width(Length::Fixed(270.0))
+            .style(theme::table_head_style(p));
+            part_cards.push(card.into());
+        }
+
+        let mut top_col = column![
+            panel_header(
+                p,
+                "LIVE SLURM CLUSTER MONITOR",
+                format!(
+                    "{cluster_name} · DEFAULT {default_part} · {active_jobs} ACTIVE / {total_jobs} JOBS"
+                ),
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(wrap_row(header_controls).spacing(8.0).line_spacing(6.0))
+                .padding([8, 12])
+                .width(Length::Fill),
+        ]
+        .width(Length::Fill);
+
+        if !part_cards.is_empty() {
+            top_col = top_col
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(wrap_row(part_cards).spacing(10.0).line_spacing(8.0))
+                        .padding([10, 12])
+                        .width(Length::Fill),
+                );
+        }
+
+        if self.slurm_work_submit_open {
+            let f = &self.slurm_submit_form;
+            fn labeled<'a>(
+                p: KilnPalette,
+                lbl: &'static str,
+                input: Element<'a, Message>,
+                w: Length,
+            ) -> Element<'a, Message> {
+                column![
+                    text(lbl)
+                        .font(FONT_MONO_BOLD)
+                        .size(9)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None),
+                    input,
+                ]
+                .spacing(3)
+                .width(w)
+                .into()
+            }
+            let submit_fields = wrap_row(vec![
+                labeled(
+                    p,
+                    "PARTITION",
+                    text_input(default_part, &f.partition)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmPartitionChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fixed(104.0))
+                        .into(),
+                    Length::Fixed(104.0),
+                ),
+                labeled(
+                    p,
+                    "CPUS",
+                    text_input("4", &f.cpus)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmCpusChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fixed(64.0))
+                        .into(),
+                    Length::Fixed(64.0),
+                ),
+                labeled(
+                    p,
+                    "MEM (MB)",
+                    text_input("8192", &f.mem_mb)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmMemChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fixed(86.0))
+                        .into(),
+                    Length::Fixed(86.0),
+                ),
+                labeled(
+                    p,
+                    "GPUS",
+                    text_input("0", &f.gpus)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmGpusChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fixed(60.0))
+                        .into(),
+                    Length::Fixed(60.0),
+                ),
+                labeled(
+                    p,
+                    "TIME (MIN)",
+                    text_input("60", &f.time_min)
+                        .style(theme::input_style(p))
+                        .on_input(Message::SlurmTimeChanged)
+                        .padding([5, 8])
+                        .size(11)
+                        .width(Length::Fixed(78.0))
+                        .into(),
+                    Length::Fixed(78.0),
+                ),
+            ])
+            .spacing(8.0)
+            .line_spacing(6.0);
+
+            let cmd_row = row![
+                text_input("Batch command (e.g. hostname && date)", &f.command)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmCommandChanged)
+                    .on_submit(Message::SubmitSlurmJobForm)
+                    .padding([6, 10])
+                    .size(11)
+                    .width(Length::Fill),
+                button(
+                    text("SUBMIT JOB")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::primary_button_style(p))
+                .padding([6, 12])
+                .on_press_maybe(can_mutate.then_some(Message::SubmitSlurmJobForm)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+            top_col = top_col
+                .push(horizontal_rule(1).style(theme::hairline_rule_style(p)))
+                .push(
+                    container(column![submit_fields, cmd_row].spacing(8))
+                        .padding([10, 12])
+                        .width(Length::Fill)
+                        .style(theme::table_head_style(p)),
+                );
+        }
+
+        let top_panel = container(top_col)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p));
+
+        // --- 2. Left Pane: Live Jobs Queue ---
+        let filter_pills = [
+            SlurmJobFilter::All,
+            SlurmJobFilter::Running,
+            SlurmJobFilter::Pending,
+            SlurmJobFilter::Terminal,
+        ];
+        let mut filter_items: Vec<Element<'_, Message>> = filter_pills
+            .into_iter()
+            .map(|fk| {
+                button(
+                    text(fk.label())
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, self.slurm_job_filter == fk))
+                .padding([4, 9])
+                .on_press(Message::SetSlurmJobFilter(fk))
+                .into()
+            })
+            .collect();
+
+        filter_items.push(
+            row![
+                text_input("Job ID…", &self.slurm_lookup_job_input)
+                    .style(theme::input_style(p))
+                    .on_input(Message::SlurmLookupJobInputChanged)
+                    .on_submit(Message::InspectSlurmLookupJob)
+                    .padding([4, 8])
+                    .size(10)
+                    .width(Length::Fixed(104.0)),
+                button(
+                    text("INSPECT")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([4, 9])
+                .on_press(Message::InspectSlurmLookupJob),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+
+        let filtered_jobs: Vec<_> = slurm
+            .jobs
+            .iter()
+            .filter(|j| slurm_job_matches_filter(j, self.slurm_job_filter, &self.filter))
+            .collect();
+
+        let mut jobs_col = column![
+            panel_header(
+                p,
+                "LIVE SLURM JOBS QUEUE",
+                format!("{} SHOWN / {} TOTAL", filtered_jobs.len(), slurm.jobs.len()),
+            ),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+            container(wrap_row(filter_items).spacing(6.0).line_spacing(6.0))
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(theme::table_head_style(p)),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ]
+        .width(Length::Fill);
+
+        if filtered_jobs.is_empty() {
+            jobs_col = jobs_col.push(
+                container(
+                    column![
+                        text("No active or matching Slurm jobs in queue.")
+                            .font(FONT_MONO_BOLD)
+                            .size(11)
+                            .color(p.foreground),
+                        text("Submit a batch job above, launch a Cairn DAG from 06 CAIRN & PROJECTS, or enter a historical Job ID to inspect its logs.")
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(p.muted_foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(6),
+                )
+                .padding(16)
+                .width(Length::Fill),
+            );
+        } else {
+            for (idx, job) in filtered_jobs.iter().enumerate() {
+                if idx > 0 {
+                    jobs_col =
+                        jobs_col.push(horizontal_rule(1).style(theme::hairline_rule_style(p)));
+                }
+                let is_selected =
+                    self.slurm_selected_job_id.as_deref() == Some(job.external_ref.as_str());
+                let phase_tone = classify_slurm_phase_tone(&job.phase);
+                let elapsed_txt =
+                    format_slurm_elapsed_limit(job.elapsed_secs, job.time_limit_minutes);
+                let node_txt = job.node_list.as_deref().unwrap_or("unassigned");
+                let exit_txt = job
+                    .exit_code
+                    .map_or_else(String::new, |rc| format!(" · exit {rc}"));
+                let job_id_str = job.external_ref.clone();
+                let is_terminal = slurm_job_matches_filter(job, SlurmJobFilter::Terminal, "");
+
+                let row_inner = column![
+                    row![
+                        button(
+                            text(format!("#{}", abbreviate_id(&job.external_ref, 14)))
+                                .font(FONT_MONO_BOLD)
+                                .size(11)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::action_button_style(p, is_selected))
+                        .padding([3, 8])
+                        .on_press(Message::SelectSlurmJob(job_id_str.clone())),
+                        text(abbreviate_id(&job.name, 36))
+                            .font(FONT_SANS_SEMI)
+                            .size(12)
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                        signal_badge(p, phase_tone, job.state.to_uppercase()),
+                        button(
+                            text("CANCEL")
+                                .font(FONT_MONO_BOLD)
+                                .size(10)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .style(theme::danger_button_style(p))
+                        .padding([3, 8])
+                        .on_press_maybe((can_mutate && !is_terminal).then(|| {
+                            Message::RequestMutation(PendingMutation::CancelSlurmJob {
+                                job_id: job.correlation_id.clone(),
+                                external_ref: job_id_str,
+                                reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
+                            })
+                        })),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                    text(format!(
+                        "{} · {}c / {} MiB · {} · {}{exit_txt}",
+                        job.partition, job.cpus, job.memory_mb, elapsed_txt, node_txt
+                    ))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(4)
+                .width(Length::Fill);
+
+                let row_box = container(row_inner).padding([8, 12]).width(Length::Fill);
+                jobs_col = jobs_col.push(if is_selected {
+                    row_box.style(theme::table_head_style(p))
+                } else {
+                    row_box
+                });
+            }
+        }
+
+        let jobs_panel = container(jobs_col)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p));
+
+        // --- 3. Right Pane: Live Job Log Tail Inspector ---
+        let selected_subtitle = match (&self.slurm_selected_job_id, self.slurm_job_detail_loading) {
+            (Some(id), true) => format!("#{} · LOADING…", abbreviate_id(id, 14)),
+            (Some(id), false) => format!("#{}", abbreviate_id(id, 14)),
+            (None, _) => "NO JOB SELECTED".to_owned(),
+        };
+
+        let mut inspector_col = column![
+            panel_header(p, "LIVE SLURM LOG TAIL", selected_subtitle),
+            horizontal_rule(1).style(theme::hairline_rule_style(p)),
+        ]
+        .width(Length::Fill);
+
+        if let Some(err) = &self.slurm_job_detail_error {
+            inspector_col = inspector_col.push(
+                container(
+                    text(format!("LOG FETCH NOTICE: {err}"))
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(p.danger)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(theme::error_banner_style(p)),
+            );
+        }
+
+        if let Some(detail) = &self.slurm_job_detail {
+            let j = &detail.job;
+            let phase_tone = classify_slurm_phase_tone(&j.phase);
+            let elapsed_txt = format_slurm_elapsed_limit(j.elapsed_secs, j.time_limit_minutes);
+            let node_txt = j.node_list.as_deref().unwrap_or("unassigned");
+            let exit_txt = j
+                .exit_code
+                .map_or_else(|| "running".to_owned(), |rc| rc.to_string());
+
+            let meta_badges = wrap_row(vec![
+                signal_badge(p, phase_tone, format!("{} ({})", j.state, j.phase)),
+                signal_badge(p, SignalTone::Queued, format!("PART: {}", j.partition)),
+                signal_badge(p, SignalTone::Queued, format!("NODE: {node_txt}")),
+                signal_badge(p, SignalTone::Queued, format!("TIME: {elapsed_txt}")),
+                signal_badge(p, SignalTone::Queued, format!("EXIT: {exit_txt}")),
+            ])
+            .spacing(6.0)
+            .line_spacing(4.0);
+
+            let mut stream_bar: Vec<Element<'_, Message>> = [
+                SlurmLogStream::Both,
+                SlurmLogStream::Stdout,
+                SlurmLogStream::Stderr,
+            ]
+            .into_iter()
+            .map(|st| {
+                button(
+                    text(st.label())
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::action_button_style(p, self.slurm_log_stream == st))
+                .padding([4, 9])
+                .on_press(Message::SetSlurmLogStream(st))
+                .into()
+            })
+            .collect();
+
+            stream_bar.push(
+                button(
+                    text("COPY LOG")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([4, 9])
+                .on_press(Message::CopySlurmJobLog)
+                .into(),
+            );
+            stream_bar.push(
+                button(
+                    text("POLL NOW")
+                        .font(FONT_MONO_BOLD)
+                        .size(10)
+                        .wrapping(text::Wrapping::None),
+                )
+                .style(theme::secondary_button_style(p))
+                .padding([4, 9])
+                .on_press(Message::SelectSlurmJob(j.external_ref.clone()))
+                .into(),
+            );
+
+            let log_text = format_slurm_job_log_text(detail, self.slurm_log_stream);
+            let log_box = container(
+                scrollable(
+                    container(
+                        text(log_text)
+                            .font(FONT_MONO)
+                            .size(10)
+                            .color(EDITOR_FG)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    )
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                )
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(4)
+                        .scroller_width(4)
+                        .spacing(2),
+                ))
+                .style(theme::sidebar_scrollable_style())
+                .width(Length::Fill)
+                .height(Length::Fixed(340.0)),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::terminal_panel_style());
+
+            inspector_col = inspector_col.push(
+                container(
+                    column![
+                        text(format!("{}  [{}]", j.name, j.correlation_id))
+                            .font(FONT_SANS_SEMI)
+                            .size(12)
+                            .color(p.foreground)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        meta_badges,
+                        wrap_row(stream_bar).spacing(6.0).line_spacing(4.0),
+                        log_box,
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                )
+                .padding(12)
+                .width(Length::Fill),
+            );
+        } else {
+            inspector_col = inspector_col.push(
+                container(
+                    text("Select any Slurm job on the left (or enter a Job ID above) to watch its live stdout/stderr tail here.")
+                        .font(FONT_MONO)
+                        .size(11)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding(16)
+                .width(Length::Fill),
+            );
+        }
+
+        let inspector_panel = container(inspector_col)
+            .width(Length::Fill)
+            .style(theme::framed_panel_style(p));
+
+        let split = adaptive_split(jobs_panel, inspector_panel)
+            .min_row_width(720.0)
+            .spacing(12.0)
+            .ratio(AdaptiveSplitRatio::Portions(1, 1));
+
+        column![top_panel, split]
+            .spacing(12)
+            .width(Length::Fill)
             .into()
     }
 }

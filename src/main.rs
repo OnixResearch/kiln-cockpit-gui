@@ -47,9 +47,10 @@ use crate::core::{
     DEFAULT_NUDGE_TEMPLATE, DEFAULT_REMOTE_URL, DeltaApplyOutcome, FetchOutcome, GaugeAnimator,
     HC_ALL_CONNECTION_ID, HcConnectionRegisterForm, HerdrPaneMeta, LivePolicyView,
     MergeQueueFilter, MergeTrainEnqueueForm, PaneRow, PendingMutation, ProjectEnrollForm,
-    RemediationPreview, SAMPLE_EGGLOG_WORKFLOW, SlurmCairnDagForm, SlurmSubmitForm,
-    TARGET_FRAME_SECS, WindowKeyOrText, WorkAdmitForm, WorkSortMode, WorkStatusFilter,
-    abbreviate_id, active_attempt_count, active_claim_sessions, api_prefix, apply_watch_batch,
+    RemediationPreview, SAMPLE_EGGLOG_WORKFLOW, SlurmCairnDagForm, SlurmJobDetailView,
+    SlurmJobFilter, SlurmLogStream, SlurmSubmitForm, TARGET_FRAME_SECS, WindowKeyOrText,
+    WorkAdmitForm, WorkQueueSubView, WorkSortMode, WorkStatusFilter, abbreviate_id,
+    active_attempt_count, active_claim_sessions, api_prefix, apply_watch_batch,
     build_compute_scale_payload, build_hc_connection_register_request,
     build_hc_connection_remove_request, build_presence_heartbeat_request,
     build_projects_sync_cairns_request, build_renew_session_request,
@@ -57,14 +58,15 @@ use crate::core::{
     compute_provider_wire_str, default_compute_scale_provider, effective_hc_connections,
     find_hc_connection_profile, format_endpoint_label, format_hc_connection_header_badge,
     format_merge_queue_sidebar_badge, format_plain_snapshot, format_projects_sync_cairns_notice,
-    format_slurm_cairn_dag_launch_notice, format_whoami_badge, map_vt_bytes_to_window_op,
-    merge_active_and_archived_cairn_changes, module_spec, normalize_attempt_prompt,
-    normalize_force_clear_reason, normalize_merge_train_dequeue_reason, pane_meta_key,
-    parse_cli_args, project_merge_queue_rows, resolve_active_hc_connection, resolve_actor_label,
-    resolve_launch_modules, resolve_module_config_path, should_auto_renew_pane_control,
-    slurm_cairn_dag_candidate_repos, slurm_mutation_allowed, summarize_cairn_stages, tab_label,
-    validate_cairn_create_form, validate_cairn_promote_inputs, validate_merge_train_enqueue_form,
-    validate_project_enroll_form, validate_work_admit_form, verify_egglog_offline,
+    format_slurm_cairn_dag_launch_notice, format_slurm_job_log_text, format_whoami_badge,
+    map_vt_bytes_to_window_op, merge_active_and_archived_cairn_changes, module_spec,
+    normalize_attempt_prompt, normalize_force_clear_reason, normalize_merge_train_dequeue_reason,
+    pane_meta_key, parse_cli_args, project_merge_queue_rows, resolve_active_hc_connection,
+    resolve_actor_label, resolve_launch_modules, resolve_module_config_path,
+    should_auto_renew_pane_control, slurm_cairn_dag_candidate_repos, slurm_mutation_allowed,
+    summarize_cairn_stages, tab_label, validate_cairn_create_form, validate_cairn_promote_inputs,
+    validate_merge_train_enqueue_form, validate_project_enroll_form, validate_slurm_job_id,
+    validate_work_admit_form, verify_egglog_offline,
 };
 use crate::graph_editor::{
     CairnProjectSummary, EdgeId, EditorDomain, EditorNodeKind, ExportFormat, GraphEditorState,
@@ -79,6 +81,7 @@ use rat_nodegraph::model::{NodeId, PortId};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PANE_CAPTURE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const SLURM_LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RIO_PTY_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const RIO_DEFAULT_COLS: u16 = 110;
 const RIO_DEFAULT_ROWS: u16 = 25;
@@ -260,6 +263,16 @@ pub(crate) struct CockpitApp {
     pub(crate) compute_scale_provider: AutoscaleProviderKind,
     pub(crate) autoscale_decision: Option<AutoscaleDecisionView>,
     pub(crate) slurm_submit_form: SlurmSubmitForm,
+    pub(crate) work_sub_view: WorkQueueSubView,
+    pub(crate) slurm_job_filter: SlurmJobFilter,
+    pub(crate) slurm_selected_job_id: Option<String>,
+    pub(crate) slurm_lookup_job_input: String,
+    pub(crate) slurm_job_detail: Option<SlurmJobDetailView>,
+    pub(crate) slurm_job_detail_loading: bool,
+    pub(crate) slurm_job_detail_error: Option<String>,
+    pub(crate) slurm_log_stream: SlurmLogStream,
+    pub(crate) slurm_live_tail: bool,
+    pub(crate) slurm_work_submit_open: bool,
     pub(crate) project_show_enroll_form: bool,
     pub(crate) projects_show_all: bool,
     pub(crate) project_enroll_form: ProjectEnrollForm,
@@ -333,6 +346,22 @@ pub(crate) enum Message {
     SlurmTimeChanged(String),
     SlurmCommandChanged(String),
     SubmitSlurmJobForm,
+    SetWorkSubView(WorkQueueSubView),
+    SetSlurmJobFilter(SlurmJobFilter),
+    SelectSlurmJob(String),
+    SlurmLookupJobInputChanged(String),
+    InspectSlurmLookupJob,
+    SetSlurmLogStream(SlurmLogStream),
+    ToggleSlurmLiveTail,
+    ToggleSlurmWorkSubmitForm,
+    RefreshSlurmLive,
+    SlurmLiveTick,
+    SlurmStatusLoaded(
+        u64,
+        Result<Option<kiln_fleet_core::wire_types::SlurmClusterStatusDto>, String>,
+    ),
+    SlurmJobDetailLoaded(u64, String, Result<SlurmJobDetailView, String>),
+    CopySlurmJobLog,
     SelectHcConnection(String),
     HcWindowsLoaded(
         u64,
@@ -581,6 +610,16 @@ impl CockpitApp {
             compute_scale_provider: default_compute_scale_provider(),
             autoscale_decision: None,
             slurm_submit_form: SlurmSubmitForm::default(),
+            work_sub_view: WorkQueueSubView::WorkItems,
+            slurm_job_filter: SlurmJobFilter::All,
+            slurm_selected_job_id: None,
+            slurm_lookup_job_input: String::new(),
+            slurm_job_detail: None,
+            slurm_job_detail_loading: false,
+            slurm_job_detail_error: None,
+            slurm_log_stream: SlurmLogStream::Both,
+            slurm_live_tail: true,
+            slurm_work_submit_open: false,
             project_show_enroll_form: false,
             projects_show_all: false,
             project_enroll_form: ProjectEnrollForm::default(),
@@ -781,6 +820,12 @@ impl CockpitApp {
                 }
                 HcTransportKind::HttpSnapshot => {}
             }
+        }
+        if self.tab == CockpitTab::Work
+            && self.work_sub_view == WorkQueueSubView::LiveSlurm
+            && self.slurm_live_tail
+        {
+            subs.push(iced::time::every(SLURM_LIVE_POLL_INTERVAL).map(|_| Message::SlurmLiveTick));
         }
         // Demand-driven 60 FPS frame stream: active ONLY while gauges are easing;
         // completely dormant (0% idle CPU) once settled!
@@ -1247,6 +1292,10 @@ impl CockpitApp {
                 self.cairn_sync_inflight = false;
                 self.slurm_cairn_dag_inflight = false;
                 self.slurm_cairn_dag_form.last_wave = None;
+                self.slurm_selected_job_id = None;
+                self.slurm_job_detail = None;
+                self.slurm_job_detail_loading = false;
+                self.slurm_job_detail_error = None;
                 self.egglog_inflight = false;
                 self.remediation_preview = None;
                 self.live_policy = None;
@@ -1681,6 +1730,148 @@ impl CockpitApp {
                         self.notice = Some(err);
                         Task::none()
                     }
+                }
+            }
+            Message::SetWorkSubView(sub) => {
+                self.work_sub_view = sub;
+                if sub == WorkQueueSubView::LiveSlurm {
+                    if self.slurm_selected_job_id.is_none()
+                        && let Some(first_id) = self
+                            .snapshot
+                            .slurm_status
+                            .as_ref()
+                            .and_then(|s| s.jobs.first())
+                            .map(|j| j.external_ref.clone())
+                    {
+                        self.slurm_selected_job_id = Some(first_id);
+                    }
+                    self.update(Message::RefreshSlurmLive)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::SetSlurmJobFilter(filter) => {
+                self.slurm_job_filter = filter;
+                Task::none()
+            }
+            Message::SelectSlurmJob(job_id) => {
+                let trimmed = job_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Task::none();
+                }
+                self.tab = CockpitTab::Work;
+                self.work_sub_view = WorkQueueSubView::LiveSlurm;
+                self.slurm_selected_job_id = Some(trimmed.clone());
+                self.slurm_job_detail_loading = true;
+                self.slurm_job_detail_error = None;
+                let ep_gen = self.endpoint_gen;
+                let url = self.url.clone();
+                let target_id = trimmed.clone();
+                off_thread_task(
+                    move || client::fetch_slurm_job_detail(&url, &target_id),
+                    move |res| Message::SlurmJobDetailLoaded(ep_gen, trimmed.clone(), res),
+                )
+            }
+            Message::SlurmLookupJobInputChanged(value) => {
+                self.slurm_lookup_job_input = value;
+                Task::none()
+            }
+            Message::InspectSlurmLookupJob => {
+                match validate_slurm_job_id(&self.slurm_lookup_job_input) {
+                    Ok(valid_id) => self.update(Message::SelectSlurmJob(valid_id)),
+                    Err(err) => {
+                        self.slurm_job_detail_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SetSlurmLogStream(stream) => {
+                self.slurm_log_stream = stream;
+                Task::none()
+            }
+            Message::ToggleSlurmLiveTail => {
+                self.slurm_live_tail = !self.slurm_live_tail;
+                if self.slurm_live_tail {
+                    self.update(Message::RefreshSlurmLive)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleSlurmWorkSubmitForm => {
+                self.slurm_work_submit_open = !self.slurm_work_submit_open;
+                Task::none()
+            }
+            Message::RefreshSlurmLive | Message::SlurmLiveTick => {
+                let ep_gen = self.endpoint_gen;
+                let url = self.url.clone();
+                let mut tasks = vec![off_thread_task(
+                    move || client::fetch_slurm_status_live(&url),
+                    move |res| Message::SlurmStatusLoaded(ep_gen, res),
+                )];
+                if let Some(job_id) = self.slurm_selected_job_id.clone()
+                    && !self.slurm_job_detail_loading
+                {
+                    self.slurm_job_detail_loading = true;
+                    let detail_url = self.url.clone();
+                    let target_id = job_id.clone();
+                    tasks.push(off_thread_task(
+                        move || client::fetch_slurm_job_detail(&detail_url, &target_id),
+                        move |res| Message::SlurmJobDetailLoaded(ep_gen, job_id.clone(), res),
+                    ));
+                }
+                Task::batch(tasks)
+            }
+            Message::SlurmStatusLoaded(ep_gen, result) => {
+                if ep_gen != self.endpoint_gen {
+                    return Task::none();
+                }
+                if let Ok(status) = result {
+                    self.snapshot.slurm_status = status;
+                    if self.slurm_selected_job_id.is_none()
+                        && self.tab == CockpitTab::Work
+                        && self.work_sub_view == WorkQueueSubView::LiveSlurm
+                        && let Some(first_id) = self
+                            .snapshot
+                            .slurm_status
+                            .as_ref()
+                            .and_then(|s| s.jobs.first())
+                            .map(|j| j.external_ref.clone())
+                    {
+                        return self.update(Message::SelectSlurmJob(first_id));
+                    }
+                }
+                Task::none()
+            }
+            Message::SlurmJobDetailLoaded(ep_gen, job_id, result) => {
+                if ep_gen != self.endpoint_gen
+                    || self.slurm_selected_job_id.as_deref() != Some(job_id.as_str())
+                {
+                    return Task::none();
+                }
+                self.slurm_job_detail_loading = false;
+                match result {
+                    Ok(detail) => {
+                        self.slurm_job_detail = Some(detail);
+                        self.slurm_job_detail_error = None;
+                    }
+                    Err(err) => {
+                        self.slurm_job_detail_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::CopySlurmJobLog => {
+                if let Some(detail) = &self.slurm_job_detail {
+                    let body = format_slurm_job_log_text(detail, self.slurm_log_stream);
+                    self.notice = Some(format!(
+                        "Copied Slurm job {} {} log to clipboard.",
+                        abbreviate_id(&detail.job.external_ref, 14),
+                        self.slurm_log_stream.label()
+                    ));
+                    iced::clipboard::write(body)
+                } else {
+                    self.notice = Some("Select a Slurm job first to copy its logs.".to_owned());
+                    Task::none()
                 }
             }
             Message::SelectHcConnection(next_id) => {

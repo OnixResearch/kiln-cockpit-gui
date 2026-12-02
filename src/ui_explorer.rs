@@ -4627,3 +4627,156 @@ fn hidpi_visual_editor_and_merge_queue_canvas_clipping_under_real_tiny_skia() ->
     }
     Ok(())
 }
+
+#[test]
+fn work_queue_live_slurm_subview_invariants_and_detail_log_parsing() -> Result<(), String> {
+    use crate::core::{
+        SlurmJobDetailView, SlurmJobFilter, SlurmLogStream, WorkQueueSubView,
+        build_slurm_job_detail_subpath, count_slurm_active_jobs, format_slurm_job_log_text,
+        parse_slurm_job_detail_json, slurm_job_matches_filter,
+    };
+
+    // Negative & positive path validation for GET /v1/slurm/jobs/{id}
+    assert!(build_slurm_job_detail_subpath("../etc/passwd").is_err());
+    assert!(build_slurm_job_detail_subpath("   ").is_err());
+    assert_eq!(build_slurm_job_detail_subpath("1042")?, "/slurm/jobs/1042");
+
+    let detail_json = serde_json::json!({
+        "job": {
+            "correlation_id": "slurm-1042",
+            "external_ref": "1042",
+            "name": "cairn-dag:kiln-linear",
+            "partition": "compute",
+            "state": "RUNNING",
+            "phase": "running",
+            "cpus": 8,
+            "memory_mb": 16384,
+            "gpus": 0,
+            "elapsed_secs": 95,
+            "time_limit_minutes": 60,
+            "node_list": "aspen3"
+        },
+        "stdout_tail": "\u{001b}[32mRunning cargo test...\u{001b}[0m\n42 passed",
+        "stderr_tail": "warning: none"
+    });
+    let detail: SlurmJobDetailView = parse_slurm_job_detail_json(&detail_json)
+        .ok_or_else(|| "expected valid SlurmJobDetailView".to_owned())?;
+    assert!(parse_slurm_job_detail_json(&serde_json::json!({"bad": true})).is_none());
+
+    let both = format_slurm_job_log_text(&detail, SlurmLogStream::Both);
+    assert!(!both.contains('\x1b'), "ANSI leaked into Slurm log: {both}");
+    assert!(both.contains("Running cargo test..."));
+    assert!(both.contains("warning: none"));
+    assert_eq!(
+        format_slurm_job_log_text(&detail, SlurmLogStream::Stdout),
+        "Running cargo test...\n42 passed"
+    );
+    assert_eq!(
+        format_slurm_job_log_text(&detail, SlurmLogStream::Stderr),
+        "warning: none"
+    );
+
+    assert!(slurm_job_matches_filter(
+        &detail.job,
+        SlurmJobFilter::Running,
+        "aspen3"
+    ));
+    assert!(!slurm_job_matches_filter(
+        &detail.job,
+        SlurmJobFilter::Pending,
+        ""
+    ));
+
+    let mut app = build_populated_app(CockpitTab::Work)?;
+    let (active, total) = count_slurm_active_jobs(app.snapshot.slurm_status.as_ref());
+    assert!(total >= active);
+
+    app.work_sub_view = WorkQueueSubView::LiveSlurm;
+    app.slurm_selected_job_id = Some(detail.job.external_ref.clone());
+    app.slurm_job_detail = Some(detail);
+    app.slurm_work_submit_open = true;
+
+    let tags = WidgetTags::probe();
+    let mut violations = Vec::new();
+    for dark in [false, true] {
+        app.dark_mode = dark;
+        for vp in [Size::new(800.0, 600.0), Size::new(1532.0, 966.0)] {
+            violations.extend(inspect_app_view(
+                &app,
+                vp,
+                &tags,
+                &format!("live-slurm dark={dark} {}x{}", vp.width, vp.height),
+            ));
+        }
+    }
+    if !violations.is_empty() {
+        return Err(format_violations_report(&violations));
+    }
+
+    if let Ok(dir) = std::env::var("KILN_GUI_HIDPI_PNG_DIR") {
+        app.dark_mode = false;
+        app.slurm_work_submit_open = false;
+        let logical_w = 1532.0_f32;
+        let logical_h = 966.0_f32;
+        let scale = 1.25_f32;
+        let phys_w = (logical_w * scale).round() as u32;
+        let phys_h = (logical_h * scale).round() as u32;
+        let vp = Size::new(logical_w, logical_h);
+        let mut renderer = new_test_renderer();
+        let theme = app.theme();
+        let element = app.view();
+        let mut tree = Tree::new(&element);
+        let node = element
+            .as_widget()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, vp));
+        let layout = Layout::new(&node);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            &Rectangle::new(Point::ORIGIN, vp),
+        );
+        if let Some(skia) = tiny_skia_renderer_mut(&mut renderer)
+            && let Some(mut pixmap) = tiny_skia::Pixmap::new(phys_w, phys_h)
+            && let Some(mut clip_mask) = tiny_skia::Mask::new(phys_w, phys_h)
+        {
+            let mut pixels = pixmap.as_mut();
+            let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+                Size::new(phys_w, phys_h),
+                f64::from(scale),
+            );
+            let bg = crate::theme::KilnPalette::for_mode(app.dark_mode).background;
+            skia.draw::<&str>(
+                &mut pixels,
+                &mut clip_mask,
+                &viewport,
+                &[Rectangle::new(Point::ORIGIN, vp)],
+                bg,
+                &[],
+            );
+            let out_dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            let out_path = out_dir.join("hidpi-125x-live-slurm.png");
+            if let Some(mut rgba_pm) = tiny_skia::Pixmap::new(phys_w, phys_h) {
+                for (s, d) in pixmap
+                    .data()
+                    .chunks_exact(4)
+                    .zip(rgba_pm.data_mut().chunks_exact_mut(4))
+                {
+                    if let ([b, g, r, a], [dr, dg, db, da]) = (s, d) {
+                        *dr = *r;
+                        *dg = *g;
+                        *db = *b;
+                        *da = *a;
+                    }
+                }
+                let _ = rgba_pm.save_png(&out_path);
+            }
+        }
+    }
+
+    Ok(())
+}

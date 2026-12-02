@@ -726,37 +726,35 @@ impl CockpitApp {
                 let elapsed_limit =
                     format_slurm_elapsed_limit(job.elapsed_secs, job.time_limit_minutes);
                 let tenant_str = job.tenant.as_deref().unwrap_or("-");
-                let mut job_row = row![
-                    column![
-                        row![
-                            text(short_corr)
-                                .font(FONT_MONO_BOLD)
-                                .size(12)
-                                .color(p.foreground),
-                            signal_badge(p, SignalTone::Info, job.external_ref.clone()),
-                            signal_badge(p, phase_tone, job.phase.to_uppercase()),
-                            text(&job.partition)
-                                .font(FONT_MONO_BOLD)
-                                .size(11)
-                                .color(p.muted_foreground),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                        text(format!(
-                            "{}  ·  {} GPU / {} CPU / {} MiB  ·  tenant: {}  ·  {}",
-                            job.name, job.gpus, job.cpus, job.memory_mb, tenant_str, elapsed_limit
-                        ))
-                        .font(FONT_MONO)
-                        .size(10)
-                        .color(p.muted_foreground),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
-
-                job_row = job_row.push(
+                let meta_strip = wrap_row(vec![
+                    text(short_corr)
+                        .font(FONT_MONO_BOLD)
+                        .size(12)
+                        .color(p.foreground)
+                        .wrapping(text::Wrapping::None)
+                        .into(),
+                    signal_badge(p, SignalTone::Info, job.external_ref.clone()),
+                    signal_badge(p, phase_tone, job.phase.to_uppercase()),
+                    text(&job.partition)
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .color(p.muted_foreground)
+                        .wrapping(text::Wrapping::None)
+                        .into(),
+                ])
+                .spacing(6.0)
+                .line_spacing(4.0);
+                let action_strip = wrap_row(vec![
+                    button(
+                        text("TAIL LOG")
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .style(theme::secondary_button_style(p))
+                    .padding([4, 9])
+                    .on_press(Message::SelectSlurmJob(job.external_ref.clone()))
+                    .into(),
                     button(
                         text("CANCEL")
                             .font(FONT_MONO_BOLD)
@@ -771,8 +769,25 @@ impl CockpitApp {
                             external_ref: job.external_ref.clone(),
                             reason: DEFAULT_SLURM_CANCEL_REASON.to_owned(),
                         })
-                    })),
-                );
+                    }))
+                    .into(),
+                ])
+                .spacing(6.0)
+                .line_spacing(4.0);
+                let job_row = column![
+                    meta_strip,
+                    text(format!(
+                        "{}  ·  {} GPU / {} CPU / {} MiB  ·  tenant: {}  ·  {}",
+                        job.name, job.gpus, job.cpus, job.memory_mb, tenant_str, elapsed_limit
+                    ))
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                    action_strip,
+                ]
+                .spacing(4)
+                .width(Length::Fill);
                 jobs_col = jobs_col.push(job_row);
             }
             panel = panel.push(container(jobs_col).padding([10, 16]).width(Length::Fill));
