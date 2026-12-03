@@ -69,7 +69,7 @@ fn module_chip<'a>(
     let hotkey_label = enabled_tabs
         .iter()
         .position(|candidate| *candidate == spec.tab)
-        .map_or_else(|| "OFF".to_owned(), |idx| format!("0{}", idx + 1));
+        .map_or_else(|| "OFF".to_owned(), |idx| format!("{:02}", idx + 1));
     let display_name = if spec.default_enabled {
         spec.label.to_owned()
     } else {

@@ -216,9 +216,17 @@ fn audit_cairn_compare_screenshots() -> Result<(), String> {
     let report_path = root_dir.join("comparison_report.json");
     std::fs::write(&report_path, &json)
         .map_err(|e| format!("write {}: {e}", report_path.display()))?;
-    // Compact single-line JSON verdict for Lattice Condition gate matching `contains:"verdict":"PASS"`.
+    let pass_sentinel = root_dir.join("PASS.ok");
+    if report.verdict == "PASS" {
+        std::fs::write(&pass_sentinel, "AUDIT_VERDICT=PASS\ndomain=cairn\n")
+            .map_err(|e| format!("write {}: {e}", pass_sentinel.display()))?;
+    } else {
+        let _ = std::fs::remove_file(&pass_sentinel);
+    }
+    // Compact single-line JSON verdict for Lattice Condition gate matching `contains:AUDIT_VERDICT=PASS`.
     let compact = serde_json::to_string(&report)
         .map_err(|e| format!("serialize compact comparison_report: {e}"))?;
+    println!("AUDIT_VERDICT={}", report.verdict);
     println!("{compact}");
     Ok(())
 }

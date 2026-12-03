@@ -82,4 +82,40 @@ fn cairn_project_loader_handles_cyclic_duplicate_and_large_repos() {
     large_ed.fit_to_viewport(820.0, 520.0);
     assert!(large_ed.zoom >= super::super::defs::limits::MIN_ZOOM);
     assert!(large_ed.zoom <= super::super::defs::limits::MAX_ZOOM);
+    let visible_nodes = large_ed
+        .graph()
+        .nodes()
+        .filter(|node| {
+            let (sx, sy) = large_ed.world_to_screen(node.x as f32, node.y as f32);
+            let w = super::super::defs::limits::NODE_CARD_WIDTH * large_ed.zoom;
+            let h = super::super::geom::node_card_height(node) * large_ed.zoom;
+            sx + w > 0.0 && sx < 820.0 && sy + h > 0.0 && sy < 520.0
+        })
+        .count();
+    assert!(
+        visible_nodes > 0,
+        "large Cairn project must keep nodes visible in viewport after fit_to_viewport (pan=({}, {}), zoom={})",
+        large_ed.pan_x,
+        large_ed.pan_y,
+        large_ed.zoom
+    );
+
+    let starter = super::super::store::GraphEditorState::new_lattice_template();
+    for node in starter.graph().nodes() {
+        let (sx, sy) = starter.world_to_screen(node.x as f32, node.y as f32);
+        let w = super::super::defs::limits::NODE_CARD_WIDTH * starter.zoom;
+        let h = super::super::geom::node_card_height(node) * starter.zoom;
+        assert!(
+            sx >= -1.0 && sx + w <= crate::views::editor::DEFAULT_FIT_WIDTH + 1.0,
+            "starter node '{}' horizontally clipped at [{sx}..{}]",
+            node.label,
+            sx + w
+        );
+        assert!(
+            sy >= -1.0 && sy + h <= crate::views::editor::DEFAULT_FIT_HEIGHT + 1.0,
+            "starter node '{}' vertically clipped at [{sy}..{}]",
+            node.label,
+            sy + h
+        );
+    }
 }

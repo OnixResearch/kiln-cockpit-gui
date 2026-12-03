@@ -1,5 +1,6 @@
 //! Software RGBA rasterizer, PNG encoder, and live visual audit screenshot harness.
 
+pub(super) mod audit;
 pub(super) mod bitmap;
 pub(super) mod blit;
 mod cairn_audit;

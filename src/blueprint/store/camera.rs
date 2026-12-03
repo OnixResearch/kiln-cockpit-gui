@@ -96,8 +96,22 @@ impl super::GraphEditorState {
             .min(avail_h / content_h)
             .clamp(super::super::defs::limits::MIN_ZOOM, 1.15);
         self.zoom = scale;
-        self.pan_x = (width - content_w * scale) * 0.5 - min_x * scale;
-        self.pan_y = (height - content_h * scale) * 0.5 - min_y * scale;
+        let scaled_w = content_w * scale;
+        let scaled_h = content_h * scale;
+        // Center when the graph fits inside the viewport; when clamped at
+        // MIN_ZOOM on a large graph (e.g. a 125-node Cairn project), anchor
+        // the top-left corner at `padding` so root nodes stay visible instead
+        // of panning off-screen to negative coordinates.
+        self.pan_x = if scaled_w + padding * 2.0 <= width {
+            (width - scaled_w) * 0.5 - min_x * scale
+        } else {
+            padding - min_x * scale
+        };
+        self.pan_y = if scaled_h + padding * 2.0 <= height {
+            (height - scaled_h) * 0.5 - min_y * scale
+        } else {
+            padding - min_y * scale
+        };
     }
 
     /// Hit test a port socket at world coordinates `(wx, wy)` within `radius` world units.

@@ -173,7 +173,10 @@ impl super::GraphEditorState {
         wire_lattice_starter(&mut ed, &ids);
         let cfg = ed.layout_config();
         rat_nodegraph::layout::auto_layout(&mut ed.graph, &cfg);
-        ed.fit_to_viewport(960.0, 540.0);
+        ed.fit_to_viewport(
+            crate::views::editor::DEFAULT_FIT_WIDTH,
+            crate::views::editor::DEFAULT_FIT_HEIGHT,
+        );
         ed.sync_interaction();
         ed.select_node(ids.build, false);
         ed.last_status =
@@ -192,7 +195,10 @@ impl super::GraphEditorState {
         wire_cairn_starter(&mut ed, &ids);
         let cfg = ed.layout_config();
         rat_nodegraph::layout::auto_layout(&mut ed.graph, &cfg);
-        ed.fit_to_viewport(960.0, 540.0);
+        ed.fit_to_viewport(
+            crate::views::editor::DEFAULT_FIT_WIDTH,
+            crate::views::editor::DEFAULT_FIT_HEIGHT,
+        );
         ed.sync_interaction();
         ed.select_node(ids.proposal, false);
         ed.last_status = Some("Loaded Cairn package starter DAG (8 nodes, traceable).".to_owned());

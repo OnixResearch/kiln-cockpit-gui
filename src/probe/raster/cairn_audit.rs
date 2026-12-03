@@ -247,6 +247,16 @@ fn run_step_launcher_and_inspector(ctx: &mut JourneyCtx) -> Result<usize, String
         crate::shell::Message::SlurmCairnDagAgentSelected("agy-swarm".to_owned()),
     );
     if let Some(target_chg) = pick_open_change(&ctx.snapshot.cairn_changes, &ctx.target_repo) {
+        engine::dispatch(
+            &mut insp_app,
+            crate::shell::Message::ToggleCairnRepoFilter(Some(target_chg.repository.clone())),
+        );
+        if target_chg.stage.eq_ignore_ascii_case("ready") {
+            engine::dispatch(
+                &mut insp_app,
+                crate::shell::Message::SetCairnStageFilter(crate::core::CairnStageFilter::Ready),
+            );
+        }
         if let Ok(detail) = iced::futures::executor::block_on(crate::client::fetch_cairn_detail(
             &ctx.base_url,
             &target_chg.repository,

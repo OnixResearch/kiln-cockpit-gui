@@ -117,6 +117,24 @@ fn toggle_layout_direction_undo_restores_previous_direction_and_domain_export_fo
         ed.layout_direction,
         rat_nodegraph::layout::LayoutDirection::TopToBottom
     );
+    let visible_tb = ed
+        .graph()
+        .nodes()
+        .filter(|node| {
+            let (sx, sy) = ed.world_to_screen(node.x as f32, node.y as f32);
+            let w = super::super::defs::limits::NODE_CARD_WIDTH * ed.zoom;
+            let h = super::super::geom::node_card_height(node) * ed.zoom;
+            sx >= -1.0
+                && sx + w <= crate::views::editor::DEFAULT_FIT_WIDTH + 1.0
+                && sy >= -1.0
+                && sy + h <= crate::views::editor::DEFAULT_FIT_HEIGHT + 1.0
+        })
+        .count();
+    assert_eq!(
+        visible_tb,
+        ed.graph().node_count(),
+        "TopToBottom toggle_layout_direction must refit all starter nodes inside DEFAULT_FIT viewport"
+    );
     assert!(ed.undo());
     assert_eq!(
         ed.layout_direction,

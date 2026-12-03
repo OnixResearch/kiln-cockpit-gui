@@ -277,6 +277,10 @@ impl super::GraphEditorState {
     fn apply_sugiyama_layout(&mut self) {
         let cfg = self.layout_config();
         rat_nodegraph::layout::auto_layout(&mut self.graph, &cfg);
+        self.fit_to_viewport(
+            crate::views::editor::DEFAULT_FIT_WIDTH,
+            crate::views::editor::DEFAULT_FIT_HEIGHT,
+        );
         self.cancel_wiring_silent();
         self.sync_interaction();
         self.last_error = None;

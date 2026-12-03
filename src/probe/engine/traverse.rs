@@ -166,13 +166,33 @@ impl<'a> WalkCtx<'a> {
             child_layouts.is_empty(),
             frame.scroll_scope,
         );
-        if child_layouts.len() > 1 && !is_text_input && !is_text_editor {
+        let viewport_rect = iced::Rectangle::with_size(self.viewport);
+        // Root `iced::widget::stack![shell, overlay]` intentionally stacks
+        // fullscreen Z-layers (`Command Palette`, `Keymap Help`). Skip flat
+        // sibling-overlap between Z-layers while isolating each layer's
+        // interactive collision scope so overlaps *within* the modal or base
+        // shell are still strictly enforced.
+        let is_root_overlay_stack = frame.depth == 0
+            && child_layouts.len() > 1
+            && child_layouts
+                .iter()
+                .all(|c| super::geom::rect_approx_eq(c.bounds(), viewport_rect));
+        if child_layouts.len() > 1
+            && !is_text_input
+            && !is_text_editor
+            && !is_root_overlay_stack
+        {
             self.check_sibling_overlaps(&child_layouts);
         }
         self.push_child_frames(
             &frame,
             child_layouts,
-            (is_scrollable, is_hscroll, is_transparent_container),
+            (
+                is_scrollable,
+                is_hscroll,
+                is_transparent_container,
+                is_root_overlay_stack,
+            ),
             (is_text_input, is_text_editor),
             stack,
         );
@@ -204,11 +224,12 @@ impl<'a> WalkCtx<'a> {
         &mut self,
         frame: &WalkFrame<'l, 't>,
         child_layouts: Vec<iced::advanced::layout::Layout<'l>>,
-        container_flags: (bool, bool, bool),
+        container_flags: (bool, bool, bool, bool),
         input_flags: (bool, bool),
         stack: &mut Vec<WalkFrame<'l, 't>>,
     ) {
-        let (is_scrollable, is_hscroll, is_transparent_container) = container_flags;
+        let (is_scrollable, is_hscroll, is_transparent_container, is_root_overlay_stack) =
+            container_flags;
         let (is_text_input, is_text_editor) = input_flags;
         let bounds = frame.layout.bounds();
         let is_next_in_hscroll = frame.is_in_hscroll || is_hscroll;
@@ -231,6 +252,12 @@ impl<'a> WalkCtx<'a> {
         };
         let child_count = child_layouts.len();
         for (idx, child_layout) in child_layouts.into_iter().enumerate().rev() {
+            let child_scope = if is_root_overlay_stack {
+                self.next_scroll_scope += 1;
+                self.next_scroll_scope
+            } else {
+                next_scope
+            };
             let child_tree = if is_transparent_container {
                 frame.tree
             } else {
@@ -250,7 +277,7 @@ impl<'a> WalkCtx<'a> {
                     is_in_input_or_editor: is_next_in_input,
                     active_left: next_left,
                     active_right: next_right,
-                    scroll_scope: next_scope,
+                    scroll_scope: child_scope,
                     depth: frame.depth + 1,
                 });
             }

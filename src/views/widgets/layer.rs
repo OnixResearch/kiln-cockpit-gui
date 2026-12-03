@@ -153,16 +153,24 @@ where
         _style: &iced::advanced::renderer::Style,
         layout: iced::advanced::layout::Layout<'_>,
         cursor: iced::mouse::Cursor,
-        _viewport: &iced::Rectangle,
+        viewport: &iced::Rectangle,
     ) {
         let bounds = layout.bounds();
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return;
         }
+        // Clip the layer to the enclosing Scrollable's visible viewport so
+        // scrolled canvases never bleed over sticky headers or sidebars.
+        let Some(visible_bounds) = bounds.intersection(viewport) else {
+            return;
+        };
+        if visible_bounds.width < 1.0 || visible_bounds.height < 1.0 {
+            return;
+        }
         let state = tree.state.downcast_ref::<P::State>();
         <iced::Renderer as iced::advanced::renderer::Renderer>::with_layer(
             renderer,
-            bounds,
+            visible_bounds,
             |renderer| {
                 let mut outer = iced::widget::canvas::Frame::new(
                     renderer,
