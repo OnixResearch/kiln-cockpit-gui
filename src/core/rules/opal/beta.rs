@@ -116,15 +116,23 @@ pub fn format_slurm_job_log_text(
     }
 }
 
-/// Validate a Slurm job / Kiln correlation path segment (`[A-Za-z0-9_-]`, `1..=128` bytes).
+/// Validate a Slurm job / Kiln correlation path segment (`slurm:13`, `13`, `13_0`,
+/// `13.batch`, or a hex/slug correlation ID, `1..=128` bytes, no path traversal).
 pub fn validate_slurm_job_id(id: &str) -> Result<String, String> {
     let trimmed = id.trim();
     if trimmed.is_empty() || trimmed.len() > crate::core::MAX_SLURM_JOB_ID_BYTES {
         return Err("Slurm job ID must be 1..=128 characters.".to_owned());
     }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    let body = trimmed.strip_prefix("slurm:").unwrap_or(trimmed);
+    if body.is_empty()
+        || body == "."
+        || body == ".."
+        || body.contains("..")
+        || body.starts_with('.')
+        || body.ends_with('.')
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
     {
         return Err(format!(
             "Slurm job ID '{trimmed}' contains disallowed characters."
@@ -159,4 +167,49 @@ pub fn build_slurm_cancel_request(
             reason: cleaned_reason,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_slurm_job_id_accepts_prefixed_and_step_ids() -> Result<(), String> {
+        for valid in [
+            "13",
+            "slurm:13",
+            "slurm:48291_0",
+            "slurm:13.batch",
+            "be74e219805751aa",
+            "job-1_step.0",
+        ] {
+            let got = validate_slurm_job_id(valid)?;
+            if got != valid {
+                return Err(format!("expected {valid:?}, got {got:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_slurm_job_id_rejects_traversal_and_malformed_inputs() -> Result<(), String> {
+        for invalid in [
+            "",
+            "   ",
+            "slurm:",
+            "slurm:13:extra",
+            "../etc/passwd",
+            "slurm:../13",
+            "13/cancel",
+            "13?foo=bar",
+            ".hidden",
+            "13.",
+            "slurm:13..2",
+        ] {
+            if validate_slurm_job_id(invalid).is_ok() {
+                return Err(format!("expected invalid Slurm job ID {invalid:?} to fail"));
+            }
+        }
+        Ok(())
+    }
 }

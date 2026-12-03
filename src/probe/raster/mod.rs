@@ -2,6 +2,9 @@
 
 pub(super) mod bitmap;
 pub(super) mod blit;
+mod cairn_audit;
+mod cairn_diff;
+mod compare;
 pub(super) mod deck;
 pub(super) mod film;
 pub(super) mod reel;
