@@ -1,7 +1,10 @@
 [workspace]
 members = ["."]
-exclude = ["vendor/rat-nodegraph"]
+exclude = ["vendor/rat-nodegraph", "vendor/iced_tiny_skia"]
 resolver = "3"
+
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 
 [workspace.metadata.octet]
 default_scope = ["-p", "kiln-cockpit-gui"]
@@ -35,7 +38,7 @@ portable-pty = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-iced = { version = "0.13", default-features = false, features = ["wgpu", "webgl", "fira-sans", "advanced", "canvas"] }
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "advanced", "canvas"] }
 instant = { version = "0.1", features = ["wasm-bindgen"] }
 js-sys = "0.3"
 wasm-bindgen = "=0.2.130"

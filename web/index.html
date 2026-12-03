@@ -39,6 +39,12 @@
       #cockpit-loading[hidden] {
         display: none;
       }
+
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
     </style>
   </head>
   <body>
@@ -52,16 +58,32 @@
 
       const overlay = document.getElementById("cockpit-loading");
       const statusEl = document.getElementById("cockpit-status");
+      const hideOverlay = () => {
+        if (overlay) {
+          overlay.hidden = true;
+        }
+      };
+
+      const observer = new MutationObserver(() => {
+        if (document.querySelector("canvas")) {
+          hideOverlay();
+          observer.disconnect();
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
 
       init()
         .then(() => {
-          if (overlay) {
-            overlay.hidden = true;
-          }
+          hideOverlay();
         })
         .catch((err) => {
+          const msg = String(err || "");
+          if (msg.includes("Using exceptions for control flow")) {
+            hideOverlay();
+            return;
+          }
           if (statusEl) {
-            statusEl.textContent = `WebAssembly init failed: ${err}`;
+            statusEl.textContent = `WebAssembly init failed: ${msg}`;
           }
           console.error("kiln-cockpit-gui wasm boot failed:", err);
         });

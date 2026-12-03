@@ -41,6 +41,11 @@ pub fn run_native(
     reason = "the wasm composition root installs browser clock handles and starts the iced app once"
 )]
 pub fn wasm_main() {
+    std::panic::set_hook(Box::new(|info| {
+        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+            "kiln-cockpit-gui wasm panic: {info}"
+        )));
+    }));
     let system_clock: boot::SystemClockFn = web_time::SystemTime::now;
     boot::install(boot::ProcessEnv::default(), system_clock);
     let initial_url = shell::browser_origin_url();
@@ -51,9 +56,16 @@ pub fn wasm_main() {
         shell::CockpitApp::update,
         shell::CockpitApp::view,
     )
+    .font(include_bytes!("fonts/LiberationSans-Regular.ttf").as_slice())
+    .font(include_bytes!("fonts/LiberationSans-Bold.ttf").as_slice())
+    .font(include_bytes!("fonts/LiberationMono-Regular.ttf").as_slice())
+    .font(include_bytes!("fonts/LiberationMono-Bold.ttf").as_slice())
+    .font(include_bytes!("fonts/LiberationMono-Italic.ttf").as_slice())
+    .font(include_bytes!("fonts/LiberationMono-BoldItalic.ttf").as_slice())
     .default_font(views::FONT_SANS)
     .subscription(shell::CockpitApp::subscription)
     .theme(shell::CockpitApp::theme)
+    .window_size(iced::Size::new(1280.0, 800.0))
     .run_with(move || shell::CockpitApp::new(initial_url, modules, initial_tab))
     {
         web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(

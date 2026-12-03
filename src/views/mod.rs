@@ -23,51 +23,63 @@ pub use widgets::{
 
 pub const RIO_VIEWPORT_HEIGHT: f32 = 460.0;
 
+#[cfg(not(target_arch = "wasm32"))]
+const MONO_FAMILY: iced::font::Family = iced::font::Family::Name("Berkeley Mono");
+#[cfg(target_arch = "wasm32")]
+const MONO_FAMILY: iced::font::Family = iced::font::Family::Name("Liberation Mono");
+
+const SANS_FAMILY: iced::font::Family = iced::font::Family::Name("Liberation Sans");
+
+#[cfg(not(target_arch = "wasm32"))]
+const SANS_SEMI_WEIGHT: iced::font::Weight = iced::font::Weight::Semibold;
+#[cfg(target_arch = "wasm32")]
+const SANS_SEMI_WEIGHT: iced::font::Weight = iced::font::Weight::Bold;
+
 pub const FONT_MONO: iced::Font = iced::Font {
-    family: iced::font::Family::Name("Berkeley Mono"),
+    family: MONO_FAMILY,
     weight: iced::font::Weight::Normal,
     stretch: iced::font::Stretch::Normal,
     style: iced::font::Style::Normal,
 };
 
 pub const FONT_MONO_BOLD: iced::Font = iced::Font {
-    family: iced::font::Family::Name("Berkeley Mono"),
+    family: MONO_FAMILY,
     weight: iced::font::Weight::Bold,
     stretch: iced::font::Stretch::Normal,
     style: iced::font::Style::Normal,
 };
 
 pub const FONT_MONO_ITALIC: iced::Font = iced::Font {
-    family: iced::font::Family::Name("Berkeley Mono"),
+    family: MONO_FAMILY,
     weight: iced::font::Weight::Normal,
     stretch: iced::font::Stretch::Normal,
     style: iced::font::Style::Italic,
 };
 
 pub const FONT_MONO_BOLD_ITALIC: iced::Font = iced::Font {
-    family: iced::font::Family::Name("Berkeley Mono"),
+    family: MONO_FAMILY,
     weight: iced::font::Weight::Bold,
     stretch: iced::font::Stretch::Normal,
     style: iced::font::Style::Italic,
 };
 
 pub const FONT_SANS: iced::Font = iced::Font {
-    family: iced::font::Family::Name("Liberation Sans"),
+    family: SANS_FAMILY,
     weight: iced::font::Weight::Normal,
     stretch: iced::font::Stretch::Normal,
     style: iced::font::Style::Normal,
 };
 
 pub const FONT_SANS_BOLD: iced::Font = iced::Font {
-    family: iced::font::Family::Name("Liberation Sans"),
+    family: SANS_FAMILY,
     weight: iced::font::Weight::Bold,
     stretch: iced::font::Stretch::Normal,
     style: iced::font::Style::Normal,
 };
 
 pub const FONT_SANS_SEMI: iced::Font = iced::Font {
-    family: iced::font::Family::Name("Liberation Sans"),
-    weight: iced::font::Weight::Semibold,
+    family: SANS_FAMILY,
+    weight: SANS_SEMI_WEIGHT,
     stretch: iced::font::Stretch::Normal,
     style: iced::font::Style::Normal,
 };
