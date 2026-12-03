@@ -134,11 +134,13 @@ impl crate::shell::CockpitApp {
         let now_ms = crate::client::unix_now_ms();
         let witness = match crate::core::prove_pane_control_acquire(
             &auth,
-            &session.machine,
-            &session.pane_id,
-            holder.as_ref(),
-            now_ms,
-            is_forced,
+            &kiln_fleet_core::action_witnesses::PaneControlAcquireInput {
+                machine: &session.machine,
+                pane_id: &session.pane_id,
+                current_holder: holder.as_ref(),
+                now_ms,
+                force: is_forced,
+            },
         ) {
             Ok(w) => w,
             Err(block) => {

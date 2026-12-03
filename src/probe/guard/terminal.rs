@@ -78,12 +78,14 @@ fn verify_rio_floor_lock(
         assert!(
             crate::core::prove_pane_window_input(
                 &auth,
-                "aspen3-gpu-cluster-node-us-east-01",
-                "pane-00",
-                holder.as_ref(),
-                now_ms,
-                kind,
-                payload,
+                &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                    machine: "aspen3-gpu-cluster-node-us-east-01",
+                    pane_id: "pane-00",
+                    current_holder: holder.as_ref(),
+                    now_ms,
+                    kind,
+                    text: payload,
+                },
             )
             .is_err(),
             "P2: Rio input {kind:?} must fail while another operator holds pane_control"

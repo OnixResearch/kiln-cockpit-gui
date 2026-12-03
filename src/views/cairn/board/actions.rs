@@ -16,9 +16,15 @@ fn slurm_controls<'a>(
             && app
                 .prove_slurm_cairn_dag_launch_for(&change.repository, Some(&change.change_id))
                 .is_ok();
+        let active_agent = app.slurm_cairn_dag_form.agent_kind.trim().to_ascii_uppercase();
+        let launch_label = if active_agent.is_empty() {
+            "LAUNCH ON SLURM".to_owned()
+        } else {
+            format!("LAUNCH ({active_agent})")
+        };
         items.push(
             iced::widget::button(
-                iced::widget::text("LAUNCH ON SLURM")
+                iced::widget::text(launch_label)
                     .font(crate::views::FONT_MONO_BOLD)
                     .size(10)
                     .wrapping(iced::widget::text::Wrapping::None),

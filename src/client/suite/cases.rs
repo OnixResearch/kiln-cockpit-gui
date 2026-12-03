@@ -9,9 +9,18 @@ fn verify_trailing_slash_renew(auth: &crate::core::CallerAuthContext<'_>) -> Res
         r#"{"outcome":"renewed","claim":{"fence":43}}"#,
     )?;
     let trailing_base = format!("{base}/");
-    let renew_witness =
-        crate::core::prove_claim_renew(auth, SAMPLE_HEX_ID, 42, true, Some(20_000), 10_000, None)
-            .map_err(|b| b.reason())?;
+    let renew_witness = crate::core::prove_claim_renew(
+        auth,
+        &kiln_fleet_core::action_witnesses::ClaimRenewInput {
+            identity: SAMPLE_HEX_ID,
+            fence: 42,
+            is_open: true,
+            expires_ms: Some(20_000),
+            now_ms: 10_000,
+            holder_host: None,
+        },
+    )
+    .map_err(|b| b.reason())?;
     let outcome = iced::futures::executor::block_on(crate::client::execute_mutation_for_connection(
         &trailing_base,
         &crate::core::PendingMutation::RenewClaim {
@@ -48,9 +57,18 @@ fn verify_stale_fence_rejected(auth: &crate::core::CallerAuthContext<'_>) -> Res
         "",
         r#"{"outcome":{"stale_fence":{"expected":42,"current":44}}}"#,
     )?;
-    let renew_witness2 =
-        crate::core::prove_claim_renew(auth, SAMPLE_HEX_ID, 42, true, Some(20_000), 10_000, None)
-            .map_err(|b| b.reason())?;
+    let renew_witness2 = crate::core::prove_claim_renew(
+        auth,
+        &kiln_fleet_core::action_witnesses::ClaimRenewInput {
+            identity: SAMPLE_HEX_ID,
+            fence: 42,
+            is_open: true,
+            expires_ms: Some(20_000),
+            now_ms: 10_000,
+            holder_host: None,
+        },
+    )
+    .map_err(|b| b.reason())?;
     let err = iced::futures::executor::block_on(crate::client::execute_mutation_for_connection(
         &base2,
         &crate::core::PendingMutation::RenewClaim {

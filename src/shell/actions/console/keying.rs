@@ -69,44 +69,52 @@ impl crate::shell::CockpitApp {
         let witness_result = match op {
             Some(crate::core::WindowKeyOrText::Interrupt) => crate::core::prove_pane_window_input(
                 &auth,
-                machine,
-                pane_id,
-                holder.as_ref(),
-                now_ms,
-                crate::core::PaneInputKind::Interrupt,
-                None,
+                &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                    machine,
+                    pane_id,
+                    current_holder: holder.as_ref(),
+                    now_ms,
+                    kind: crate::core::PaneInputKind::Interrupt,
+                    text: None,
+                },
             ),
             Some(crate::core::WindowKeyOrText::Keys(keys)) => {
                 let joined = keys.join(" ");
                 crate::core::prove_pane_window_input(
                     &auth,
-                    machine,
-                    pane_id,
-                    holder.as_ref(),
-                    now_ms,
-                    crate::core::PaneInputKind::SendKeys,
-                    Some(&joined),
+                    &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                        machine,
+                        pane_id,
+                        current_holder: holder.as_ref(),
+                        now_ms,
+                        kind: crate::core::PaneInputKind::SendKeys,
+                        text: Some(joined.as_str()),
+                    },
                 )
             }
             Some(crate::core::WindowKeyOrText::SendText(text)) => {
                 crate::core::prove_pane_window_input(
                     &auth,
-                    machine,
-                    pane_id,
-                    holder.as_ref(),
-                    now_ms,
-                    crate::core::PaneInputKind::SendText,
-                    Some(text),
+                    &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                        machine,
+                        pane_id,
+                        current_holder: holder.as_ref(),
+                        now_ms,
+                        kind: crate::core::PaneInputKind::SendText,
+                        text: Some(text.as_str()),
+                    },
                 )
             }
             None if is_live_pty => crate::core::prove_pane_window_input(
                 &auth,
-                machine,
-                pane_id,
-                holder.as_ref(),
-                now_ms,
-                crate::core::PaneInputKind::Interrupt,
-                None,
+                &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                    machine,
+                    pane_id,
+                    current_holder: holder.as_ref(),
+                    now_ms,
+                    kind: crate::core::PaneInputKind::Interrupt,
+                    text: None,
+                },
             ),
             None => return None,
         };

@@ -195,8 +195,17 @@ fn formats_merge_train_mutation_summaries() {
     assert!(unwind_summary.contains("PR #101"));
     assert!(
         crate::core::PendingMutation::MergeTrainFlush {
-            witness: crate::core::prove_merge_train_flush(&auth, false, false, false, 2, true)
-                .unwrap_or_else(|_| unreachable!()),
+            witness: crate::core::prove_merge_train_flush(
+                &auth,
+                &kiln_fleet_core::action_witnesses::MergeTrainFlushInput {
+                    paused: false,
+                    has_active_batch: false,
+                    has_bisect: false,
+                    queued_len: 2,
+                    has_target_base_sha: true,
+                },
+            )
+            .unwrap_or_else(|_| unreachable!()),
             actor: Some("alice".to_owned()),
         }
         .summary()
@@ -204,8 +213,17 @@ fn formats_merge_train_mutation_summaries() {
     );
     assert!(
         crate::core::PendingMutation::MergeTrainReorder {
-            witness: crate::core::prove_merge_train_reorder(&auth, "alice", 102, Some(2), 1, 3)
-                .unwrap_or_else(|_| unreachable!()),
+            witness: crate::core::prove_merge_train_reorder(
+                &auth,
+                &kiln_fleet_core::action_witnesses::MergeTrainReorderInput {
+                    actor: "alice",
+                    pr_number: 102,
+                    current_position: Some(2),
+                    new_position: 1,
+                    queue_len: 3,
+                },
+            )
+            .unwrap_or_else(|_| unreachable!()),
         }
         .summary()
         .contains("position #1")

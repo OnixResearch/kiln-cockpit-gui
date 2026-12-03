@@ -65,11 +65,13 @@ fn summarizes_work_admit_reprioritize_and_budget_mutations() {
         crate::core::PendingMutation::AdmitWork {
             witness: crate::core::prove_work_admit(
                 &auth,
-                "onixresearch/kiln",
-                true,
-                "fix-bug",
-                90,
-                3
+                &kiln_fleet_core::action_witnesses::WorkAdmitInput {
+                    repository: "onixresearch/kiln",
+                    is_enrolled_dispatchable: true,
+                    title: "fix-bug",
+                    priority: 90,
+                    budget_attempts: 3,
+                },
             )
             .unwrap_or_else(|_| unreachable!()),
             requested_outcome: "Resolve crash".to_owned(),
@@ -150,12 +152,14 @@ fn summarizes_window_pending_mutations() {
         crate::core::PendingMutation::SendWindowText {
             witness: crate::core::prove_pane_window_input(
                 &auth,
-                "aspen3",
-                "t2p",
-                None,
-                1_000,
-                crate::core::PaneInputKind::SendText,
-                Some("ls"),
+                &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                    machine: "aspen3",
+                    pane_id: "t2p",
+                    current_holder: None,
+                    now_ms: 1_000,
+                    kind: crate::core::PaneInputKind::SendText,
+                    text: Some("ls"),
+                },
             )
             .unwrap_or_else(|_| unreachable!()),
         }
@@ -166,12 +170,14 @@ fn summarizes_window_pending_mutations() {
         crate::core::PendingMutation::SendWindowKeys {
             witness: crate::core::prove_pane_window_input(
                 &auth,
-                "aspen3",
-                "t2p",
-                None,
-                1_000,
-                crate::core::PaneInputKind::SendKeys,
-                Some("Escape"),
+                &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                    machine: "aspen3",
+                    pane_id: "t2p",
+                    current_holder: None,
+                    now_ms: 1_000,
+                    kind: crate::core::PaneInputKind::SendKeys,
+                    text: Some("Escape"),
+                },
             )
             .unwrap_or_else(|_| unreachable!()),
             keys: vec!["Escape".to_owned()],
@@ -183,12 +189,14 @@ fn summarizes_window_pending_mutations() {
         crate::core::PendingMutation::InterruptWindow {
             witness: crate::core::prove_pane_window_input(
                 &auth,
-                "aspen3",
-                "t2p",
-                None,
-                1_000,
-                crate::core::PaneInputKind::Interrupt,
-                None,
+                &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                    machine: "aspen3",
+                    pane_id: "t2p",
+                    current_holder: None,
+                    now_ms: 1_000,
+                    kind: crate::core::PaneInputKind::Interrupt,
+                    text: None,
+                },
             )
             .unwrap_or_else(|_| unreachable!()),
         }

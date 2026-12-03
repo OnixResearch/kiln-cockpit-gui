@@ -64,13 +64,15 @@ fn slurm_cairn_dag_launchable_count_excludes_completed_standalone_changes() {
         ),
         0
     );
+    // Root tasks already 100% completed are never launchable even when an ancestor
+    // has unchecked tasks (`CairnDagLaunchability::RootAlreadyCompleted`).
     assert_eq!(
         crate::core::slurm_cairn_dag_launchable_count(
             &changes,
             "onixcomputer/onix-core",
             Some("done-with-todo-dep"),
         ),
-        1
+        0
     );
     assert_eq!(
         crate::core::slurm_cairn_dag_launchable_count(
@@ -120,11 +122,7 @@ fn slurm_cairn_dag_launchable_count_for_repos_and_candidates() {
     );
     assert_eq!(
         crate::core::slurm_cairn_dag_candidate_changes(&changes, "onixcomputer/onix-core"),
-        vec![
-            "done-with-todo-dep".to_owned(),
-            "empty-tasks".to_owned(),
-            "todo-base".to_owned(),
-        ]
+        vec!["empty-tasks".to_owned(), "todo-base".to_owned()]
     );
     assert!(
         crate::core::slurm_cairn_dag_candidate_changes(&changes, "onixresearch/all-done")

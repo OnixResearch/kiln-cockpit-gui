@@ -81,25 +81,22 @@ pub(super) fn render_inspector<'a>(
     let auth = app.caller_auth_context();
     let has_checkout =
         crate::core::project_has_checkout(&app.snapshot.projects, &detail.repository);
-    let mut inner = iced::widget::column![
-        topbar::render_header(app, p, detail),
-        topbar::artifact_editor(app),
-        iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-        gates::task_checklist(p, detail),
-        iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-        links::render_section(app, p, detail, &auth, has_checkout),
-        iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-        gates::validation_box(app, p, detail),
-    ]
-    .spacing(10);
+    let mut inner = iced::widget::column![topbar::render_header(app, p, detail)].spacing(10);
 
     if !detail.archived {
         inner = inner
-            .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
-            .push(runner::render_section(app, p, detail));
+            .push(runner::render_section(app, p, detail))
+            .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)));
     }
 
     inner = inner
+        .push(topbar::artifact_editor(app))
+        .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
+        .push(gates::task_checklist(p, detail))
+        .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
+        .push(links::render_section(app, p, detail, &auth, has_checkout))
+        .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
+        .push(gates::validation_box(app, p, detail))
         .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
         .push(promote::render_section(app, p, detail, &auth, has_checkout));
 

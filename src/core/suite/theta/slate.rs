@@ -95,12 +95,14 @@ fn claim_renew_minutes_respects_hardened_whole_machine_30m_cap() {
     let valid_claim_id = "0123456789abcdef".repeat(4);
     let renew_witness = crate::core::prove_claim_renew(
         &auth,
-        &valid_claim_id,
-        4,
-        true,
-        Some(10_000),
-        1_000,
-        Some("britton-desktop"),
+        &kiln_fleet_core::action_witnesses::ClaimRenewInput {
+            identity: &valid_claim_id,
+            fence: 4,
+            is_open: true,
+            expires_ms: Some(10_000),
+            now_ms: 1_000,
+            holder_host: Some("britton-desktop"),
+        },
     )
     .unwrap_or_else(|_| unreachable!());
     let summary = crate::core::PendingMutation::RenewClaim {

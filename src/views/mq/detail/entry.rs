@@ -212,13 +212,18 @@ fn prove_reorder_msg(
     pos: usize,
     target_pos: usize,
 ) -> Option<crate::shell::Message> {
+    let current_position = u64::try_from(pos).ok()?;
+    let new_position = u64::try_from(target_pos).ok()?;
+    let queue_len = u64::try_from(ctx.queue_len).ok()?;
     crate::core::prove_merge_train_reorder(
         ctx.auth,
-        ctx.actor_str,
-        pr,
-        Some(pos),
-        target_pos,
-        ctx.queue_len,
+        &kiln_fleet_core::action_witnesses::MergeTrainReorderInput {
+            actor: ctx.actor_str,
+            pr_number: pr,
+            current_position: Some(current_position),
+            new_position,
+            queue_len,
+        },
     )
     .ok()
     .map(|witness| {

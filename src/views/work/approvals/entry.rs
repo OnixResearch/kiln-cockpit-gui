@@ -47,12 +47,14 @@ fn decision_buttons<'a>(
     let auth = app.caller_auth_context();
     let approve_msg = crate::core::prove_pr_approval_decision(
         &auth,
-        &appr.approval_id,
-        Some(&appr.repository),
-        &appr.candidate_id,
-        is_pending,
-        true,
-        Some("approved via kiln-cockpit-gui"),
+        &kiln_fleet_core::action_witnesses::PrApprovalDecisionInput {
+            approval_id: &appr.approval_id,
+            repository: Some(appr.repository.as_str()),
+            candidate_id: &appr.candidate_id,
+            is_pending,
+            approve: true,
+            reason: Some("approved via kiln-cockpit-gui"),
+        },
     )
     .ok()
     .map(|witness| {
@@ -62,12 +64,14 @@ fn decision_buttons<'a>(
     });
     let reject_msg = crate::core::prove_pr_approval_decision(
         &auth,
-        &appr.approval_id,
-        Some(&appr.repository),
-        &appr.candidate_id,
-        is_pending,
-        false,
-        Some("rejected via kiln-cockpit-gui"),
+        &kiln_fleet_core::action_witnesses::PrApprovalDecisionInput {
+            approval_id: &appr.approval_id,
+            repository: Some(appr.repository.as_str()),
+            candidate_id: &appr.candidate_id,
+            is_pending,
+            approve: false,
+            reason: Some("rejected via kiln-cockpit-gui"),
+        },
     )
     .ok()
     .map(|witness| {

@@ -36,12 +36,14 @@ fn verify_pr_approval_and_budget_refusals(
     assert!(
         crate::core::prove_pr_approval_decision(
             ro_auth,
-            "apr_1",
-            Some("onixresearch/kiln"),
-            "cand_1",
-            true,
-            true,
-            None,
+            &kiln_fleet_core::action_witnesses::PrApprovalDecisionInput {
+                approval_id: "apr_1",
+                repository: Some("onixresearch/kiln"),
+                candidate_id: "cand_1",
+                is_pending: true,
+                approve: true,
+                reason: None,
+            },
         )
         .is_err(),
         "W1: ReadOnly must not prove PR approval"
@@ -49,12 +51,14 @@ fn verify_pr_approval_and_budget_refusals(
     assert!(
         crate::core::prove_pr_approval_decision(
             pr_auth,
-            "apr_1",
-            Some("onixresearch/kiln"),
-            "cand_1",
-            true,
-            true,
-            None,
+            &kiln_fleet_core::action_witnesses::PrApprovalDecisionInput {
+                approval_id: "apr_1",
+                repository: Some("onixresearch/kiln"),
+                candidate_id: "cand_1",
+                is_pending: true,
+                approve: true,
+                reason: None,
+            },
         )
         .is_err(),
         "W1: PrAuthor must not prove PR approval"
@@ -62,12 +66,14 @@ fn verify_pr_approval_and_budget_refusals(
     assert!(
         crate::core::prove_pr_approval_decision(
             peer_auth,
-            "apr_2",
-            Some("onixresearch/kiln"),
-            "cand_2",
-            false,
-            true,
-            None,
+            &kiln_fleet_core::action_witnesses::PrApprovalDecisionInput {
+                approval_id: "apr_2",
+                repository: Some("onixresearch/kiln"),
+                candidate_id: "cand_2",
+                is_pending: false,
+                approve: true,
+                reason: None,
+            },
         )
         .is_err(),
         "W1: already-approved PR gate must not prove decision"
@@ -160,15 +166,45 @@ pub(super) fn verify_merge_illegal_mutations() -> Result<(), String> {
     );
     let peer_auth = crate::core::CallerAuthContext::from_whoami(Some(&peer_whoami), true);
     assert!(
-        crate::core::prove_merge_train_flush(&peer_auth, false, true, false, 5, true).is_err(),
+        crate::core::prove_merge_train_flush(
+            &peer_auth,
+            &kiln_fleet_core::action_witnesses::MergeTrainFlushInput {
+                paused: false,
+                has_active_batch: true,
+                has_bisect: false,
+                queued_len: 5,
+                has_target_base_sha: true,
+            },
+        )
+        .is_err(),
         "Q1: FLUSH BATCH must fail while active batch is in flight"
     );
     assert!(
-        crate::core::prove_merge_train_flush(&peer_auth, true, false, false, 5, true).is_err(),
+        crate::core::prove_merge_train_flush(
+            &peer_auth,
+            &kiln_fleet_core::action_witnesses::MergeTrainFlushInput {
+                paused: true,
+                has_active_batch: false,
+                has_bisect: false,
+                queued_len: 5,
+                has_target_base_sha: true,
+            },
+        )
+        .is_err(),
         "Q1: FLUSH BATCH must fail while train is paused"
     );
     assert!(
-        crate::core::prove_merge_train_flush(&peer_auth, false, false, false, 0, true).is_err(),
+        crate::core::prove_merge_train_flush(
+            &peer_auth,
+            &kiln_fleet_core::action_witnesses::MergeTrainFlushInput {
+                paused: false,
+                has_active_batch: false,
+                has_bisect: false,
+                queued_len: 0,
+                has_target_base_sha: true,
+            },
+        )
+        .is_err(),
         "Q1: FLUSH BATCH must fail when queue is empty"
     );
     verify_merge_role_refusals(&mut app);
@@ -202,11 +238,31 @@ fn verify_merge_role_refusals(app: &mut crate::shell::CockpitApp) {
             "Q2: {lbl} must not prove MergeTrainResume"
         );
         assert!(
-            crate::core::prove_merge_train_flush(&auth, false, false, false, 2, true).is_err(),
+            crate::core::prove_merge_train_flush(
+                &auth,
+                &kiln_fleet_core::action_witnesses::MergeTrainFlushInput {
+                    paused: false,
+                    has_active_batch: false,
+                    has_bisect: false,
+                    queued_len: 2,
+                    has_target_base_sha: true,
+                },
+            )
+            .is_err(),
             "Q2: {lbl} must not prove MergeTrainFlush"
         );
         assert!(
-            crate::core::prove_merge_train_reorder(&auth, "tester", 705, Some(2), 1, 5).is_err(),
+            crate::core::prove_merge_train_reorder(
+                &auth,
+                &kiln_fleet_core::action_witnesses::MergeTrainReorderInput {
+                    actor: "tester",
+                    pr_number: 705,
+                    current_position: Some(2),
+                    new_position: 1,
+                    queue_len: 5,
+                },
+            )
+            .is_err(),
             "Q2: {lbl} must not prove MergeTrainReorder"
         );
         assert!(

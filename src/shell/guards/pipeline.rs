@@ -98,24 +98,35 @@ impl crate::shell::CockpitApp {
         let new_pos = self
             .mq_reorder_pos_input
             .trim()
-            .parse::<usize>()
+            .parse::<u64>()
             .map_err(|_| "Enter a valid positive queue position.".to_owned())?;
         let Some(mt) = &self.snapshot.merge_train else {
             return Err("Merge train status is unavailable.".to_owned());
         };
-        let queue_len = mt.queue.len();
-        let current_pos = mt
+        let queue_len = u64::try_from(mt.queue.len())
+            .map_err(|_| "Merge train queue length exceeds representable range.".to_owned())?;
+        let current_pos = match mt
             .queue
             .iter()
             .position(|entry| entry.pr_number == pr_number)
-            .map(|idx| idx + 1);
+        {
+            Some(idx) => Some(
+                u64::try_from(idx)
+                    .ok()
+                    .and_then(|pos| pos.checked_add(1))
+                    .ok_or_else(|| "Merge train queue position overflow.".to_owned())?,
+            ),
+            None => None,
+        };
         let witness = crate::core::prove_merge_train_reorder(
             &auth,
-            &actor,
-            pr_number,
-            current_pos,
-            new_pos,
-            queue_len,
+            &kiln_fleet_core::action_witnesses::MergeTrainReorderInput {
+                actor: &actor,
+                pr_number,
+                current_position: current_pos,
+                new_position: new_pos,
+                queue_len,
+            },
         )
         .map_err(|b| b.reason())?;
         Ok(crate::core::PendingMutation::MergeTrainReorder { witness })

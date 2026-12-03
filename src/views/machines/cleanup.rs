@@ -144,11 +144,13 @@ impl crate::shell::CockpitApp {
         for key in clearable {
             let clear_msg = crate::core::prove_finalizer_force_clear(
                 &auth,
-                &fin.attempt,
-                &fin.phase,
-                &pending_refs,
-                key,
-                &self.finalizer_reason,
+                &kiln_fleet_core::action_witnesses::FinalizerForceClearInput {
+                    attempt_id: &fin.attempt,
+                    phase: &fin.phase,
+                    pending: &pending_refs,
+                    key,
+                    reason: &self.finalizer_reason,
+                },
             )
             .ok()
             .map(|witness| {

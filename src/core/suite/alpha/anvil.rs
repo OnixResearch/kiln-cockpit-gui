@@ -137,12 +137,14 @@ fn formats_pr_approval_decision_mutation_summaries() {
     let auth = crate::core::suite::test_peer_admin_auth();
     let approve_witness = crate::core::prove_pr_approval_decision(
         &auth,
-        "apr_01",
-        Some("onixresearch/kiln"),
-        "cand-abc",
-        true,
-        true,
-        Some("lgtm"),
+        &kiln_fleet_core::action_witnesses::PrApprovalDecisionInput {
+            approval_id: "apr_01",
+            repository: Some("onixresearch/kiln"),
+            candidate_id: "cand-abc",
+            is_pending: true,
+            approve: true,
+            reason: Some("lgtm"),
+        },
     )
     .unwrap_or_else(|_| unreachable!());
     let approve = crate::core::PendingMutation::DecidePrApproval {
@@ -153,12 +155,14 @@ fn formats_pr_approval_decision_mutation_summaries() {
 
     let reject_witness = crate::core::prove_pr_approval_decision(
         &auth,
-        "apr_01",
-        Some("onixresearch/kiln"),
-        "cand-abc",
-        true,
-        false,
-        None,
+        &kiln_fleet_core::action_witnesses::PrApprovalDecisionInput {
+            approval_id: "apr_01",
+            repository: Some("onixresearch/kiln"),
+            candidate_id: "cand-abc",
+            is_pending: true,
+            approve: false,
+            reason: None,
+        },
     )
     .unwrap_or_else(|_| unreachable!());
     let reject = crate::core::PendingMutation::DecidePrApproval {

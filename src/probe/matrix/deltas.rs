@@ -147,11 +147,13 @@ fn check_blank_finalizer_witness(
     let auth = app.caller_auth_context();
     if crate::core::prove_finalizer_force_clear(
         &auth,
-        "att_stuck_0196f8a1b2c3",
-        "finalizer_stuck",
-        &["worktree_pruned"],
-        "worktree_pruned",
-        "   ",
+        &kiln_fleet_core::action_witnesses::FinalizerForceClearInput {
+            attempt_id: "att_stuck_0196f8a1b2c3",
+            phase: "finalizer_stuck",
+            pending: &["worktree_pruned"],
+            key: "worktree_pruned",
+            reason: "   ",
+        },
     )
     .is_ok()
     {

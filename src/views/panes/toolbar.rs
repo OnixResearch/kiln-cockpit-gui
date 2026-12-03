@@ -23,12 +23,14 @@ impl crate::shell::CockpitApp {
         let can_input = |kind: crate::core::PaneInputKind, payload: Option<&str>| {
             crate::core::prove_pane_window_input(
                 auth,
-                &session.machine,
-                &session.pane_id,
-                holder.as_ref(),
-                now_ms,
-                kind,
-                payload,
+                &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                    machine: &session.machine,
+                    pane_id: &session.pane_id,
+                    current_holder: holder.as_ref(),
+                    now_ms,
+                    kind,
+                    text: payload,
+                },
             )
             .is_ok()
         };
@@ -38,11 +40,13 @@ impl crate::shell::CockpitApp {
                     && auth.permits_action(crate::core::ApiTokenAction::PaneControl)),
             can_acquire_ctrl: crate::core::prove_pane_control_acquire(
                 auth,
-                &session.machine,
-                &session.pane_id,
-                holder.as_ref(),
-                now_ms,
-                false,
+                &kiln_fleet_core::action_witnesses::PaneControlAcquireInput {
+                    machine: &session.machine,
+                    pane_id: &session.pane_id,
+                    current_holder: holder.as_ref(),
+                    now_ms,
+                    force: false,
+                },
             )
             .is_ok(),
             can_release_ctrl: crate::core::prove_pane_control_release(
@@ -55,11 +59,13 @@ impl crate::shell::CockpitApp {
             .is_ok(),
             can_takeover_ctrl: crate::core::prove_pane_control_acquire(
                 auth,
-                &session.machine,
-                &session.pane_id,
-                holder.as_ref(),
-                now_ms,
-                true,
+                &kiln_fleet_core::action_witnesses::PaneControlAcquireInput {
+                    machine: &session.machine,
+                    pane_id: &session.pane_id,
+                    current_holder: holder.as_ref(),
+                    now_ms,
+                    force: true,
+                },
             )
             .is_ok(),
             can_paste: self.rio_interactive

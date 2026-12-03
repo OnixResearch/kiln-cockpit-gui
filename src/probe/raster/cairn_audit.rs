@@ -203,7 +203,7 @@ fn run_step_launcher_and_inspector(ctx: &mut JourneyCtx) -> Result<usize, String
     );
     engine::dispatch(
         &mut app,
-        crate::shell::Message::SlurmCairnDagAgentSelected("agy".to_owned()),
+        crate::shell::Message::SlurmCairnDagAgentSelected("agy-swarm".to_owned()),
     );
 
     let wave_result = app
@@ -217,10 +217,10 @@ fn run_step_launcher_and_inspector(ctx: &mut JourneyCtx) -> Result<usize, String
         });
     match &wave_result {
         Ok(wave) => {
-            let is_agy = wave.agent_kind.eq_ignore_ascii_case("agy");
+            let is_agy_swarm = wave.agent_kind.eq_ignore_ascii_case("agy-swarm");
             ctx.contracts.push(ContractCheck {
                 name: "slurm_cairn_dag_dry_run_agy".to_owned(),
-                passed: wave.dry_run && is_agy && !wave.nodes.is_empty(),
+                passed: wave.dry_run && is_agy_swarm && !wave.nodes.is_empty(),
                 detail: format!(
                     "dry_run={} agent={} nodes={} repo={}",
                     wave.dry_run,
@@ -244,7 +244,7 @@ fn run_step_launcher_and_inspector(ctx: &mut JourneyCtx) -> Result<usize, String
     let mut insp_app = ctx.make_app(crate::core::CockpitTab::Cairn);
     engine::dispatch(
         &mut insp_app,
-        crate::shell::Message::SlurmCairnDagAgentSelected("agy".to_owned()),
+        crate::shell::Message::SlurmCairnDagAgentSelected("agy-swarm".to_owned()),
     );
     if let Some(target_chg) = pick_open_change(&ctx.snapshot.cairn_changes, &ctx.target_repo) {
         if let Ok(detail) = iced::futures::executor::block_on(crate::client::fetch_cairn_detail(
@@ -261,6 +261,53 @@ fn run_step_launcher_and_inspector(ctx: &mut JourneyCtx) -> Result<usize, String
             insp_app.cairn_artifact_editor =
                 iced::widget::text_editor::Content::with_text(&detail.proposal);
             insp_app.cairn_detail = Some(detail);
+            if let Ok(val_witness) = insp_app.prove_cairn_validate_target(
+                &target_chg.repository,
+                &target_chg.change_id,
+                Some(target_chg.archived),
+            ) {
+                let val_res = iced::futures::executor::block_on(
+                    crate::client::execute_mutation_for_connection(
+                        &ctx.base_url,
+                        &crate::core::PendingMutation::CairnValidate {
+                            witness: val_witness,
+                        },
+                        crate::core::HC_ALL_CONNECTION_ID,
+                    ),
+                );
+                match val_res {
+                    Ok(outcome) => {
+                        let has_perm_err = outcome.cairn_validation.as_ref().is_some_and(|v| {
+                            v.errors.iter().any(|e| {
+                                e.contains("Permission denied") || e.contains("os error 13")
+                            })
+                        });
+                        let err_summary = outcome
+                            .cairn_validation
+                            .as_ref()
+                            .map(|v| v.errors.join("; "))
+                            .unwrap_or_default();
+                        ctx.contracts.push(ContractCheck {
+                            name: "live_cairn_validate_no_permission_denied".to_owned(),
+                            passed: !has_perm_err,
+                            detail: format!(
+                                "change={} has_perm_err={has_perm_err} errors={err_summary}",
+                                target_chg.change_id
+                            ),
+                        });
+                        if let Some(val_view) = outcome.cairn_validation {
+                            insp_app.cairn_validation = Some(val_view);
+                        }
+                    }
+                    Err(err) => {
+                        ctx.contracts.push(ContractCheck {
+                            name: "live_cairn_validate_no_permission_denied".to_owned(),
+                            passed: false,
+                            detail: format!("validate request failed: {err:?}"),
+                        });
+                    }
+                }
+            }
             if let Ok(witness) = insp_app
                 .prove_slurm_cairn_dag_plan_for(&target_chg.repository, Some(&target_chg.change_id))
                 && let Ok(wave) = iced::futures::executor::block_on(

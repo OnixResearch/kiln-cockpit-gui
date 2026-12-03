@@ -148,11 +148,13 @@ fn verify_remediation_and_finalizer_refusals(peer_auth: &crate::core::CallerAuth
     assert!(
         crate::core::prove_finalizer_force_clear(
             peer_auth,
-            "att-running",
-            "running",
-            &["worktree_pruned"],
-            "worktree_pruned",
-            "verified clean",
+            &kiln_fleet_core::action_witnesses::FinalizerForceClearInput {
+                attempt_id: "att-running",
+                phase: "running",
+                pending: &["worktree_pruned"],
+                key: "worktree_pruned",
+                reason: "verified clean",
+            },
         )
         .is_err(),
         "M7: running-phase finalizer must not prove force-clear"
@@ -160,11 +162,13 @@ fn verify_remediation_and_finalizer_refusals(peer_auth: &crate::core::CallerAuth
     assert!(
         crate::core::prove_finalizer_force_clear(
             peer_auth,
-            "att-stuck",
-            "finalizer_stuck",
-            &["worktree_pruned"],
-            "worktree_pruned",
-            "   ",
+            &kiln_fleet_core::action_witnesses::FinalizerForceClearInput {
+                attempt_id: "att-stuck",
+                phase: "finalizer_stuck",
+                pending: &["worktree_pruned"],
+                key: "worktree_pruned",
+                reason: "   ",
+            },
         )
         .is_err(),
         "M7: blank reason must not prove force-clear"
@@ -179,11 +183,13 @@ fn verify_remediation_and_finalizer_refusals(peer_auth: &crate::core::CallerAuth
     assert!(
         crate::core::prove_finalizer_force_clear(
             &tok_admin_auth,
-            "att-stuck",
-            "finalizer_stuck",
-            &["worktree_pruned"],
-            "worktree_pruned",
-            "verified clean",
+            &kiln_fleet_core::action_witnesses::FinalizerForceClearInput {
+                attempt_id: "att-stuck",
+                phase: "finalizer_stuck",
+                pending: &["worktree_pruned"],
+                key: "worktree_pruned",
+                reason: "verified clean",
+            },
         )
         .is_err(),
         "M7: API-token Admin must not prove peer-only force-clear"
@@ -203,12 +209,14 @@ pub(super) fn verify_claims_illegal_mutations() -> Result<(), String> {
     assert!(
         crate::core::prove_claim_renew(
             &peer_auth,
-            "claim-001",
-            1900,
-            true,
-            Some(now_ms.saturating_sub(1_000)),
-            now_ms,
-            Some("britton-desktop"),
+            &kiln_fleet_core::action_witnesses::ClaimRenewInput {
+                identity: "claim-001",
+                fence: 1900,
+                is_open: true,
+                expires_ms: Some(now_ms.saturating_sub(1_000)),
+                now_ms,
+                holder_host: Some("britton-desktop"),
+            },
         )
         .is_err(),
         "C1: expired claim must not prove renew"
@@ -223,12 +231,14 @@ pub(super) fn verify_claims_illegal_mutations() -> Result<(), String> {
     assert!(
         crate::core::prove_claim_renew(
             &rw_auth,
-            "claim-001",
-            1900,
-            true,
-            Some(now_ms.saturating_add(60_000)),
-            now_ms,
-            Some("aspen3"),
+            &kiln_fleet_core::action_witnesses::ClaimRenewInput {
+                identity: "claim-001",
+                fence: 1900,
+                is_open: true,
+                expires_ms: Some(now_ms.saturating_add(60_000)),
+                now_ms,
+                holder_host: Some("aspen3"),
+            },
         )
         .is_err(),
         "C2: non-operator on foreign host must not prove claim renew"

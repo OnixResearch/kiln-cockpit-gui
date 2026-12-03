@@ -22,12 +22,14 @@ impl crate::shell::CockpitApp {
         let content = self.cairn_artifact_editor.text();
         let witness = crate::core::prove_cairn_artifact_update(
             &auth,
-            repo,
-            change_id,
-            has_checkout,
-            is_archived,
-            self.cairn_artifact_tab.as_wire_str(),
-            &content,
+            &kiln_fleet_core::action_witnesses::CairnArtifactUpdateInput {
+                repository: repo,
+                change_id,
+                project_has_checkout: has_checkout,
+                archived: is_archived,
+                artifact: self.cairn_artifact_tab.as_wire_str(),
+                content: &content,
+            },
         )
         .map_err(|b| b.reason())?;
         let expected_blake3 = self

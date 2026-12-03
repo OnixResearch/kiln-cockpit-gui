@@ -155,13 +155,16 @@ fn prove_flush_message(
         .target_base_sha
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
+    let queued_len = u64::try_from(mt.queue.len()).ok()?;
     crate::core::prove_merge_train_flush(
         auth,
-        mt.paused,
-        has_active_batch,
-        has_bisect,
-        mt.queue.len(),
-        has_target_base_sha,
+        &kiln_fleet_core::action_witnesses::MergeTrainFlushInput {
+            paused: mt.paused,
+            has_active_batch,
+            has_bisect,
+            queued_len,
+            has_target_base_sha,
+        },
     )
     .ok()
     .filter(|_| spec.actor.is_some())

@@ -192,11 +192,13 @@ pub fn validate_cairn_create_form(
         .collect();
     let witness = crate::core::prove_cairn_create(
         auth,
-        &form.repository,
-        &form.change_id,
-        has_checkout,
-        has_existing_change,
-        &title_line,
+        &kiln_fleet_core::action_witnesses::CairnCreateInput {
+            repository: &form.repository,
+            change_id: &form.change_id,
+            project_has_checkout: has_checkout,
+            already_exists: has_existing_change,
+            title: &title_line,
+        },
     )
     .map_err(|b| b.reason())?;
     let domain = crate::core::schema::clean_inline_text(&form.domain);

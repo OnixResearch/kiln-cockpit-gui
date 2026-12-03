@@ -180,12 +180,16 @@ pub const CAIRN_PAGE_SIZE: usize = 25;
 pub const PROJECTS_PREVIEW_LIMIT: usize = 4;
 /// Maximum number of quick-pick root change chips shown in the Slurm Cairn DAG panel.
 pub const MAX_SLURM_DAG_ROOT_CHIPS: usize = 10;
-/// Supported coding-agent backends selectable in the View 5 Slurm Cairn DAG launcher.
-pub const SLURM_CAIRN_DAG_AGENTS: [&str; 4] = ["omp", "claude", "codex", "agy"];
+/// Supported coding-agent backends selectable in the View 5 Slurm Cairn DAG launcher
+/// (canonical single source of truth shared with `kiln-fleet` via `kiln-fleet-core`).
+pub const SLURM_CAIRN_DAG_AGENTS: [&str; 5] =
+    kiln_fleet_core::action_witnesses::ALLOWED_CAIRN_AGENT_KINDS;
 /// Default Slurm partitions selectable in the View 5 Slurm Cairn DAG launcher.
 pub const SLURM_CAIRN_DAG_PARTITIONS: [&str; 2] = ["batch", "compute"];
-/// Default coding-agent backend pre-selected in [`crate::core::SlurmCairnDagForm`].
-pub const DEFAULT_SLURM_CAIRN_DAG_AGENT: &str = "omp";
+/// Default coding-agent backend pre-selected in [`crate::core::SlurmCairnDagForm`]
+/// (canonical single source of truth shared with `kiln-fleet` via `kiln-fleet-core`).
+pub const DEFAULT_SLURM_CAIRN_DAG_AGENT: &str =
+    kiln_fleet_core::action_witnesses::DEFAULT_CAIRN_DAG_AGENT_KIND;
 /// Default Slurm partition pre-selected in [`crate::core::SlurmCairnDagForm`].
 pub const DEFAULT_SLURM_CAIRN_DAG_PARTITION: &str = "batch";
 /// Default CPU cores pre-filled in [`crate::core::SlurmCairnDagForm`].

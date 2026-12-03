@@ -17,14 +17,27 @@ fn build_reorder_items<'a>(
     let auth = app.caller_auth_context();
     let actor_str = spec.actor.unwrap_or("");
     let can_submit_reorder = app.prove_merge_train_reorder_input(pr).is_ok();
-    let top_action =
-        crate::core::prove_merge_train_reorder(&auth, actor_str, pr, Some(pos), 1, spec.queue_len)
+    let top_action = u64::try_from(pos)
+        .ok()
+        .zip(u64::try_from(spec.queue_len).ok())
+        .and_then(|(current_pos, queue_len)| {
+            crate::core::prove_merge_train_reorder(
+                &auth,
+                &kiln_fleet_core::action_witnesses::MergeTrainReorderInput {
+                    actor: actor_str,
+                    pr_number: pr,
+                    current_position: Some(current_pos),
+                    new_position: 1,
+                    queue_len,
+                },
+            )
             .ok()
-            .map(|witness| {
-                crate::shell::Message::RequestMutation(
-                    crate::core::PendingMutation::MergeTrainReorder { witness },
-                )
-            });
+        })
+        .map(|witness| {
+            crate::shell::Message::RequestMutation(
+                crate::core::PendingMutation::MergeTrainReorder { witness },
+            )
+        });
 
     vec![
         iced::widget::text("POS")

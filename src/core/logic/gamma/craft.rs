@@ -40,11 +40,13 @@ pub fn validate_work_admit_form(
     let is_enrolled_dispatchable = crate::core::project_is_dispatchable(projects, &form.repository);
     let witness = kiln_fleet_core::action_witnesses::prove_work_admit(
         auth,
-        &form.repository,
-        is_enrolled_dispatchable,
-        &title,
-        priority,
-        budget_attempts,
+        &kiln_fleet_core::action_witnesses::WorkAdmitInput {
+            repository: &form.repository,
+            is_enrolled_dispatchable,
+            title: &title,
+            priority,
+            budget_attempts,
+        },
     )
     .map_err(|b| b.reason())?;
     Ok(crate::core::PendingMutation::AdmitWork {

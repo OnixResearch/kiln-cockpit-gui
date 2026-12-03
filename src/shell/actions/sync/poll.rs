@@ -76,31 +76,35 @@ impl crate::shell::CockpitApp {
             now_ms,
             self.pane_control_renew_inflight,
         );
-        if should_renew
-            && let Ok(witness) = crate::core::prove_pane_control_acquire(
-                &self.caller_auth_context(),
-                &machine,
-                &pane_id,
-                self.current_pane_control_holder().as_ref(),
-                now_ms,
-                false,
-            )
-        {
-            self.pane_control_renew_inflight = true;
-            let url = self.url.clone();
-            let map_machine = machine.clone();
-            let map_pane = pane_id.clone();
-            tasks.push(crate::shell::entry::async_task(
-                async move { crate::client::acquire_pane_control(&url, &witness, None).await },
-                move |res| {
-                    crate::shell::Message::PaneControlAutoRenewed(
-                        ep_gen,
-                        map_machine.clone(),
-                        map_pane.clone(),
-                        res,
-                    )
+        if should_renew {
+            let auth = self.caller_auth_context();
+            let holder = self.current_pane_control_holder();
+            if let Ok(witness) = crate::core::prove_pane_control_acquire(
+                &auth,
+                &kiln_fleet_core::action_witnesses::PaneControlAcquireInput {
+                    machine: &machine,
+                    pane_id: &pane_id,
+                    current_holder: holder.as_ref(),
+                    now_ms,
+                    force: false,
                 },
-            ));
+            ) {
+                self.pane_control_renew_inflight = true;
+                let url = self.url.clone();
+                let map_machine = machine.clone();
+                let map_pane = pane_id.clone();
+                tasks.push(crate::shell::entry::async_task(
+                    async move { crate::client::acquire_pane_control(&url, &witness, None).await },
+                    move |res| {
+                        crate::shell::Message::PaneControlAutoRenewed(
+                            ep_gen,
+                            map_machine.clone(),
+                            map_pane.clone(),
+                            res,
+                        )
+                    },
+                ));
+            }
         }
         if self.tick_count.is_multiple_of(3) {
             let url = self.url.clone();

@@ -10,7 +10,7 @@ fn meta_badges<'a>(
     let exit_txt = j
         .exit_code
         .map_or_else(|| "running".to_owned(), |rc| rc.to_string());
-    crate::views::wrap_row(vec![
+    let mut badges = vec![
         crate::views::signal_badge(p, phase_tone, format!("{} ({})", j.state, j.phase)),
         crate::views::signal_badge(
             p,
@@ -32,7 +32,20 @@ fn meta_badges<'a>(
             crate::theme::SignalTone::Queued,
             format!("EXIT: {exit_txt}"),
         ),
-    ])
+    ];
+    if let Some(reason) = j.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+        let reason_tone = if reason.contains("NeverSatisfied") || reason.contains("Fail") {
+            crate::theme::SignalTone::Danger
+        } else {
+            crate::theme::SignalTone::Warning
+        };
+        badges.push(crate::views::signal_badge(
+            p,
+            reason_tone,
+            format!("REASON: {reason}"),
+        ));
+    }
+    crate::views::wrap_row(badges)
     .spacing(6.0)
     .line_spacing(4.0)
     .into()

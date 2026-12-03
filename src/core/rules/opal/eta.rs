@@ -50,7 +50,10 @@ pub(crate) fn slurm_cairn_dag_launchable_count(
     repository: &str,
     root_change_id: Option<&str>,
 ) -> usize {
-    evaluate_cairn_dag_launchability(changes, repository, root_change_id).launchable_nodes()
+    usize::try_from(
+        evaluate_cairn_dag_launchability(changes, repository, root_change_id).launchable_nodes(),
+    )
+    .unwrap_or(usize::MAX)
 }
 
 /// Sorted non-archived, launchable Cairn change IDs belonging to `repository`

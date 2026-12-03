@@ -147,11 +147,13 @@ fn force_clear_finalizer_summary_and_clearable_keys() {
     let mutation = crate::core::PendingMutation::ForceClearFinalizer {
         witness: crate::core::prove_finalizer_force_clear(
             &auth,
-            "att-42",
-            "finalizer_stuck",
-            &["claim_released"],
-            "claim_released",
-            "stale fence cleared",
+            &kiln_fleet_core::action_witnesses::FinalizerForceClearInput {
+                attempt_id: "att-42",
+                phase: "finalizer_stuck",
+                pending: &["claim_released"],
+                key: "claim_released",
+                reason: "stale fence cleared",
+            },
         )
         .unwrap_or_else(|_| unreachable!()),
     };

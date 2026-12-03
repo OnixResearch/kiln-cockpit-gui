@@ -12,12 +12,14 @@ impl crate::shell::CockpitApp {
         let with_newline = format!("{text_to_send}\n");
         let witness = match crate::core::prove_pane_window_input(
             &auth,
-            &session.machine,
-            &session.pane_id,
-            holder.as_ref(),
-            now_ms,
-            crate::core::PaneInputKind::SendText,
-            Some(&with_newline),
+            &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                machine: &session.machine,
+                pane_id: &session.pane_id,
+                current_holder: holder.as_ref(),
+                now_ms,
+                kind: crate::core::PaneInputKind::SendText,
+                text: Some(with_newline.as_str()),
+            },
         ) {
             Ok(w) => w,
             Err(block) => {
@@ -74,12 +76,14 @@ impl crate::shell::CockpitApp {
         let now_ms = crate::client::unix_now_ms();
         let witness = match crate::core::prove_pane_window_input(
             &auth,
-            &session.machine,
-            &session.pane_id,
-            holder.as_ref(),
-            now_ms,
-            crate::core::PaneInputKind::SendKeys,
-            Some(key_name),
+            &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                machine: &session.machine,
+                pane_id: &session.pane_id,
+                current_holder: holder.as_ref(),
+                now_ms,
+                kind: crate::core::PaneInputKind::SendKeys,
+                text: Some(key_name),
+            },
         ) {
             Ok(w) => w,
             Err(block) => {
@@ -123,12 +127,14 @@ impl crate::shell::CockpitApp {
         let now_ms = crate::client::unix_now_ms();
         let witness = match crate::core::prove_pane_window_input(
             &auth,
-            &session.machine,
-            &session.pane_id,
-            holder.as_ref(),
-            now_ms,
-            crate::core::PaneInputKind::Interrupt,
-            None,
+            &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                machine: &session.machine,
+                pane_id: &session.pane_id,
+                current_holder: holder.as_ref(),
+                now_ms,
+                kind: crate::core::PaneInputKind::Interrupt,
+                text: None,
+            },
         ) {
             Ok(w) => w,
             Err(block) => {
@@ -168,12 +174,14 @@ impl crate::shell::CockpitApp {
         let now_ms = crate::client::unix_now_ms();
         let witness = match crate::core::prove_pane_window_input(
             &auth,
-            &session.machine,
-            &session.pane_id,
-            holder.as_ref(),
-            now_ms,
-            crate::core::PaneInputKind::Paste,
-            Some(&pasted),
+            &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                machine: &session.machine,
+                pane_id: &session.pane_id,
+                current_holder: holder.as_ref(),
+                now_ms,
+                kind: crate::core::PaneInputKind::Paste,
+                text: Some(pasted.as_str()),
+            },
         ) {
             Ok(w) => w,
             Err(block) => {

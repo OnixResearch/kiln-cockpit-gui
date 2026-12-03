@@ -162,10 +162,15 @@ fn job_row<'a>(
     let exit_txt = job
         .exit_code
         .map_or_else(String::new, |rc| format!(" · exit {rc}"));
+    let reason_txt = job
+        .reason
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+        .map_or_else(String::new, |r| format!(" · {r}"));
     let row_inner = iced::widget::column![
         job_header_row(p, job, is_selected, cancel_msg),
         iced::widget::text(format!(
-            "{} · {}c / {} MiB · {} · {}{exit_txt}",
+            "{} · {}c / {} MiB · {} · {}{exit_txt}{reason_txt}",
             job.partition, job.cpus, job.memory_mb, elapsed_txt, node_txt
         ))
         .font(crate::views::FONT_MONO)

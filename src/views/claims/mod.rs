@@ -244,12 +244,14 @@ impl crate::shell::CockpitApp {
             .or_else(|| claim.holder.rsplit_once('@').map(|(_, host)| host));
         let renew_msg = crate::core::prove_claim_renew(
             auth,
-            &claim.identity,
-            claim.fence,
-            is_open,
-            expires_ms,
-            now_ms,
-            holder_host,
+            &kiln_fleet_core::action_witnesses::ClaimRenewInput {
+                identity: &claim.identity,
+                fence: claim.fence,
+                is_open,
+                expires_ms,
+                now_ms,
+                holder_host,
+            },
         )
         .ok()
         .map(|witness| {

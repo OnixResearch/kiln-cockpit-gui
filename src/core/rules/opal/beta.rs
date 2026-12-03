@@ -116,29 +116,12 @@ pub fn format_slurm_job_log_text(
     }
 }
 
-/// Validate a Slurm job / Kiln correlation path segment (`slurm:13`, `13`, `13_0`,
-/// `13.batch`, or a hex/slug correlation ID, `1..=128` bytes, no path traversal).
+/// Validate a Slurm job / Kiln correlation path segment via the canonical shared
+/// [`kiln_fleet_core::wire_types::SlurmJobId`] newtype so client and server can
+/// never drift on `slurm:<id>` external references or array/step IDs.
 pub fn validate_slurm_job_id(id: &str) -> Result<String, String> {
-    let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > crate::core::MAX_SLURM_JOB_ID_BYTES {
-        return Err("Slurm job ID must be 1..=128 characters.".to_owned());
-    }
-    let body = trimmed.strip_prefix("slurm:").unwrap_or(trimmed);
-    if body.is_empty()
-        || body == "."
-        || body == ".."
-        || body.contains("..")
-        || body.starts_with('.')
-        || body.ends_with('.')
-        || !body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-    {
-        return Err(format!(
-            "Slurm job ID '{trimmed}' contains disallowed characters."
-        ));
-    }
-    Ok(trimmed.to_owned())
+    kiln_fleet_core::wire_types::SlurmJobId::parse(id)
+        .map(kiln_fleet_core::wire_types::SlurmJobId::into_inner)
 }
 
 /// Validate and build `(subpath, SlurmCancelRequest)` for `POST /v1/slurm/jobs/{id}/cancel`.

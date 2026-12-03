@@ -39,9 +39,9 @@
       cargoDeps = importCargoLock {
         lockFile = ./Cargo.lock;
         outputHashes = {
-          "kiln-fleet-core-0.1.0" = "sha256-YMzEtqXeUcTiRZwva7Dc/+RLPVDPAjW8ZFu6VxnjvBs=";
-          "kiln-rio-terminal-0.1.0" = "sha256-YMzEtqXeUcTiRZwva7Dc/+RLPVDPAjW8ZFu6VxnjvBs=";
-          "kiln-ui-core-0.1.0" = "sha256-YMzEtqXeUcTiRZwva7Dc/+RLPVDPAjW8ZFu6VxnjvBs=";
+          "kiln-fleet-core-0.1.0" = "sha256-UaFb8A5SjgMJiiiu+tmS3BdwktTFFfe1FVCNaCNgubM=";
+          "kiln-rio-terminal-0.1.0" = "sha256-UaFb8A5SjgMJiiiu+tmS3BdwktTFFfe1FVCNaCNgubM=";
+          "kiln-ui-core-0.1.0" = "sha256-UaFb8A5SjgMJiiiu+tmS3BdwktTFFfe1FVCNaCNgubM=";
         };
       };
       kilnCockpitGui = pkgs.rustPlatform.buildRustPackage {

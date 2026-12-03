@@ -112,12 +112,14 @@ impl crate::shell::CockpitApp {
         let now_ms = crate::client::unix_now_ms();
         if let Err(block) = crate::core::prove_pane_window_input(
             &auth,
-            &session.machine,
-            &session.pane_id,
-            holder.as_ref(),
-            now_ms,
-            crate::core::PaneInputKind::Paste,
-            Some("x"),
+            &kiln_fleet_core::action_witnesses::PaneWindowInputSpec {
+                machine: &session.machine,
+                pane_id: &session.pane_id,
+                current_holder: holder.as_ref(),
+                now_ms,
+                kind: crate::core::PaneInputKind::Paste,
+                text: Some("x"),
+            },
         ) {
             self.notice = Some(block.reason());
             return iced::Task::none();
