@@ -40,17 +40,13 @@ pub enum UiMsg {
     AuditFilterChanged(String),
     CopyAuditExport,
     TogglePaneDiff,
-    FactoryPan {
-        dx: f32,
-        dy: f32,
+    DeckSelect(crate::core::factory::DeckFocus),
+    DeckClearFocus,
+    DeckSetWorkFilter(crate::core::factory::DeckWorkFilter),
+    DeckPanePreviewLoaded {
+        ep_gen: u64,
+        machine: String,
+        pane_id: String,
+        result: Result<crate::client::PaneCaptureResult, String>,
     },
-    FactoryZoom {
-        anchor_x: f32,
-        anchor_y: f32,
-        factor: f32,
-    },
-    FactorySelect(Option<crate::core::factory::EntityId>),
-    FactorySnap(crate::core::factory::EntityId),
-    FactoryFit,
-    FactoryToggleAnim,
 }

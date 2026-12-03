@@ -1,18 +1,14 @@
-//! Pure spatial topology, viewport camera, alert tiles, and conduit pulse math
-//! for the NASA-1975 Factorio/Mindustry-style Kiln Factory Floor.
+//! Pure functional core for the multi-pane Tactical Command Deck (`01 COMMAND`).
+//!
+//! Zero `iced`, I/O, or ambient clocks live here.
 
-mod board;
-mod lens;
-mod nodes;
-mod signals;
+mod state;
+
 #[cfg(test)]
 mod suite;
 
-pub use board::{ConduitEdge, EntityBlock, EntityId, EntityTone, FloorScene, build_scene};
-pub use lens::{
-    CameraSpan, ScreenPoint, ViewportCamera, WorldPoint, fit_bounds, hit_test_entity, pan_camera,
-    screen_to_world, snap_camera_to_entity, step_camera_ease, world_to_screen, zoom_camera_at,
-};
-pub use signals::{
-    AlertSeverity, AlertTile, ConduitPacket, build_alert_tiles, sample_conduit_packets,
+pub use state::{
+    DECK_CLAIM_LIMIT, DECK_EVENT_LIMIT, DECK_PANE_LIMIT, DECK_WORK_LIMIT, DeckFocus, DeckSummary,
+    DeckWorkFilter, EventFeedRow, EventTone, build_event_feed, filter_deck_work,
+    resolve_default_focus, summarize_deck, trim_ansi_tail,
 };

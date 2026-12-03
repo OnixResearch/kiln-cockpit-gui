@@ -93,10 +93,10 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 10] = [
     CockpitModuleSpec {
         tab: CockpitTab::Factory,
         id: "factory",
-        label: "Factory Floor",
-        short_label: "FACTORY",
-        kicker: "SPATIAL TOPOLOGY · LIVE 60 FPS GPU FLOOR",
-        title: "Kiln Factory Floor",
+        label: "Command Deck",
+        short_label: "COMMAND",
+        kicker: "MULTI-PANE TACTICAL OPERATIONS",
+        title: "Kiln Command Deck",
         default_enabled: true,
     },
     CockpitModuleSpec {

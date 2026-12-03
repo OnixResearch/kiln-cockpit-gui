@@ -27,6 +27,10 @@ impl crate::shell::CockpitApp {
         let is_periodic_full = self
             .tick_count
             .is_multiple_of(crate::shell::entry::FULL_SYNC_EVERY_TICKS);
+        if self.sse_live && current_rv > 0 && self.snapshot.observed_at_ms > 0 && !is_periodic_full {
+            self.loading = false;
+            return None;
+        }
         if current_rv > 0 && self.snapshot.observed_at_ms > 0 && !is_periodic_full {
             Some(crate::shell::entry::async_task(
                 async move { crate::client::poll_watch_or_resync_for_connection(&url, current_rv, &conn).await },

@@ -1,25 +1,107 @@
-//! Compact 34px Factorio/Mindustry top resource & telemetry HUD ribbon.
+//! Single-row 34px Command Ribbon with cached O(1) fleet counts, live filter, and controls.
 
 impl crate::shell::CockpitApp {
-    pub(super) fn render_factory_topbar(
+    pub(super) fn render_deck_topbar(
         &self,
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
-        let avail_hosts = self
-            .snapshot
-            .machines
-            .iter()
-            .filter(|m| m.health.eq_ignore_ascii_case("available") && !m.draining)
-            .count();
-        let free_slots: u64 = self.snapshot.machines.iter().map(|m| m.free_slots).sum();
-        let cap_slots: u64 = self.snapshot.machines.iter().map(|m| m.cap_slots).sum();
-        let inbox_count = crate::core::upgrade::build_inbox_items(&self.snapshot).len();
-        let (slurm_active, slurm_total) =
-            crate::core::count_slurm_active_jobs(self.snapshot.slurm_status.as_ref());
-        let is_firing = crate::core::active_attempt_count(&self.snapshot.attempts) > 0
-            || self.snapshot.dispatch_state.eq_ignore_ascii_case("running");
+        let sum = &self.hud.deck_summary;
         let is_paused = self.snapshot.dispatch_state.eq_ignore_ascii_case("paused");
+        let is_firing = sum.active_attempts > 0
+            || self.snapshot.dispatch_state.eq_ignore_ascii_case("running");
 
+        let dispatch_btn = self.render_dispatch_toggle_btn(p, is_paused);
+        let stream_dot = if self.sse_live { p.success } else { p.warning };
+        let stream_txt = if self.sse_live {
+            format!("SSE RV {}", self.snapshot.head_rv)
+        } else {
+            format!("POLL RV {}", self.snapshot.head_rv)
+        };
+
+        let filter_input = iced::widget::text_input("Filter all panes (/)", &self.filter)
+            .id(crate::shell::entry::filter_input_id())
+            .style(crate::theme::input_style(p))
+            .on_input(crate::shell::Message::FilterChanged)
+            .padding([3, 8])
+            .size(10)
+            .width(iced::Length::Fixed(180.0));
+
+        let bar = crate::views::wrap_row(vec![
+            iced::widget::row![
+                crate::theme::brand_mark(is_firing, 18.0),
+                iced::widget::text("KILN COMMAND")
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(11)
+                    .color(p.foreground)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into(),
+            metric_pill(
+                p,
+                "HOSTS",
+                format!("{}/{}", sum.avail_hosts, sum.total_hosts),
+                if sum.avail_hosts > 0 { p.success } else { p.danger },
+            ),
+            metric_pill(
+                p,
+                "SLOTS",
+                format!("{}/{}", sum.free_slots, sum.cap_slots),
+                if sum.free_slots > 0 { p.foreground } else { p.warning },
+            ),
+            metric_pill(p, "PANES", format!("{}", sum.live_panes), p.info),
+            metric_pill(p, "CLAIMS", format!("{}", sum.active_claims), p.foreground),
+            metric_pill(p, "WORK", format!("{}", sum.total_work), p.foreground),
+            metric_pill(
+                p,
+                "INBOX",
+                format!("{}", sum.inbox_count),
+                if sum.inbox_count > 0 {
+                    crate::theme::BRAND_RED
+                } else {
+                    p.muted_foreground
+                },
+            ),
+            filter_input.into(),
+            iced::widget::row![
+                crate::theme::status_dot(stream_dot, 6.0),
+                iced::widget::text(stream_txt)
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10)
+                    .color(stream_dot)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center)
+            .into(),
+            compact_btn(
+                p,
+                "CMD [K]",
+                crate::shell::Message::Ui(crate::shell::UiMsg::OpenPalette),
+            ),
+            compact_btn(
+                p,
+                if self.dark_mode { "PAPER" } else { "DARK" },
+                crate::shell::Message::ToggleTheme,
+            ),
+            dispatch_btn,
+        ])
+        .spacing(8.0)
+        .line_spacing(4.0);
+
+        iced::widget::container(bar)
+            .padding([5, 10])
+            .width(iced::Length::Fill)
+            .style(crate::theme::framed_panel_style(p))
+            .into()
+    }
+
+    fn render_dispatch_toggle_btn(
+        &self,
+        p: crate::theme::KilnPalette,
+        is_paused: bool,
+    ) -> iced::Element<'_, crate::shell::Message> {
         let auth = self.caller_auth_context();
         let dispatch_msg = crate::core::prove_dispatch_toggle(
             &auth,
@@ -32,96 +114,27 @@ impl crate::shell::CockpitApp {
                 crate::core::PendingMutation::DispatchPause { witness },
             )
         });
-        let dispatch_label = iced::widget::text(if is_paused { "RESUME" } else { "PAUSE FLEET" })
+        let label = iced::widget::text(if is_paused { "RESUME" } else { "PAUSE FLEET" })
             .font(crate::views::FONT_MONO_BOLD)
             .size(10)
             .wrapping(iced::widget::text::Wrapping::None);
-        let dispatch_btn: iced::Element<'_, crate::shell::Message> = if is_paused {
-            iced::widget::button(dispatch_label)
+        if is_paused {
+            iced::widget::button(label)
                 .style(crate::theme::primary_button_style(p))
-                .padding([4, 9])
+                .padding([3, 8])
                 .on_press_maybe(dispatch_msg)
                 .into()
         } else {
-            iced::widget::button(dispatch_label)
+            iced::widget::button(label)
                 .style(crate::theme::danger_button_style(p))
-                .padding([4, 9])
+                .padding([3, 8])
                 .on_press_maybe(dispatch_msg)
                 .into()
-        };
-
-        let stream_dot = if self.sse_live { p.success } else { p.warning };
-        let stream_txt = if self.sse_live {
-            format!("SSE · RV {}", self.snapshot.head_rv)
-        } else {
-            format!("POLL · RV {}", self.snapshot.head_rv)
-        };
-
-        let bar = crate::views::wrap_row(vec![
-            iced::widget::row![
-                crate::theme::brand_mark(is_firing, 18.0),
-                iced::widget::text("KILN FACTORY")
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(12)
-                    .color(p.foreground)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            ]
-            .spacing(6)
-            .align_y(iced::Alignment::Center)
-            .into(),
-            ribbon_metric(
-                p,
-                "HOSTS",
-                format!("{avail_hosts}/{}", self.snapshot.machines.len()),
-                if avail_hosts > 0 { p.success } else { p.danger },
-            ),
-            ribbon_metric(
-                p,
-                "SLOTS",
-                format!("{free_slots}/{cap_slots}"),
-                if free_slots > 0 { p.foreground } else { p.warning },
-            ),
-            ribbon_metric(p, "CLAIMS", format!("{}", self.snapshot.claims.len()), p.foreground),
-            ribbon_metric(p, "WORK", format!("{}", self.snapshot.work.len()), p.foreground),
-            ribbon_metric(p, "SLURM", format!("{slurm_active}/{slurm_total}"), p.info),
-            ribbon_metric(
-                p,
-                "INBOX",
-                format!("{inbox_count}"),
-                if inbox_count > 0 { crate::theme::BRAND_RED } else { p.muted_foreground },
-            ),
-            iced::widget::row![
-                crate::theme::status_dot(stream_dot, 6.0),
-                iced::widget::text(stream_txt)
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(10)
-                    .color(stream_dot)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            ]
-            .spacing(5)
-            .align_y(iced::Alignment::Center)
-            .into(),
-            small_btn(p, "FIT [F]", crate::shell::Message::Ui(crate::shell::UiMsg::FactoryFit)),
-            small_btn(p, "CMD [K]", crate::shell::Message::Ui(crate::shell::UiMsg::OpenPalette)),
-            small_btn(
-                p,
-                if self.dark_mode { "PAPER" } else { "DARK" },
-                crate::shell::Message::ToggleTheme,
-            ),
-            dispatch_btn,
-        ])
-        .spacing(10.0)
-        .line_spacing(4.0);
-
-        iced::widget::container(bar)
-            .padding([5, 12])
-            .width(iced::Length::Fill)
-            .style(crate::theme::framed_panel_style(p))
-            .into()
+        }
     }
 }
 
-fn ribbon_metric<'a>(
+fn metric_pill<'a>(
     p: crate::theme::KilnPalette,
     label: &'static str,
     value: String,
@@ -135,16 +148,16 @@ fn ribbon_metric<'a>(
             .wrapping(iced::widget::text::Wrapping::None),
         iced::widget::text(value)
             .font(crate::views::FONT_MONO_BOLD)
-            .size(11)
+            .size(10)
             .color(color)
             .wrapping(iced::widget::text::Wrapping::None),
     ]
-    .spacing(4)
+    .spacing(3)
     .align_y(iced::Alignment::Center)
     .into()
 }
 
-fn small_btn<'a>(
+fn compact_btn<'a>(
     p: crate::theme::KilnPalette,
     label: &'static str,
     msg: crate::shell::Message,
@@ -156,7 +169,7 @@ fn small_btn<'a>(
             .wrapping(iced::widget::text::Wrapping::None),
     )
     .style(crate::theme::secondary_button_style(p))
-    .padding([4, 8])
+    .padding([3, 7])
     .on_press(msg)
     .into()
 }

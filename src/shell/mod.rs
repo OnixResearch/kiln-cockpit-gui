@@ -4,7 +4,7 @@
 mod actions;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod checks;
-mod entry;
+pub(crate) mod entry;
 mod events;
 mod guards;
 mod init;

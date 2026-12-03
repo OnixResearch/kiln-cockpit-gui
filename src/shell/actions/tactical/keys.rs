@@ -137,9 +137,11 @@ impl crate::shell::CockpitApp {
             self.hud.help_open = false;
             return true;
         }
-        if self.tab == crate::core::CockpitTab::Factory && self.hud.factory_selected.is_some() {
-            self.hud.factory_selected = None;
-            self.hud.factory_static_cache.clear();
+        if self.tab == crate::core::CockpitTab::Factory
+            && self.pending.is_none()
+            && !self.filter.is_empty()
+        {
+            self.filter.clear();
             return true;
         }
         false
@@ -149,11 +151,6 @@ impl crate::shell::CockpitApp {
         &mut self,
         key: &iced::keyboard::Key,
     ) -> Option<iced::Task<crate::shell::Message>> {
-        if self.tab == crate::core::CockpitTab::Factory
-            && matches!(key, iced::keyboard::Key::Named(iced::keyboard::key::Named::Space))
-        {
-            return Some(self.on_ui(crate::shell::UiMsg::FactoryToggleAnim));
-        }
         let iced::keyboard::Key::Character(ch) = key else {
             return None;
         };
@@ -168,16 +165,6 @@ impl crate::shell::CockpitApp {
         {
             return Some(self.select_tab(target));
         }
-        if self.tab != crate::core::CockpitTab::Factory {
-            return None;
-        }
-        match s {
-            "w" | "W" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: 0.0, dy: 64.0 })),
-            "s" | "S" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: 0.0, dy: -64.0 })),
-            "a" | "A" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: 64.0, dy: 0.0 })),
-            "d" | "D" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: -64.0, dy: 0.0 })),
-            "f" | "F" | "0" => Some(self.on_ui(crate::shell::UiMsg::FactoryFit)),
-            _ => None,
-        }
+        None
     }
 }

@@ -201,9 +201,7 @@ impl crate::shell::CockpitApp {
                     .map(|_| crate::shell::Message::SlurmLiveTick),
             );
         }
-        if self.gauges.is_animating()
-            || (self.tab == crate::core::CockpitTab::Factory && self.hud.factory_animating())
-        {
+        if self.gauges.is_animating() {
             subs.push(iced::window::frames().map(crate::shell::Message::Frame));
         }
         iced::Subscription::batch(subs)

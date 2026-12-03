@@ -1,0 +1,288 @@
+//! Center column of the Tactical Command Deck: Live Agents/Panes + Open Claims & Live Feed.
+
+struct PaneDisplay<'a> {
+    pane: &'a crate::core::PaneRow,
+    meta: Option<&'a crate::core::HerdrPaneMeta>,
+    label: String,
+    sub: String,
+    is_selected: bool,
+}
+
+impl crate::shell::CockpitApp {
+    pub(super) fn render_panes_pane(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let right = super::nav_link_btn(p, "ALL PANES ->", crate::core::CockpitTab::Panes);
+        let header = super::pane_header(
+            p,
+            "LIVE AGENTS & PANES",
+            format!("{}", self.snapshot.panes.len()),
+            right,
+        );
+
+        let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
+        let mut shown = 0usize;
+        for pane in &self.snapshot.panes {
+            if shown >= crate::core::factory::DECK_PANE_LIMIT {
+                break;
+            }
+            let meta = self
+                .snapshot
+                .pane_meta
+                .get(&crate::core::pane_meta_key(&pane.machine, &pane.pane_id));
+            let label = pane_primary_label(pane, meta);
+            let sub = crate::core::format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
+            if !self.filter.trim().is_empty()
+                && !crate::core::matches_filter(&self.filter, &pane.machine)
+                && !crate::core::matches_filter(&self.filter, &label)
+                && !crate::core::matches_filter(&self.filter, &sub)
+            {
+                continue;
+            }
+            if shown > 0 {
+                list = list.push(
+                    iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+                );
+            }
+            shown += 1;
+            let is_selected = matches!(
+                &self.hud.deck_focus,
+                Some(crate::core::factory::DeckFocus::Pane { machine, pane_id })
+                    if machine == &pane.machine && pane_id == &pane.pane_id
+            );
+            list = list.push(render_pane_row(p, &PaneDisplay { pane, meta, label, sub, is_selected }));
+        }
+
+        if shown == 0 {
+            list = list.push(super::empty_label(p, "No active agent panes match the filter."));
+        }
+        super::pane_shell(p, header, list.into())
+    }
+
+    pub(super) fn render_claims_feed_pane(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let now_ms = crate::client::unix_now_ms();
+        let right = super::nav_link_btn(p, "ALL CLAIMS ->", crate::core::CockpitTab::Claims);
+        let header = super::pane_header(
+            p,
+            "OPEN CLAIMS & LIVE FEED",
+            format!("{}", self.snapshot.claims.len()),
+            right,
+        );
+
+        let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
+        let mut shown = 0usize;
+        for claim in &self.snapshot.claims {
+            if shown >= crate::core::factory::DECK_CLAIM_LIMIT {
+                break;
+            }
+            if !self.filter.trim().is_empty()
+                && !crate::core::matches_filter(&self.filter, &claim.scope)
+                && !crate::core::matches_filter(&self.filter, &claim.holder)
+                && !crate::core::matches_filter(&self.filter, &claim.purpose)
+            {
+                continue;
+            }
+            if shown > 0 {
+                list = list.push(
+                    iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+                );
+            }
+            shown += 1;
+            let meta = self.snapshot.claim_meta.get(&claim.identity);
+            let is_selected = matches!(
+                &self.hud.deck_focus,
+                Some(crate::core::factory::DeckFocus::Claim(id)) if id == &claim.identity
+            );
+            list = list.push(render_claim_row(p, claim, meta, now_ms, is_selected));
+        }
+
+        let feed = crate::core::factory::build_event_feed(&self.snapshot, &self.hud.audit);
+        if !feed.is_empty() {
+            list = list
+                .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
+                .push(
+                    iced::widget::container(
+                        iced::widget::text("LIVE EVENT & AUDIT FEED")
+                            .font(crate::views::FONT_MONO_BOLD)
+                            .size(9)
+                            .color(p.muted_foreground),
+                    )
+                    .padding([4, 10])
+                    .width(iced::Length::Fill)
+                    .style(crate::theme::table_head_style(p)),
+                );
+            for ev in feed {
+                list = list.push(render_event_row(p, ev));
+            }
+        }
+        super::pane_shell(p, header, list.into())
+    }
+}
+
+fn pane_primary_label(
+    pane: &crate::core::PaneRow,
+    meta: Option<&crate::core::HerdrPaneMeta>,
+) -> String {
+    meta.and_then(|m| m.pane_label.as_deref().or(m.name.as_deref()).or(m.agent.as_deref()))
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| pane.pane_id.clone(), str::to_owned)
+}
+
+fn render_pane_row<'a>(
+    p: crate::theme::KilnPalette,
+    disp: &PaneDisplay<'a>,
+) -> iced::Element<'a, crate::shell::Message> {
+    let status_txt = disp
+        .meta
+        .and_then(|m| m.agent_status.as_deref())
+        .unwrap_or("LIVE")
+        .to_uppercase();
+    let status_tone = if status_txt.contains("WAIT") || status_txt.contains("ERR") {
+        crate::theme::SignalTone::Warning
+    } else if status_txt.contains("RUN") || status_txt.contains("WORK") || status_txt.contains("BUSY") {
+        crate::theme::SignalTone::Info
+    } else {
+        crate::theme::SignalTone::Success
+    };
+
+    let select_body = iced::widget::column![
+        crate::views::wrap_row(vec![
+            crate::views::signal_badge(p, crate::theme::SignalTone::Info, disp.pane.machine.clone()),
+            crate::views::signal_badge(p, status_tone, status_txt),
+            iced::widget::text(crate::core::abbreviate_id(&disp.label, 28))
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(10)
+                .color(if disp.is_selected { crate::theme::BRAND_RED } else { p.foreground })
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into(),
+        ])
+        .spacing(5.0)
+        .line_spacing(3.0),
+        iced::widget::text(crate::core::abbreviate_id(&disp.sub, 56))
+            .font(crate::views::FONT_MONO)
+            .size(9)
+            .color(p.muted_foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(2)
+    .width(iced::Length::Fill);
+
+    let select_btn = iced::widget::button(select_body)
+        .padding([5, 8])
+        .width(iced::Length::Fill)
+        .style(super::row_btn_style(p, disp.is_selected))
+        .on_press(crate::shell::Message::Ui(
+            crate::shell::UiMsg::DeckSelect(crate::core::factory::DeckFocus::Pane {
+                machine: disp.pane.machine.clone(),
+                pane_id: disp.pane.pane_id.clone(),
+            }),
+        ));
+
+    let attach_btn = iced::widget::button(
+        iced::widget::text("ATTACH")
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(9)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([4, 7])
+    .style(crate::theme::secondary_button_style(p))
+    .on_press(crate::shell::Message::OpenRioPane(
+        disp.pane.machine.clone(),
+        disp.pane.pane_id.clone(),
+    ));
+
+    iced::widget::container(
+        iced::widget::row![select_btn, attach_btn]
+            .spacing(4)
+            .align_y(iced::Alignment::Center)
+            .width(iced::Length::Fill),
+    )
+    .padding([0, 6])
+    .width(iced::Length::Fill)
+    .into()
+}
+
+fn render_claim_row<'a>(
+    p: crate::theme::KilnPalette,
+    claim: &'a crate::core::ClaimRow,
+    meta: Option<&crate::core::ClaimItemMeta>,
+    now_ms: u64,
+    is_selected: bool,
+) -> iced::Element<'a, crate::shell::Message> {
+    let ttl_badge = meta
+        .and_then(|m| m.expires_ms)
+        .or(claim.expires_ms)
+        .map(|exp| crate::core::classify_claim_ttl_badge(exp, now_ms));
+
+    let mut chips: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(2);
+    if let Some(ttl) = ttl_badge {
+        chips.push(crate::views::signal_badge(p, ttl.tone, ttl.label));
+    }
+    chips.push(
+        iced::widget::text(crate::core::abbreviate_id(&claim.scope, 42))
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(10)
+            .color(if is_selected { crate::theme::BRAND_RED } else { p.foreground })
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+    );
+
+    let holder_short = crate::core::abbreviate_id(&claim.holder, 34);
+    let content = iced::widget::column![
+        crate::views::wrap_row(chips).spacing(5.0).line_spacing(3.0),
+        iced::widget::text(format!("{holder_short} · #{}", claim.fence))
+            .font(crate::views::FONT_MONO)
+            .size(9)
+            .color(p.muted_foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(2)
+    .width(iced::Length::Fill);
+
+    iced::widget::button(content)
+        .padding([5, 10])
+        .width(iced::Length::Fill)
+        .style(super::row_btn_style(p, is_selected))
+        .on_press(crate::shell::Message::Ui(
+            crate::shell::UiMsg::DeckSelect(crate::core::factory::DeckFocus::Claim(
+                claim.identity.clone(),
+            )),
+        ))
+        .into()
+}
+
+fn render_event_row<'a>(
+    p: crate::theme::KilnPalette,
+    ev: crate::core::factory::EventFeedRow,
+) -> iced::Element<'a, crate::shell::Message> {
+    let color = match ev.tone {
+        crate::core::factory::EventTone::Ok => p.success,
+        crate::core::factory::EventTone::Info => p.info,
+        crate::core::factory::EventTone::Warning => p.warning,
+        crate::core::factory::EventTone::Danger => p.danger,
+    };
+    iced::widget::container(
+        iced::widget::row![
+            iced::widget::text(ev.tag)
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(9)
+                .color(color)
+                .wrapping(iced::widget::text::Wrapping::None),
+            iced::widget::text(ev.summary)
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(iced::Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([3, 10])
+    .width(iced::Length::Fill)
+    .into()
+}

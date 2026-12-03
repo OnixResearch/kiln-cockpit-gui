@@ -6,7 +6,6 @@
     <meta name="color-scheme" content="light dark" />
     <title>Kiln — Steering Cockpit</title>
     <link rel="modulepreload" href="./kiln_cockpit_gui.js" />
-    <link rel="preload" href="./kiln_cockpit_gui_bg.wasm" as="fetch" type="application/wasm" crossorigin />
     <style>
       :root {
         --paper: #f7f5f0;
@@ -282,6 +281,7 @@
       // requestAdapter() returns null (e.g., Linux Chromium without Vulkan WebGPU).
       // Probe once before WASM boot so browsers without a WebGPU adapter cleanly
       // use GPU WebGL2 instead of failing adapter creation.
+      const wasmFetch = fetch("./kiln_cockpit_gui_bg.wasm", { credentials: "same-origin" });
       const bootCockpit = async () => {
         if (typeof navigator !== "undefined" && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
           const adapter = await navigator.gpu.requestAdapter().catch(() => null);
@@ -291,8 +291,8 @@
             } catch (_) {}
           }
         }
-        const mod = await import("./kiln_cockpit_gui.js");
-        await mod.default();
+        const [mod, wasmResp] = await Promise.all([import("./kiln_cockpit_gui.js"), wasmFetch]);
+        await mod.default(wasmResp);
         hideOverlay();
       };
 

@@ -1,0 +1,266 @@
+//! Compact horizontal live Host & Slurm Telemetry Strip with 60s CPU/RAM sparklines.
+
+impl crate::shell::CockpitApp {
+    pub(super) fn render_host_strip(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let now_ms = crate::client::unix_now_ms();
+        let auth = self.caller_auth_context();
+        let mut cards: Vec<iced::Element<'_, crate::shell::Message>> =
+            Vec::with_capacity(self.snapshot.machines.len() + 1);
+
+        for machine in &self.snapshot.machines {
+            cards.push(self.render_host_tile(p, machine, &auth, now_ms));
+        }
+        if let Some(slurm) = &self.snapshot.slurm_status {
+            cards.push(render_slurm_tile(p, slurm));
+        }
+        if cards.is_empty() {
+            cards.push(
+                iced::widget::text("No enrolled hosts yet.")
+                    .font(crate::views::FONT_MONO)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .into(),
+            );
+        }
+
+        iced::widget::container(
+            crate::views::wrap_row(cards).spacing(6.0).line_spacing(4.0),
+        )
+        .padding([5, 8])
+        .width(iced::Length::Fill)
+        .style(crate::theme::table_head_style(p))
+        .into()
+    }
+
+    fn render_host_tile<'a>(
+        &'a self,
+        p: crate::theme::KilnPalette,
+        machine: &'a crate::core::MachineRow,
+        auth: &crate::core::CallerAuthContext<'_>,
+        now_ms: u64,
+    ) -> iced::Element<'a, crate::shell::Message> {
+        let is_selected = matches!(
+            &self.hud.deck_focus,
+            Some(crate::core::factory::DeckFocus::Machine(name)) if name == &machine.name
+        );
+        let panes_on_host = self
+            .snapshot
+            .panes
+            .iter()
+            .filter(|pane| pane.machine.eq_ignore_ascii_case(&machine.name))
+            .count();
+        let dot_color = host_status_color(p, machine);
+        let drift_label = format_drift_badge(machine, &self.hud.telemetry, now_ms);
+        let cpu_pts = self.hud.telemetry.cpu_series(&machine.name);
+        let mem_pts = self.hud.telemetry.mem_series(&machine.name);
+        let cpu_val = machine.cpu_pct.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
+        let mem_val = machine.mem_pct.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
+        let cpu_f = u16::try_from(machine.cpu_pct.unwrap_or(0).min(100)).map_or(0.0, f32::from);
+        let mem_f = u16::try_from(machine.mem_pct.unwrap_or(0).min(100)).map_or(0.0, f32::from);
+        let is_mem_hot = machine.mem_pct.unwrap_or(0) >= 85;
+        let is_paused = machine.pause_reason.is_some();
+        let unavail: std::collections::BTreeSet<String> = self
+            .snapshot
+            .machines
+            .iter()
+            .filter(|m| !m.health.eq_ignore_ascii_case("available"))
+            .map(|m| m.name.clone())
+            .collect();
+
+        let pause_msg = if is_paused {
+            let is_deg = crate::core::machine_is_degraded(machine);
+            crate::core::prove_machine_resume(auth, &machine.name, is_deg)
+                .ok()
+                .map(|witness| {
+                    crate::shell::Message::RequestMutation(
+                        crate::core::PendingMutation::ResumeMachine { witness },
+                    )
+                })
+        } else {
+            crate::core::prove_machine_pause(auth, &machine.name, &[], &unavail)
+                .ok()
+                .map(|witness| {
+                    crate::shell::Message::RequestMutation(
+                        crate::core::PendingMutation::PauseMachine {
+                            witness,
+                            reason: "command deck pause".to_owned(),
+                        },
+                    )
+                })
+        };
+
+        let header = iced::widget::row![
+            crate::theme::status_dot(dot_color, 7.0),
+            iced::widget::button(
+                iced::widget::text(&machine.name)
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(11)
+                    .color(if is_selected { crate::theme::BRAND_RED } else { p.foreground })
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .padding([0, 2])
+            .style(crate::theme::ghost_button_style(p))
+            .on_press(crate::shell::Message::Ui(
+                crate::shell::UiMsg::DeckSelect(crate::core::factory::DeckFocus::Machine(
+                    machine.name.clone(),
+                )),
+            )),
+            iced::widget::text(format!(
+                "{}/{} SLOTS · {}P",
+                machine.free_slots, machine.cap_slots, panes_on_host
+            ))
+            .font(crate::views::FONT_MONO)
+            .size(9)
+            .color(p.muted_foreground)
+            .wrapping(iced::widget::text::Wrapping::None),
+            iced::widget::text(drift_label)
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(9)
+                .color(if machine.drift_state.as_deref() == Some("drifted") {
+                    p.warning
+                } else {
+                    p.success
+                })
+                .wrapping(iced::widget::text::Wrapping::None),
+            iced::widget::button(
+                iced::widget::text(if is_paused { "RES" } else { "PAUSE" })
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(9)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .style(move |t: &iced::Theme, s: iced::widget::button::Status| {
+                if is_paused {
+                    crate::theme::primary_button_style(p)(t, s)
+                } else {
+                    crate::theme::danger_button_style(p)(t, s)
+                }
+            })
+            .padding([4, 7])
+            .on_press_maybe(pause_msg),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+
+        let sparks = iced::widget::row![
+            iced::widget::text("CPU")
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::None),
+            crate::views::chrome::render_sparkline(p, cpu_pts, cpu_f, 44.0, 14.0),
+            iced::widget::text(cpu_val)
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(9)
+                .color(p.foreground)
+                .wrapping(iced::widget::text::Wrapping::None),
+            iced::widget::text("RAM")
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::None),
+            crate::views::chrome::render_sparkline(p, mem_pts, mem_f, 44.0, 14.0),
+            iced::widget::text(mem_val)
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(9)
+                .color(if is_mem_hot { p.danger } else { p.foreground })
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
+
+        iced::widget::container(iced::widget::column![header, sparks].spacing(3))
+            .padding([4, 8])
+            .style(move |_t: &iced::Theme| iced::widget::container::Style {
+                text_color: Some(p.foreground),
+                background: Some(iced::Background::Color(p.secondary)),
+                border: crate::theme::square_border(
+                    if is_selected { crate::theme::BRAND_RED } else { p.frame },
+                    if is_selected { 1.5 } else { 1.0 },
+                ),
+                shadow: crate::theme::no_shadow(),
+            })
+            .into()
+    }
+}
+
+fn render_slurm_tile<'a>(
+    p: crate::theme::KilnPalette,
+    slurm: &'a kiln_fleet_core::wire_types::SlurmClusterStatusDto,
+) -> iced::Element<'a, crate::shell::Message> {
+    let total_nodes: u32 = slurm.partitions.iter().map(|pt| pt.nodes_total).sum();
+    let idle_nodes: u32 = slurm.partitions.iter().map(|pt| pt.nodes_idle).sum();
+    let total_cpus: u32 = slurm.partitions.iter().map(|pt| pt.cpus_total).sum();
+    let idle_cpus: u32 = slurm.partitions.iter().map(|pt| pt.cpus_idle).sum();
+
+    iced::widget::container(
+        iced::widget::column![
+            iced::widget::row![
+                crate::theme::status_dot(p.info, 7.0),
+                iced::widget::text("SLURM")
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.foreground)
+                    .wrapping(iced::widget::text::Wrapping::None),
+                iced::widget::text(format!("{} JOBS", slurm.jobs.len()))
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(9)
+                    .color(p.info)
+                    .wrapping(iced::widget::text::Wrapping::None),
+                iced::widget::button(
+                    iced::widget::text("OPEN")
+                        .font(crate::views::FONT_MONO_BOLD)
+                        .size(9)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .style(crate::theme::secondary_button_style(p))
+                .padding([4, 7])
+                .on_press(crate::shell::Message::SelectTab(
+                    crate::core::CockpitTab::Machines,
+                )),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
+            iced::widget::text(format!(
+                "NODES {idle_nodes}/{total_nodes} · CPUS {idle_cpus}/{total_cpus}"
+            ))
+            .font(crate::views::FONT_MONO)
+            .size(9)
+            .color(p.muted_foreground)
+            .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(4),
+    )
+    .padding([4, 8])
+    .style(crate::theme::framed_panel_style(p))
+    .into()
+}
+
+fn host_status_color(p: crate::theme::KilnPalette, m: &crate::core::MachineRow) -> iced::Color {
+    if m.pause_reason.is_some() || m.draining {
+        p.warning
+    } else if m.overloaded || !m.health.eq_ignore_ascii_case("available") {
+        p.danger
+    } else {
+        p.success
+    }
+}
+
+fn format_drift_badge(
+    m: &crate::core::MachineRow,
+    telemetry: &crate::core::upgrade::TelemetryHistory,
+    now_ms: u64,
+) -> String {
+    if m.drift_state
+        .as_deref()
+        .is_some_and(|d| d.eq_ignore_ascii_case("drifted"))
+    {
+        return match telemetry.drift_age_label(&m.name, now_ms) {
+            Some(age) => format!("DRIFT {age}"),
+            None => "DRIFT".to_owned(),
+        };
+    }
+    "SYNC".to_owned()
+}
