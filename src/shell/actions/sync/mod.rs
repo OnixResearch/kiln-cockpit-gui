@@ -4,4 +4,5 @@ mod apply;
 mod forecast;
 mod nav;
 mod poll;
+mod stream;
 mod target;

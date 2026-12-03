@@ -26,13 +26,13 @@ pub use chrome::{
 pub use fields::{editor_style, input_style, scrollable_style, sidebar_scrollable_style};
 pub use kiln_ui_core::identity::SignalTone;
 pub use surfaces::{
-    canvas_style, confirm_banner_style, connection_pill_style, error_banner_style,
-    framed_panel_style, notice_banner_style, sidebar_style, signal_badge_style, table_head_style,
-    terminal_panel_style,
+    canvas_style, confirm_banner_style, connection_pill_style, container_style,
+    error_banner_style, framed_panel_style, notice_banner_style, sidebar_style,
+    signal_badge_style, table_head_style, terminal_panel_style,
 };
 pub use tokens::{
     BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED,
-    aligned_canvas_text, canvas_text, hex, hex_alpha, solid_stroke,
+    aligned_canvas_text, canvas_text, hex, hex_alpha, no_shadow, solid_stroke, square_border,
 };
 pub use triggers::{
     action_button_style, danger_button_style, ghost_button_style, primary_button_style,

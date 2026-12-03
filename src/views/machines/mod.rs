@@ -13,49 +13,8 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
-        let mut rows = iced::widget::column![
-            crate::views::panel_header(
-                p,
-                "ENROLLED MACHINES & LIVE RESOURCE PRESSURE",
-                "60 FPS DEMAND-DRIVEN TELEMETRY",
-            ),
-            iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-        ];
-
-        let auth = self.caller_auth_context();
-        let unavailable_hosts = crate::core::unavailable_machine_names(&self.snapshot.machines);
-        let mut count = 0usize;
-        for machine in &self.snapshot.machines {
-            if !crate::core::machine_matches_filter(machine, &self.filter) {
-                continue;
-            }
-            if count > 0 {
-                rows = rows.push(
-                    iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-                );
-            }
-            count += 1;
-            rows = rows.push(self.view_machine_card(p, machine, &auth, &unavailable_hosts));
-        }
-
-        if count == 0 {
-            rows = rows.push(
-                iced::widget::container(
-                    iced::widget::text("No matching hosts.")
-                        .font(crate::views::FONT_MONO)
-                        .size(12)
-                        .color(p.muted_foreground),
-                )
-                .padding(16),
-            );
-        }
-
-        let machines_panel = iced::widget::container(rows)
-            .width(iced::Length::Fill)
-            .style(crate::theme::framed_panel_style(p));
-
         iced::widget::column![
-            machines_panel,
+            self.view_machine_ledger_panel(p),
             self.view_live_sdlc_panel(p),
             self.view_slurm_cluster_panel(p),
             self.view_workload_identity_panel(p),
@@ -65,4 +24,71 @@ impl crate::shell::CockpitApp {
         .spacing(12)
         .into()
     }
+
+    /// Dense single-row-per-host ledger with inline expandable detail drawers.
+    fn view_machine_ledger_panel(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let auth = self.caller_auth_context();
+        let unavailable_hosts = crate::core::unavailable_machine_names(&self.snapshot.machines);
+        let now_ms = crate::client::unix_now_ms();
+        let visible: Vec<&crate::core::MachineRow> = self
+            .snapshot
+            .machines
+            .iter()
+            .filter(|machine| crate::core::machine_matches_filter(machine, &self.filter))
+            .collect();
+
+        let mut rows = iced::widget::column![
+            crate::views::panel_header(
+                p,
+                "ENROLLED MACHINES · LEDGER",
+                format!("{} HOSTS · 60S TELEMETRY", visible.len()),
+            ),
+            iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+        ];
+
+        rows = if visible.is_empty() {
+            rows.push(ledger_empty_notice(p))
+        } else {
+            rows.push(Self::view_ledger_columns(p)).push(
+                iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+            )
+        };
+
+        for (index, machine) in visible.into_iter().enumerate() {
+            if index > 0 {
+                rows = rows.push(
+                    iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+                );
+            }
+            rows = rows.push(self.view_ledger_entry(
+                p,
+                machine,
+                &auth,
+                &unavailable_hosts,
+                now_ms,
+            ));
+        }
+
+        iced::widget::container(rows)
+            .width(iced::Length::Fill)
+            .style(crate::theme::framed_panel_style(p))
+            .into()
+    }
+}
+
+/// Muted placeholder shown when the filter hides every enrolled host.
+fn ledger_empty_notice<'a>(
+    p: crate::theme::KilnPalette,
+) -> iced::Element<'a, crate::shell::Message> {
+    iced::widget::container(
+        iced::widget::text("NO MATCHING HOSTS")
+            .font(crate::views::FONT_MONO)
+            .size(11)
+            .color(p.muted_foreground),
+    )
+    .padding(16)
+    .into()
 }

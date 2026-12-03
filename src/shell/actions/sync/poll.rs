@@ -8,14 +8,7 @@ impl crate::shell::CockpitApp {
         if let Some(fetch_task) = self.next_tick_snapshot_task(ep_gen) {
             tasks.push(fetch_task);
         }
-        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") && !self.sse_listening {
-            self.sse_listening = true;
-            let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::async_task(
-                async move { crate::client::wait_next_sse_event(&sse_url).await },
-                move |res| crate::shell::Message::SseEventArrived(ep_gen, res),
-            ));
-        }
+        tasks.extend(self.arm_event_stream(ep_gen));
         tasks.extend(self.collect_tick_presence_tasks(ep_gen));
         iced::Task::batch(tasks)
     }
@@ -131,14 +124,7 @@ impl crate::shell::CockpitApp {
                 move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
             ));
         }
-        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") && !self.sse_listening {
-            self.sse_listening = true;
-            let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::async_task(
-                async move { crate::client::wait_next_sse_event(&sse_url).await },
-                move |res| crate::shell::Message::SseEventArrived(ep_gen, res),
-            ));
-        }
+        tasks.extend(self.arm_event_stream(ep_gen));
         iced::Task::batch(tasks)
     }
 
@@ -247,6 +233,7 @@ impl crate::shell::CockpitApp {
             return self.on_sse_event_ok(ep_gen);
         };
         self.sse_live = false;
+        self.note_stream_failure();
         if err.contains("TLS certificate") && self.snapshot.error.is_none() {
             self.notice = Some(err);
         }
@@ -278,14 +265,7 @@ impl crate::shell::CockpitApp {
                 ));
             }
         }
-        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") {
-            self.sse_listening = true;
-            let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::async_task(
-                async move { crate::client::wait_next_sse_event(&sse_url).await },
-                move |ev| crate::shell::Message::SseEventArrived(ep_gen, ev),
-            ));
-        }
+        tasks.extend(self.arm_event_stream(ep_gen));
         iced::Task::batch(tasks)
     }
 }

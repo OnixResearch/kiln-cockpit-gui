@@ -196,6 +196,11 @@ impl super::beacon::PendingMutation {
                 label,
                 witness.as_inner().connection_id
             ),
+            Self::AnswerDecision { witness } => format!(
+                "ANSWER decision {} with \"{}\"?",
+                crate::core::abbreviate_id(witness.decision_id(), 12),
+                witness.answer_text().chars().take(64).collect::<String>(),
+            ),
             _ => String::new(),
         }
     }

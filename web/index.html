@@ -3,8 +3,22 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>Kiln — Steering Cockpit</title>
+    <link rel="modulepreload" href="./kiln_cockpit_gui.js" />
+    <link rel="preload" href="./kiln_cockpit_gui_bg.wasm" as="fetch" type="application/wasm" crossorigin />
     <style>
+      :root {
+        --paper: #f7f5f0;
+        --ink: #1c1c1a;
+        --muted: #8a877f;
+        --line: #dcd8ce;
+        --rail: #000000;
+        --rail-ink: #e8e6e1;
+        --rail-muted: #5a5a5a;
+        --red: #fc3d21;
+      }
+
       html,
       body {
         margin: 0;
@@ -12,32 +26,9 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #f7f5f0;
-        color: #1c1c1a;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      }
-
-      #cockpit-loading {
-        position: fixed;
-        inset: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 10px;
-        background: #f7f5f0;
-        z-index: 10;
-        font-size: 13px;
-        letter-spacing: 0.04em;
-      }
-
-      #cockpit-loading a {
-        color: #1c1c1a;
-        text-decoration: underline;
-      }
-
-      #cockpit-loading[hidden] {
-        display: none;
+        background: var(--paper);
+        color: var(--ink);
+        font-family: "Liberation Sans", Helvetica, Arial, sans-serif;
       }
 
       canvas {
@@ -45,34 +36,250 @@
         width: 100vw;
         height: 100vh;
       }
+
+      #cockpit-loading {
+        position: fixed;
+        inset: 0;
+        z-index: 10;
+        display: grid;
+        grid-template-columns: 240px 1fr;
+        background: var(--paper);
+      }
+
+      #cockpit-loading[hidden] {
+        display: none;
+      }
+
+      .rail {
+        background: var(--rail);
+        color: var(--rail-ink);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 18px 14px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 18px;
+        font: 700 13px/1 ui-monospace, "Liberation Mono", Menlo, Consolas, monospace;
+        letter-spacing: 0.14em;
+      }
+
+      .brand-mark {
+        width: 18px;
+        height: 18px;
+        background: var(--red);
+        border-radius: 9px 9px 2px 2px;
+      }
+
+      .nav {
+        height: 10px;
+        border-radius: 2px;
+        background: #1d1d1d;
+      }
+
+      .nav.active {
+        box-shadow: -14px 0 0 -11px var(--red);
+        background: #2a2a2a;
+      }
+
+      .main {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 18px 28px 12px;
+        border-bottom: 3px solid var(--red);
+      }
+
+      .kicker {
+        font: 700 11px/1.2 ui-monospace, "Liberation Mono", Menlo, Consolas, monospace;
+        letter-spacing: 0.16em;
+        white-space: nowrap;
+        color: var(--muted);
+      }
+
+      h1 {
+        margin: 4px 0 0;
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+
+      #cockpit-status {
+        font: 12px/1.4 ui-monospace, "Liberation Mono", Menlo, Consolas, monospace;
+        color: var(--muted);
+        text-align: right;
+      }
+
+      .body {
+        flex: 1;
+        overflow: hidden;
+        padding: 24px 28px;
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+        align-content: start;
+        gap: 14px;
+      }
+
+      .card {
+        height: 92px;
+        border: 1px solid var(--line);
+        border-radius: 3px;
+        background: linear-gradient(90deg, transparent 0, rgba(0, 0, 0, 0.04) 50%, transparent 100%) 0 0 / 200% 100%;
+        animation: sweep 1.4s linear infinite;
+      }
+
+      #cockpit-preview {
+        grid-column: 1 / -1;
+        margin: 6px 0 0;
+        max-height: 50vh;
+        overflow: hidden;
+        font: 12px/1.45 ui-monospace, "Liberation Mono", Menlo, Consolas, monospace;
+        white-space: pre-wrap;
+        color: var(--ink);
+      }
+
+      #cockpit-preview:empty {
+        display: none;
+      }
+
+      .fallback {
+        grid-column: 1 / -1;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .fallback a {
+        color: var(--ink);
+      }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+      }
+
+      @keyframes sweep {
+        to {
+          background-position: -200% 0;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .card {
+          animation: none;
+        }
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --paper: #0b0b0b;
+          --ink: #e8e6e1;
+          --muted: #8d8b86;
+          --line: #262626;
+        }
+      }
+
+      @media (max-width: 720px) {
+        #cockpit-loading {
+          grid-template-columns: 1fr;
+        }
+
+        .rail {
+          display: none;
+        }
+      }
     </style>
   </head>
   <body>
-    <div id="cockpit-loading" role="status" aria-live="polite">
-      <div>KILN FACTORY // STEERING COCKPIT</div>
-      <div id="cockpit-status">Loading WebAssembly console…</div>
-      <div><a href="/cockpit/ssr">Open zero-JS SSR fallback</a></div>
+    <div id="cockpit-a11y" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;"></div>
+    <div id="cockpit-loading" aria-busy="true">
+      <nav class="rail" aria-hidden="true">
+        <div class="brand"><span class="brand-mark"></span>KILN</div>
+        <div class="nav active"></div>
+        <div class="nav"></div>
+        <div class="nav"></div>
+        <div class="nav"></div>
+        <div class="nav"></div>
+        <div class="nav"></div>
+        <div class="nav"></div>
+        <div class="nav"></div>
+      </nav>
+      <main class="main">
+        <header>
+          <div>
+            <div class="kicker">KILN FACTORY // STEERING COCKPIT</div>
+            <h1>Mission Control</h1>
+          </div>
+          <div id="cockpit-status">Loading WebAssembly console…</div>
+        </header>
+        <section class="body">
+          <div class="card" aria-hidden="true"></div>
+          <div class="card" aria-hidden="true"></div>
+          <div class="card" aria-hidden="true"></div>
+          <div class="card" aria-hidden="true"></div>
+          <pre id="cockpit-preview" aria-label="Server-rendered fleet preview"></pre>
+          <div class="fallback"><a href="/cockpit/ssr">Open zero-JS SSR fallback</a></div>
+        </section>
+      </main>
     </div>
     <script type="module">
-      import init from "./kiln_cockpit_gui.js";
-
       const overlay = document.getElementById("cockpit-loading");
       const statusEl = document.getElementById("cockpit-status");
+      const previewEl = document.getElementById("cockpit-preview");
+      const liveRegion = document.getElementById("cockpit-a11y");
+      const MAX_PREVIEW_CHARS = 4000;
+      let booted = false;
+
       const hideOverlay = () => {
+        booted = true;
         if (overlay) {
           overlay.hidden = true;
+          overlay.removeAttribute("aria-busy");
         }
       };
+
+      // Non-blocking SSR preview; rendered as plain text only and dropped silently on failure.
+      const previewAbort = new AbortController();
+      fetch("/cockpit/ssr", { credentials: "same-origin", signal: previewAbort.signal })
+        .then((resp) => (resp.ok ? resp.text() : ""))
+        .then((html) => {
+          if (booted || !html || !previewEl) {
+            return;
+          }
+          const doc = new DOMParser().parseFromString(html, "text/html");
+          doc.querySelectorAll("script, style, noscript").forEach((node) => node.remove());
+          const text = (doc.body ? doc.body.innerText || doc.body.textContent || "" : "")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
+          previewEl.textContent = text.slice(0, MAX_PREVIEW_CHARS);
+        })
+        .catch(() => {});
 
       const observer = new MutationObserver(() => {
         if (document.querySelector("canvas")) {
           hideOverlay();
+          previewAbort.abort();
           observer.disconnect();
         }
       });
       observer.observe(document.body, { childList: true, subtree: true });
 
-      init()
+      import("./kiln_cockpit_gui.js")
+        .then((mod) => mod.default())
         .then(() => {
           hideOverlay();
         })
@@ -84,6 +291,9 @@
           }
           if (statusEl) {
             statusEl.textContent = `WebAssembly init failed: ${msg}`;
+          }
+          if (liveRegion) {
+            liveRegion.textContent = "Cockpit failed to load. The zero-JS fallback link remains available.";
           }
           console.error("kiln-cockpit-gui wasm boot failed:", err);
         });

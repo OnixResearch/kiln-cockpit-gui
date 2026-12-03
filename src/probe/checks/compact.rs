@@ -45,7 +45,7 @@ fn configure_tab_forms(
     tab: crate::core::CockpitTab,
 ) -> Result<(), String> {
     match tab {
-        crate::core::CockpitTab::Machines => {}
+        crate::core::CockpitTab::Machines | crate::core::CockpitTab::Inbox => {}
         crate::core::CockpitTab::Claims => {
             app.claim_renew_session_input = "01a22d92-ae72-70c8-ad91-28a001425d56".to_owned();
         }

@@ -7,12 +7,13 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
+        let subtitle = if self.hud.debug_hud {
+            "POST /V1/CONFIG/RELOAD · /V1/COMPUTE/SCALE/{PLAN,APPLY}"
+        } else {
+            "LIVE POLICY · AUTOSCALE"
+        };
         let panel = iced::widget::column![
-            crate::views::panel_header(
-                p,
-                "LIVE SDLC CONTROL & COMPUTE AUTOSCALING",
-                "POST /V1/CONFIG/RELOAD · /V1/COMPUTE/SCALE/{PLAN,APPLY}",
-            ),
+            crate::views::panel_header(p, "LIVE SDLC CONTROL & COMPUTE AUTOSCALING", subtitle),
             iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
             self.view_live_policy_section(p),
             iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
@@ -160,7 +161,7 @@ impl crate::shell::CockpitApp {
                     .size(10)
                     .wrapping(iced::widget::text::Wrapping::None),
             )
-            .style(crate::theme::primary_button_style(p))
+            .style(crate::theme::danger_button_style(p))
             .padding([5, 10])
             .on_press_maybe(reload_msg)
             .into(),

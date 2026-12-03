@@ -17,7 +17,6 @@ pub use alpha::{
 #[cfg(test)]
 pub use alpha::{extract_server_error_detail, format_pane_subtitle};
 pub use beta::build_panes_view_model;
-#[cfg(test)]
 pub use beta::{AnsiRgb, StyledSpan};
 pub use eta::{
     apply_watch_batch, condition_signal_tone, format_condition_badge_label,

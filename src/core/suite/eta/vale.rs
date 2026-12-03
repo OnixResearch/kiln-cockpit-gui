@@ -3,11 +3,12 @@
 #[test]
 fn default_module_config_omits_egglog_and_respects_specs() {
     let cfg = crate::core::CockpitModuleConfig::default();
-    assert_eq!(cfg.enabled_tabs().len(), 7);
+    assert_eq!(cfg.enabled_tabs().len(), 8);
     assert_eq!(
         cfg.enabled_tabs(),
         &[
             crate::core::CockpitTab::Machines,
+            crate::core::CockpitTab::Inbox,
             crate::core::CockpitTab::Claims,
             crate::core::CockpitTab::Work,
             crate::core::CockpitTab::MergeQueue,
@@ -25,7 +26,12 @@ fn default_module_config_omits_egglog_and_respects_specs() {
     assert!(cfg.is_enabled(crate::core::CockpitTab::Cairn));
     assert!(cfg.is_enabled(crate::core::CockpitTab::Editor));
 
-    assert_eq!(crate::core::COCKPIT_MODULES.len(), 8);
+    assert_eq!(crate::core::COCKPIT_MODULES.len(), 9);
+    assert!(crate::core::module_spec(crate::core::CockpitTab::Inbox).default_enabled);
+    assert_eq!(
+        crate::core::CockpitTab::parse("inbox").ok(),
+        Some(crate::core::CockpitTab::Inbox)
+    );
     assert!(crate::core::module_spec(crate::core::CockpitTab::MergeQueue).default_enabled);
     assert!(crate::core::module_spec(crate::core::CockpitTab::Editor).default_enabled);
     assert!(!crate::core::module_spec(crate::core::CockpitTab::Egglog).default_enabled);
@@ -101,7 +107,7 @@ fn module_config_next_enabled_and_hotkeys() {
     );
     assert_eq!(
         cfg.next_enabled(crate::core::CockpitTab::Machines),
-        crate::core::CockpitTab::Claims
+        crate::core::CockpitTab::Inbox
     );
     assert_eq!(
         cfg.next_enabled(crate::core::CockpitTab::Egglog),
@@ -113,20 +119,21 @@ fn module_config_next_enabled_and_hotkeys() {
         cfg.tab_for_hotkey(1),
         Some(crate::core::CockpitTab::Machines)
     );
-    assert_eq!(cfg.tab_for_hotkey(2), Some(crate::core::CockpitTab::Claims));
-    assert_eq!(cfg.tab_for_hotkey(3), Some(crate::core::CockpitTab::Work));
+    assert_eq!(cfg.tab_for_hotkey(2), Some(crate::core::CockpitTab::Inbox));
+    assert_eq!(cfg.tab_for_hotkey(3), Some(crate::core::CockpitTab::Claims));
+    assert_eq!(cfg.tab_for_hotkey(4), Some(crate::core::CockpitTab::Work));
     assert_eq!(
-        cfg.tab_for_hotkey(4),
+        cfg.tab_for_hotkey(5),
         Some(crate::core::CockpitTab::MergeQueue)
     );
-    assert_eq!(cfg.tab_for_hotkey(5), Some(crate::core::CockpitTab::Panes));
-    assert_eq!(cfg.tab_for_hotkey(6), Some(crate::core::CockpitTab::Cairn));
-    assert_eq!(cfg.tab_for_hotkey(7), Some(crate::core::CockpitTab::Editor));
-    assert_eq!(cfg.tab_for_hotkey(8), None);
+    assert_eq!(cfg.tab_for_hotkey(6), Some(crate::core::CockpitTab::Panes));
+    assert_eq!(cfg.tab_for_hotkey(7), Some(crate::core::CockpitTab::Cairn));
+    assert_eq!(cfg.tab_for_hotkey(8), Some(crate::core::CockpitTab::Editor));
+    assert_eq!(cfg.tab_for_hotkey(9), None);
 
     assert!(cfg.toggle(crate::core::CockpitTab::Egglog));
     assert!(cfg.is_enabled(crate::core::CockpitTab::Egglog));
-    assert_eq!(cfg.tab_for_hotkey(8), Some(crate::core::CockpitTab::Egglog));
+    assert_eq!(cfg.tab_for_hotkey(9), Some(crate::core::CockpitTab::Egglog));
     assert_eq!(
         cfg.next_enabled(crate::core::CockpitTab::Editor),
         crate::core::CockpitTab::Egglog

@@ -5,6 +5,7 @@
 #[serde(rename_all = "snake_case")]
 pub enum CockpitTab {
     Machines,
+    Inbox,
     Claims,
     Work,
     MergeQueue,
@@ -20,6 +21,7 @@ impl CockpitTab {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Machines => "machines",
+            Self::Inbox => "inbox",
             Self::Claims => "claims",
             Self::Work => "work",
             Self::MergeQueue => "merge_queue",
@@ -35,6 +37,7 @@ impl CockpitTab {
         let normalized = raw.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "machines" => Ok(Self::Machines),
+            "inbox" => Ok(Self::Inbox),
             "claims" => Ok(Self::Claims),
             "work" => Ok(Self::Work),
             "merge_queue" | "merge-queue" | "mergequeue" | "merge" => Ok(Self::MergeQueue),
@@ -43,7 +46,7 @@ impl CockpitTab {
             "editor" => Ok(Self::Editor),
             "egglog" => Ok(Self::Egglog),
             other => Err(format!(
-                "unknown view '{other}' (expected machines, claims, work, merge_queue, panes, cairn, editor, or egglog)"
+                "unknown view '{other}' (expected machines, inbox, claims, work, merge_queue, panes, cairn, editor, or egglog)"
             )),
         }
     }
@@ -53,7 +56,8 @@ impl CockpitTab {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Machines => Self::Claims,
+            Self::Machines => Self::Inbox,
+            Self::Inbox => Self::Claims,
             Self::Claims => Self::Work,
             Self::Work => Self::MergeQueue,
             Self::MergeQueue => Self::Panes,
@@ -79,9 +83,9 @@ pub struct CockpitModuleSpec {
 
 /// Canonical ordered registry of all cockpit UI modules.
 ///
-/// `Egglog` is opt-in (`default_enabled: false`) so the default cockpit loads
-/// the 7 core Factory views (`Machines`, `Claims`, `Work`, `MergeQueue`, `Panes`, `Cairn`, `Editor`).
-pub const COCKPIT_MODULES: [CockpitModuleSpec; 8] = [
+/// `Egglog` is opt-in (`default_enabled: false`) so the default cockpit loads the 8 core
+/// Factory views (`Machines`, `Inbox`, `Claims`, `Work`, `MergeQueue`, `Panes`, `Cairn`, `Editor`).
+pub const COCKPIT_MODULES: [CockpitModuleSpec; 9] = [
     CockpitModuleSpec {
         tab: CockpitTab::Machines,
         id: "machines",
@@ -89,6 +93,15 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 8] = [
         short_label: "MACHINES",
         kicker: "FLEET TELEMETRY · PRESSURE & OIDC",
         title: "Enrolled Machines",
+        default_enabled: true,
+    },
+    CockpitModuleSpec {
+        tab: CockpitTab::Inbox,
+        id: "inbox",
+        label: "Inbox",
+        short_label: "INBOX",
+        kicker: "MISSION CONTROL · DECISIONS & AUDIT",
+        title: "Operator Inbox & Audit",
         default_enabled: true,
     },
     CockpitModuleSpec {
@@ -161,6 +174,7 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 8] = [
 pub const fn module_spec(tab: CockpitTab) -> &'static CockpitModuleSpec {
     let [
         machines,
+        inbox,
         claims,
         work,
         merge_queue,
@@ -171,6 +185,7 @@ pub const fn module_spec(tab: CockpitTab) -> &'static CockpitModuleSpec {
     ] = &COCKPIT_MODULES;
     match tab {
         CockpitTab::Machines => machines,
+        CockpitTab::Inbox => inbox,
         CockpitTab::Claims => claims,
         CockpitTab::Work => work,
         CockpitTab::MergeQueue => merge_queue,

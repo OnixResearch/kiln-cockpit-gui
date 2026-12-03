@@ -11,6 +11,7 @@ mod rules;
 pub(crate) mod schema;
 #[cfg(test)]
 mod suite;
+pub mod upgrade;
 
 #[cfg(test)]
 pub use kiln_fleet_core::action_witnesses::prove_work_admit;
@@ -123,14 +124,7 @@ pub use data::{
 };
 #[cfg(test)]
 pub use data::{CLAIM_WHOLE_MACHINE_RENEW_MINUTES, LaunchArgs, parse_compute_provider_kind};
-#[cfg(test)]
-pub use logic::{
-    AnsiRgb, StyledSpan, attach_tenant_to_work_request, build_admit_work_payload,
-    build_cancel_work_request, build_promote_work_fleet_request, build_reprioritize_work_request,
-    build_reprioritize_work_typed, build_reset_work_budget_request, build_window_keys_request,
-    build_window_send_request, extract_server_error_detail, format_pane_subtitle,
-    work_matches_filter,
-};
+pub use logic::{AnsiRgb, StyledSpan};
 pub use logic::{
     HerdrPaneGroup, LinkedPaneItem, PanesViewModel, WindowKeyOrText, api_prefix, apply_watch_batch,
     build_admit_work_request, build_attempt_interrupt_request, build_attempt_prompt_payload,
@@ -153,6 +147,14 @@ pub use logic::{
     normalize_merge_train_dequeue_reason, parse_machines_json, parse_snapshot_json,
     parse_watch_poll_batch, resolve_actor_label, resolve_egglog_url, resolve_hc_target_address,
     summarize_work_queue, validate_merge_train_enqueue_form, validate_work_admit_form,
+};
+#[cfg(test)]
+pub use logic::{
+    attach_tenant_to_work_request, build_admit_work_payload, build_cancel_work_request,
+    build_promote_work_fleet_request, build_reprioritize_work_request,
+    build_reprioritize_work_typed, build_reset_work_budget_request, build_window_keys_request,
+    build_window_send_request, extract_server_error_detail, format_pane_subtitle,
+    work_matches_filter,
 };
 pub use rules::{
     CairnPromoteSpec, CairnPromoteValidationSpec, CallerPermissions, ConflictBanner,
@@ -213,7 +215,6 @@ pub(crate) fn active_attempt_count(attempts: &[AttemptRow]) -> usize {
     logic::alpha::glyph::active_attempt_count(attempts)
 }
 
-#[cfg(test)]
 #[must_use]
 pub(crate) fn parse_ansi_styled_lines(raw: &str, max_lines: usize) -> Vec<Vec<StyledSpan>> {
     logic::beta::tablet::parse_ansi_styled_lines(raw, max_lines)

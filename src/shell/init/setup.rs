@@ -10,8 +10,10 @@ impl crate::shell::CockpitApp {
         let initial_url = url.clone();
         let should_start_sse = cfg!(not(target_arch = "wasm32")) && url.starts_with("https://");
         let ep_gen = 1u64;
-        let app =
+        let mut app =
             Self::build_initial_state(url.clone(), ep_gen, modules, initial_tab, should_start_sse);
+        let route_task = crate::shell::webnav::read_initial_browser_route()
+            .map_or_else(iced::Task::none, |route| app.apply_route(route));
         let fetch_task = crate::shell::entry::async_task(
             async move { Box::new(crate::client::fetch_snapshot(&initial_url).await) },
             move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
@@ -28,7 +30,7 @@ impl crate::shell::CockpitApp {
         } else {
             fetch_task
         };
-        (app, initial_task)
+        (app, iced::Task::batch([initial_task, route_task]))
     }
 
     fn build_initial_state(
@@ -149,6 +151,7 @@ impl crate::shell::CockpitApp {
             egglog_editor,
             egglog_output: None,
             egglog_inflight: false,
+            hud: crate::shell::actions::tactical::panel::HudState::default(),
         }
     }
 
@@ -167,6 +170,7 @@ impl crate::shell::CockpitApp {
             iced::keyboard::on_key_press(|key, modifiers| {
                 Some(crate::shell::Message::KeyPressed(key, modifiers))
             }),
+            iced::event::listen_with(crate::shell::actions::tactical::keys::captured_hud_key),
         ];
         if self.tab == crate::core::CockpitTab::Panes
             && let Some(session) = &self.rio_session

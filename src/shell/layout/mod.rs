@@ -12,7 +12,13 @@ impl crate::shell::CockpitApp {
         let p = crate::theme::KilnPalette::for_mode(self.dark_mode);
         let sidebar = self.render_sidebar(p);
         let workspace = self.render_workspace(p);
-        iced::widget::row![sidebar, workspace]
+        let shell = iced::widget::row![sidebar, workspace]
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill);
+        if !(self.hud.palette_open || self.hud.help_open) {
+            return shell.into();
+        }
+        iced::widget::stack![shell, self.render_overlay(p)]
             .width(iced::Length::Fill)
             .height(iced::Length::Fill)
             .into()

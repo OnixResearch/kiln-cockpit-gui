@@ -9,8 +9,9 @@ pub(super) mod quota;
 
 pub(super) const MAX_COLLECTED_VIOLATIONS: usize = 8_192;
 
-pub(super) const ALL_TABS: [crate::core::CockpitTab; 8] = [
+pub(super) const ALL_TABS: [crate::core::CockpitTab; 9] = [
     crate::core::CockpitTab::Machines,
+    crate::core::CockpitTab::Inbox,
     crate::core::CockpitTab::Claims,
     crate::core::CockpitTab::Work,
     crate::core::CockpitTab::MergeQueue,

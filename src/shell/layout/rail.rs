@@ -1,28 +1,43 @@
-//! Left navigation sidebar, brand mark, and module count list.
+//! Left navigation rail: brand mark, collapse toggle, numbered module list, and urgency pips.
+
+const EXPANDED_WIDTH: f32 = 208.0;
+const COMPACT_WIDTH: f32 = 56.0;
+
+/// Rail presentation derived from `HudState::rail_compact`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NavDensity {
+    Expanded,
+    Compact,
+}
+
+impl NavDensity {
+    const fn width(self) -> f32 {
+        match self {
+            Self::Expanded => EXPANDED_WIDTH,
+            Self::Compact => COMPACT_WIDTH,
+        }
+    }
+}
 
 fn active_indicator_style(is_active: bool) -> iced::widget::container::Style {
-    iced::widget::container::Style {
-        text_color: None,
-        background: Some(iced::Background::Color(if is_active {
-            crate::theme::BRAND_RED
-        } else {
-            iced::Color::TRANSPARENT
-        })),
-        border: iced::Border {
-            color: iced::Color::TRANSPARENT,
-            width: 0.0,
-            radius: iced::border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_right: 0.0,
-                bottom_left: 0.0,
-            },
-        },
-        shadow: iced::Shadow {
-            color: iced::Color::TRANSPARENT,
-            offset: iced::Vector::new(0.0, 0.0),
-            blur_radius: 0.0,
-        },
+    let fill = if is_active {
+        crate::theme::BRAND_RED
+    } else {
+        iced::Color::TRANSPARENT
+    };
+    crate::theme::container_style(
+        Some(iced::Background::Color(fill)),
+        None,
+        crate::theme::square_border(fill, 0.0),
+        crate::theme::no_shadow(),
+    )
+}
+
+fn nav_ink(is_active: bool) -> iced::Color {
+    if is_active {
+        crate::theme::SIDEBAR_FG
+    } else {
+        crate::theme::SIDEBAR_MUTED
     }
 }
 
@@ -31,35 +46,19 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
+        let mode = if self.hud.rail_compact {
+            NavDensity::Compact
+        } else {
+            NavDensity::Expanded
+        };
         let active_attempts = crate::core::active_attempt_count(&self.snapshot.attempts);
-        let is_firing =
-            active_attempts > 0 || self.snapshot.dispatch_state.eq_ignore_ascii_case("running");
-
-        let brand = iced::widget::row![
-            crate::theme::brand_mark(is_firing, 32.0),
-            iced::widget::column![
-                iced::widget::text("KILN")
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(16)
-                    .color(crate::theme::SIDEBAR_FG),
-                iced::widget::text("STEERING COCKPIT")
-                    .font(crate::views::FONT_MONO)
-                    .size(10)
-                    .color(crate::theme::SIDEBAR_MUTED),
-            ]
-            .spacing(1),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
-
-        let nav = self.render_sidebar_nav(active_attempts);
-        let controls = self.render_sidebar_controls(p);
-
+        let nav = self.render_sidebar_nav(p, mode, active_attempts);
+        let bar_width = if mode == NavDensity::Compact { 2 } else { 4 };
         let nav_scroll = iced::widget::scrollable(nav.width(iced::Length::Fill))
             .direction(iced::widget::scrollable::Direction::Vertical(
                 iced::widget::scrollable::Scrollbar::new()
-                    .width(4)
-                    .scroller_width(4)
+                    .width(bar_width)
+                    .scroller_width(bar_width)
                     .spacing(2),
             ))
             .style(crate::theme::sidebar_scrollable_style())
@@ -67,38 +66,98 @@ impl crate::shell::CockpitApp {
             .height(iced::Length::Fill);
 
         let body = iced::widget::column![
-            brand,
+            self.render_rail_brand(mode, active_attempts),
             iced::widget::horizontal_rule(1).style(crate::theme::sidebar_rule_style()),
             nav_scroll,
             iced::widget::horizontal_rule(1).style(crate::theme::sidebar_rule_style()),
-            controls,
+            self.render_sidebar_controls(p),
         ]
         .spacing(12)
-        .padding([16, 12])
-        .width(iced::Length::Fixed(240.0))
+        .padding(match mode {
+            NavDensity::Expanded => [16, 12],
+            NavDensity::Compact => [16, 6],
+        })
+        .width(iced::Length::Fixed(mode.width()))
         .height(iced::Length::Fill);
 
         iced::widget::container(body)
-            .width(iced::Length::Fixed(240.0))
+            .width(iced::Length::Fixed(mode.width()))
             .height(iced::Length::Fill)
             .style(crate::theme::sidebar_style())
             .into()
     }
 
+    fn render_rail_brand(
+        &self,
+        mode: NavDensity,
+        active_attempts: usize,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let is_firing =
+            active_attempts > 0 || self.snapshot.dispatch_state.eq_ignore_ascii_case("running");
+        let toggle = iced::widget::button(
+            iced::widget::text(match mode {
+                NavDensity::Expanded => "«",
+                NavDensity::Compact => "»",
+            })
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(11)
+            .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .style(crate::theme::sidebar_control_button_style())
+        .padding([2, 6])
+        .on_press(crate::shell::Message::Ui(crate::shell::UiMsg::ToggleRail));
+
+        match mode {
+            NavDensity::Compact => iced::widget::column![
+                crate::theme::brand_mark(is_firing, 28.0),
+                toggle
+            ]
+            .spacing(8)
+            .align_x(iced::Alignment::Center)
+            .width(iced::Length::Fill)
+            .into(),
+            NavDensity::Expanded => iced::widget::row![
+                crate::theme::brand_mark(is_firing, 32.0),
+                iced::widget::column![
+                    iced::widget::text("KILN")
+                        .font(crate::views::FONT_MONO_BOLD)
+                        .size(16)
+                        .color(crate::theme::SIDEBAR_FG),
+                    iced::widget::text("STEERING COCKPIT")
+                        .font(crate::views::FONT_MONO)
+                        .size(9)
+                        .color(crate::theme::SIDEBAR_MUTED)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(1),
+                iced::widget::horizontal_space(),
+                toggle,
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+            .into(),
+        }
+    }
+
     fn render_sidebar_nav(
         &self,
+        p: crate::theme::KilnPalette,
+        mode: NavDensity,
         active_attempts: usize,
     ) -> iced::widget::Column<'_, crate::shell::Message> {
-        let mut nav = iced::widget::column![
-            iced::widget::text("VIEWS")
-                .font(crate::views::FONT_MONO)
-                .size(10)
-                .color(crate::theme::SIDEBAR_MUTED),
-        ]
-        .spacing(4);
-
+        let mut nav = iced::widget::column![].spacing(4);
+        if mode == NavDensity::Expanded {
+            nav = nav.push(
+                iced::widget::text("VIEWS")
+                    .font(crate::views::FONT_MONO)
+                    .size(10)
+                    .color(crate::theme::SIDEBAR_MUTED),
+            );
+        }
         for (idx, &tab) in self.modules.enabled_tabs().iter().enumerate() {
-            nav = nav.push(self.render_sidebar_nav_item(idx, tab, active_attempts));
+            let pip = self.nav_pip(p, tab);
+            let count = self.sidebar_tab_count(tab, active_attempts);
+            nav = nav.push(self.render_sidebar_nav_item(idx, tab, mode, count, pip));
         }
         nav
     }
@@ -107,59 +166,26 @@ impl crate::shell::CockpitApp {
         &self,
         idx: usize,
         tab: crate::core::CockpitTab,
-        active_attempts: usize,
+        mode: NavDensity,
+        count: String,
+        pip: Option<iced::Color>,
     ) -> iced::Element<'_, crate::shell::Message> {
-        let label = crate::core::module_spec(tab).label;
         let is_active = self.tab == tab;
-        let count = self.sidebar_tab_count(tab, active_attempts);
-
         let indicator = iced::widget::container(iced::widget::Space::new(
             iced::Length::Fixed(3.0),
             iced::Length::Fixed(24.0),
         ))
         .style(move |_theme: &iced::Theme| active_indicator_style(is_active));
-
-        let label_row = iced::widget::row![
-            iced::widget::text(format!("0{}", idx + 1))
-                .font(crate::views::FONT_MONO)
-                .size(11)
-                .color(if is_active {
-                    crate::theme::BRAND_RED
-                } else {
-                    crate::theme::SIDEBAR_MUTED
-                })
-                .wrapping(iced::widget::text::Wrapping::None),
-            iced::widget::text(label.to_uppercase())
-                .font(if is_active {
-                    crate::views::FONT_MONO_BOLD
-                } else {
-                    crate::views::FONT_MONO
-                })
-                .size(11)
-                .color(if is_active {
-                    crate::theme::SIDEBAR_FG
-                } else {
-                    crate::theme::SIDEBAR_MUTED
-                })
-                .wrapping(iced::widget::text::Wrapping::None)
-                .width(iced::Length::Fill),
-            iced::widget::text(count)
-                .font(crate::views::FONT_MONO)
-                .size(11)
-                .color(if is_active {
-                    crate::theme::SIDEBAR_FG
-                } else {
-                    crate::theme::SIDEBAR_MUTED
-                })
-                .wrapping(iced::widget::text::Wrapping::None),
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .width(iced::Length::Fill);
-
-        let item_btn = iced::widget::button(label_row)
+        let (content, padding) = match mode {
+            NavDensity::Compact => (compact_item(idx, count, pip, is_active), [5, 2]),
+            NavDensity::Expanded => {
+                let label = crate::core::module_spec(tab).label.to_uppercase();
+                (expanded_item(idx, label, count, pip, is_active), [7, 8])
+            }
+        };
+        let item_btn = iced::widget::button(content)
             .style(crate::theme::sidebar_nav_button_style(is_active))
-            .padding([7, 8])
+            .padding(padding)
             .width(iced::Length::Fill)
             .on_press(crate::shell::Message::SelectTab(tab));
 
@@ -167,46 +193,69 @@ impl crate::shell::CockpitApp {
             .align_y(iced::Alignment::Center)
             .into()
     }
+}
 
-    fn sidebar_tab_count(&self, tab: crate::core::CockpitTab, active_attempts: usize) -> String {
-        match tab {
-            crate::core::CockpitTab::Machines => format!("{}", self.snapshot.machines.len()),
-            crate::core::CockpitTab::Claims => {
-                if self.snapshot.tokens.is_empty() {
-                    format!("{}", self.snapshot.claims.len())
-                } else {
-                    format!(
-                        "{}/{}",
-                        self.snapshot.claims.len(),
-                        self.snapshot.tokens.len()
-                    )
-                }
-            }
-            crate::core::CockpitTab::Work => {
-                if self.snapshot.approvals.is_empty() {
-                    format!("{}", self.snapshot.work.len())
-                } else {
-                    format!(
-                        "{}/{}",
-                        self.snapshot.work.len(),
-                        self.snapshot.approvals.len()
-                    )
-                }
-            }
-            crate::core::CockpitTab::MergeQueue => {
-                crate::core::format_merge_queue_sidebar_badge(self.snapshot.merge_train.as_ref())
-            }
-            crate::core::CockpitTab::Panes => {
-                format!("{active_attempts}/{}", self.snapshot.panes.len())
-            }
-            crate::core::CockpitTab::Cairn => {
-                let counts = crate::core::summarize_cairn_stages(&self.snapshot.cairn_changes);
-                format!("{}", counts.total_active)
-            }
-            crate::core::CockpitTab::Editor => {
-                format!("{}", self.graph_editor.graph().node_count())
-            }
-            crate::core::CockpitTab::Egglog => "EGG".to_owned(),
-        }
-    }
+fn nav_label<'a>(
+    value: String,
+    size: u16,
+    is_bold: bool,
+    color: iced::Color,
+) -> iced::widget::Text<'a> {
+    iced::widget::text(value)
+        .font(if is_bold {
+            crate::views::FONT_MONO_BOLD
+        } else {
+            crate::views::FONT_MONO
+        })
+        .size(size)
+        .color(color)
+        .wrapping(iced::widget::text::Wrapping::None)
+}
+
+fn nav_index<'a>(idx: usize, is_active: bool) -> iced::widget::Text<'a> {
+    let color = if is_active {
+        crate::theme::BRAND_RED
+    } else {
+        crate::theme::SIDEBAR_MUTED
+    };
+    nav_label(format!("{:02}", idx + 1), 11, is_active, color)
+}
+
+/// Compact rail cell: centered `01` number over a tiny count badge (plus urgency pip).
+fn compact_item<'a>(
+    idx: usize,
+    count: String,
+    pip: Option<iced::Color>,
+    is_active: bool,
+) -> iced::Element<'a, crate::shell::Message> {
+    let badge = iced::widget::row![nav_label(count, 8, false, nav_ink(is_active))]
+        .push_maybe(pip.map(|color| crate::theme::status_dot(color, 5.0)))
+        .spacing(3)
+        .align_y(iced::Alignment::Center);
+    iced::widget::column![nav_index(idx, is_active), badge]
+        .spacing(1)
+        .align_x(iced::Alignment::Center)
+        .width(iced::Length::Fill)
+        .into()
+}
+
+/// Expanded rail row: `01  LABEL  [pip] count`.
+fn expanded_item<'a>(
+    idx: usize,
+    label: String,
+    count: String,
+    pip: Option<iced::Color>,
+    is_active: bool,
+) -> iced::Element<'a, crate::shell::Message> {
+    let color = nav_ink(is_active);
+    iced::widget::row![
+        nav_index(idx, is_active),
+        nav_label(label, 11, is_active, color).width(iced::Length::Fill),
+    ]
+    .push_maybe(pip.map(|color| crate::theme::status_dot(color, 6.0)))
+    .push(nav_label(count, 11, false, color))
+    .spacing(6)
+    .align_y(iced::Alignment::Center)
+    .width(iced::Length::Fill)
+    .into()
 }

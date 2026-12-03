@@ -72,6 +72,9 @@
           pkgs.cargo
           pkgs.lld
           pkgs.wasm-bindgen-cli
+          pkgs.binaryen
+          pkgs.brotli
+          pkgs.gzip
           pkgs.gnused
         ];
         buildPhase = ''
@@ -82,7 +85,7 @@
             's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|g' \
             "${cargoDeps}/.cargo/config.toml" > "$CARGO_HOME/config.toml"
           cargo build \
-            --release \
+            --profile wasm-release \
             --target wasm32-unknown-unknown \
             --lib \
             --offline \
@@ -96,8 +99,26 @@
             --target web \
             --out-dir "$out" \
             --no-typescript \
-            target/wasm32-unknown-unknown/release/kiln_cockpit_gui.wasm
+            target/wasm32-unknown-unknown/wasm-release/kiln_cockpit_gui.wasm
+          wasm-opt -Oz \
+            --enable-bulk-memory \
+            --enable-mutable-globals \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --enable-reference-types \
+            --enable-multivalue \
+            --strip-debug \
+            --strip-producers \
+            -o "$out/kiln_cockpit_gui_bg.opt.wasm" \
+            "$out/kiln_cockpit_gui_bg.wasm"
+          mv "$out/kiln_cockpit_gui_bg.opt.wasm" "$out/kiln_cockpit_gui_bg.wasm"
           install -Dm644 ${./web/index.html} "$out/index.html"
+          for asset in "$out/kiln_cockpit_gui_bg.wasm" "$out/kiln_cockpit_gui.js"; do
+            brotli --best --keep --force "$asset"
+            gzip --best --keep --force "$asset"
+            test -s "$asset.br"
+            test -s "$asset.gz"
+          done
           test -s "$out/index.html"
           test -s "$out/kiln_cockpit_gui.js"
           test -s "$out/kiln_cockpit_gui_bg.wasm"

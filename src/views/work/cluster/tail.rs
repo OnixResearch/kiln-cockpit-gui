@@ -99,58 +99,45 @@ fn stream_bar<'a>(
         .into()
 }
 
-fn log_viewport<'a>(log_text: String) -> iced::Element<'a, crate::shell::Message> {
-    iced::widget::container(
-        iced::widget::scrollable(
-            iced::widget::container(
-                iced::widget::text(log_text)
-                    .font(crate::views::FONT_MONO)
-                    .size(10)
-                    .color(crate::theme::EDITOR_FG)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(iced::Length::Fill),
-            )
-            .padding(iced::Padding {
-                top: 0.0,
-                right: 10.0,
-                bottom: 0.0,
-                left: 0.0,
-            })
-            .width(iced::Length::Fill),
-        )
-        .direction(iced::widget::scrollable::Direction::Vertical(
-            iced::widget::scrollable::Scrollbar::new()
-                .width(4)
-                .scroller_width(4)
-                .spacing(2),
-        ))
-        .style(crate::theme::sidebar_scrollable_style())
-        .width(iced::Length::Fill)
-        .height(iced::Length::Fixed(340.0)),
-    )
-    .padding(10)
-    .width(iced::Length::Fill)
-    .style(crate::theme::terminal_panel_style())
+fn job_heading<'a>(
+    p: crate::theme::KilnPalette,
+    j: &kiln_fleet_core::wire_types::SlurmJobSummaryDto,
+) -> iced::Element<'a, crate::shell::Message> {
+    crate::views::wrap_row(vec![
+        iced::widget::text(j.name.clone())
+            .font(crate::views::FONT_SANS_SEMI)
+            .size(12)
+            .color(p.foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+        crate::views::chrome::copy_chip(
+            p,
+            format!("JOB #{}", crate::core::abbreviate_id(&j.external_ref, 14)),
+            j.external_ref.clone(),
+        ),
+        crate::views::chrome::copy_chip(
+            p,
+            format!("CORR {}", crate::core::abbreviate_id(&j.correlation_id, 18)),
+            j.correlation_id.clone(),
+        ),
+    ])
+    .spacing(8.0)
+    .line_spacing(4.0)
     .into()
 }
 
 fn detail_body<'a>(
-    app: &crate::shell::CockpitApp,
+    app: &'a crate::shell::CockpitApp,
     p: crate::theme::KilnPalette,
     detail: &'a crate::core::SlurmJobDetailView,
 ) -> iced::Element<'a, crate::shell::Message> {
     let j = &detail.job;
-    let log_text = crate::core::format_slurm_job_log_text(detail, app.slurm_log_stream);
     iced::widget::container(
         iced::widget::column![
-            iced::widget::text(format!("{}  [{}]", j.name, j.correlation_id))
-                .font(crate::views::FONT_SANS_SEMI)
-                .size(12)
-                .color(p.foreground)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            job_heading(p, j),
             meta_badges(p, j),
             stream_bar(app, p, &j.external_ref),
-            log_viewport(log_text),
+            crate::views::logs::render_log_viewer(app, p),
         ]
         .spacing(8)
         .width(iced::Length::Fill),

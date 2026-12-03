@@ -1,4 +1,4 @@
-//! Main workspace shell, filter bar, and scrollable body container.
+//! Main workspace shell, filter bar, scrollable body container, and HUD overlay layer.
 
 impl crate::shell::CockpitApp {
     pub(crate) fn render_workspace(
@@ -51,6 +51,46 @@ impl crate::shell::CockpitApp {
             .into()
     }
 
+    /// Dimmed full-size backdrop with the centered command palette or help card.
+    /// Only composed while one of them is open (see `layout::view`).
+    pub(super) fn render_overlay(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let (card, close, align) = if self.hud.palette_open {
+            (
+                crate::views::palette::command_modal(self, p),
+                crate::shell::UiMsg::ClosePalette,
+                iced::alignment::Vertical::Top,
+            )
+        } else {
+            (
+                crate::views::palette::help::reference_card(self, p),
+                crate::shell::UiMsg::ToggleHelp,
+                iced::alignment::Vertical::Center,
+            )
+        };
+        let backdrop = iced::widget::container(iced::widget::opaque(card))
+            .center_x(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .align_y(align)
+            .padding([72, 24])
+            .style(|_theme: &iced::Theme| {
+                crate::theme::container_style(
+                    Some(iced::Background::Color(iced::Color {
+                        a: 0.55,
+                        ..iced::Color::BLACK
+                    })),
+                    None,
+                    crate::theme::square_border(iced::Color::TRANSPARENT, 0.0),
+                    crate::theme::no_shadow(),
+                )
+            });
+        iced::widget::opaque(
+            iced::widget::mouse_area(backdrop).on_press(crate::shell::Message::Ui(close)),
+        )
+    }
+
     fn render_filter_bar(
         &self,
         p: crate::theme::KilnPalette,
@@ -61,8 +101,9 @@ impl crate::shell::CockpitApp {
                 .size(11)
                 .color(p.muted_foreground)
                 .wrapping(iced::widget::text::Wrapping::None),
-            iced::widget::text_input("Filter hosts, claims, repos, panes… (Ctrl+F)", &self.filter)
+            iced::widget::text_input("Filter hosts, claims, repos, panes… (/)", &self.filter)
                 .id(crate::shell::entry::filter_input_id())
+                .font(crate::views::FONT_MONO)
                 .style(crate::theme::input_style(p))
                 .on_input(crate::shell::Message::FilterChanged)
                 .width(iced::Length::Fill)

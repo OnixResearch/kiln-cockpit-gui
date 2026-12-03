@@ -174,6 +174,10 @@ fn attach_optional_snapshot_views(
     snap.slurm_status = value
         .get("slurm")
         .and_then(crate::core::parse_slurm_status_json);
+    snap.decisions = value
+        .get("decisions")
+        .map(crate::core::upgrade::parse_decisions_json)
+        .unwrap_or_default();
 }
 
 /// Parse a unified `/v1/snapshot` (or `/api/fleet/snapshot`) JSON response via
@@ -221,6 +225,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<crate::core
         slurm_status: None,
         hc_connections: Vec::new(),
         hc_connections_rv: 0,
+        decisions: Vec::new(),
     };
     attach_optional_snapshot_views(&mut snap, &value);
     Some(snap)

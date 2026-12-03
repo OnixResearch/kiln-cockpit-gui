@@ -46,7 +46,28 @@ impl crate::shell::CockpitApp {
             );
         }
 
-        let rio_canvas = iced::widget::canvas(crate::tty::RioTerminalCanvas {
+        let quick_send_bar = self.build_rio_quick_send_bar(dark_p, perms.can_quick_send);
+        preview = preview
+            .push(self.view_rio_body(session, dark_p))
+            .push(quick_send_bar);
+
+        iced::widget::container(preview)
+            .padding(14)
+            .width(iced::Length::Fill)
+            .style(crate::theme::terminal_panel_style())
+            .into()
+    }
+
+    /// Rio terminal canvas, or the pane-capture diff when the `DIFF` segment is active.
+    fn view_rio_body<'a>(
+        &'a self,
+        session: &'a crate::tty::HcRioSession,
+        dark_p: crate::theme::KilnPalette,
+    ) -> iced::Element<'a, crate::shell::Message> {
+        if self.hud.pane_show_diff {
+            return super::diff::render_capture(dark_p, session);
+        }
+        iced::widget::canvas(crate::tty::RioTerminalCanvas {
             grid: &session.grid,
             history_size: session.history_size,
             display_offset: session.display_offset,
@@ -60,15 +81,52 @@ impl crate::shell::CockpitApp {
             on_action: crate::shell::Message::RioAction,
         })
         .width(iced::Length::Fill)
-        .height(iced::Length::Fixed(crate::views::RIO_VIEWPORT_HEIGHT));
+        .height(iced::Length::Fixed(crate::views::RIO_VIEWPORT_HEIGHT))
+        .into()
+    }
 
-        let quick_send_bar = self.build_rio_quick_send_bar(dark_p, perms.can_quick_send);
-        preview = preview.push(rio_canvas).push(quick_send_bar);
+    /// Segmented `[TERMINAL | DIFF]` switch; the active segment is inverted ink.
+    fn view_pane_diff_toggle<'a>(
+        &self,
+        dark_p: crate::theme::KilnPalette,
+    ) -> iced::Element<'a, crate::shell::Message> {
+        let is_diff = self.hud.pane_show_diff;
+        iced::widget::row![
+            Self::pane_view_segment(dark_p, "TERMINAL", !is_diff),
+            Self::pane_view_segment(dark_p, "DIFF", is_diff),
+        ]
+        .spacing(0)
+        .into()
+    }
 
-        iced::widget::container(preview)
-            .padding(14)
-            .width(iced::Length::Fill)
-            .style(crate::theme::terminal_panel_style())
+    fn pane_view_segment<'a>(
+        dark_p: crate::theme::KilnPalette,
+        label: &'static str,
+        is_active: bool,
+    ) -> iced::Element<'a, crate::shell::Message> {
+        let caption = iced::widget::text(label)
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(10)
+            .wrapping(iced::widget::text::Wrapping::None);
+        if is_active {
+            return iced::widget::container(caption.color(dark_p.primary_foreground))
+                .padding([3, 8])
+                .style(move |_theme: &iced::Theme| {
+                    crate::theme::container_style(
+                        Some(iced::Background::Color(dark_p.primary)),
+                        None,
+                        crate::theme::square_border(dark_p.primary, 1.0),
+                        crate::theme::no_shadow(),
+                    )
+                })
+                .into();
+        }
+        iced::widget::button(caption)
+            .style(crate::theme::action_button_style(dark_p, false))
+            .padding([3, 8])
+            .on_press(crate::shell::Message::Ui(
+                crate::shell::UiMsg::TogglePaneDiff,
+            ))
             .into()
     }
 
@@ -120,6 +178,7 @@ impl crate::shell::CockpitApp {
             ),
             crate::views::signal_badge(dark_p, ctrl_ui.tone, ctrl_ui.pill_label.clone()),
             self.view_rio_mode_toggle(dark_p, perms.can_toggle_interactive),
+            self.view_pane_diff_toggle(dark_p),
         ];
 
         items.extend(self.build_rio_control_buttons(dark_p, &ctrl_ui, perms));

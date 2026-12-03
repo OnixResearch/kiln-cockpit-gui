@@ -1,6 +1,7 @@
 //! Integration unit test suite for the HTTP + SSE cockpit client shell.
 
 mod cases;
+mod transport;
 
 use std::io::Read;
 use std::io::Write;

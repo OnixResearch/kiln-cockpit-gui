@@ -126,6 +126,7 @@ impl CockpitModuleConfig {
     }
 
     /// Map a 1-based hotkey (`1..=enabled.len()`) dynamically to the enabled tab.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub(crate) fn tab_for_hotkey(
         &self,

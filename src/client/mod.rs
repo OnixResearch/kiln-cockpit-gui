@@ -2,9 +2,11 @@
 
 mod act;
 mod base;
+mod inbox;
 #[cfg(not(target_arch = "wasm32"))]
 mod nativewire;
 mod query;
+mod webstream;
 #[cfg(target_arch = "wasm32")]
 mod webwire;
 mod wire;
@@ -23,6 +25,7 @@ pub use base::{
     MutationError, auth_header_value, clear_etag_cache, has_bearer_token, resolve_default_url,
     unix_now_ms,
 };
+pub use inbox::answer_decision;
 pub use query::{
     PaneCaptureResult, WatchStepOutcome, WindowsBatch, WorkScopeBatch, build_pane_stream_url,
     capture_pane, fetch_archived_cairn_changes, fetch_cairn_detail, fetch_compute_scale_plan,
@@ -31,4 +34,7 @@ pub use query::{
     fetch_slurm_status_live, fetch_snapshot, fetch_snapshot_cached_for_connection,
     fetch_snapshot_for_connection, fetch_windows_for_connection, fetch_work_scoped, poll_watch,
     poll_watch_or_resync_for_connection, wait_next_sse_event,
+};
+pub use webstream::{
+    StreamPhase, build_pane_ws_url, extract_stream_payload, stream_watch_sse_line,
 };

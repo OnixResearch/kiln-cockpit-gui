@@ -1,7 +1,7 @@
-//! Host card slot override controls, taints, and condition badges.
+//! Host drawer slot override controls, taints, and condition badges.
 
 impl crate::shell::CockpitApp {
-    pub(super) fn view_machine_card_meta<'a>(
+    pub(super) fn ledger_slot_override_row<'a>(
         &'a self,
         p: crate::theme::KilnPalette,
         machine: &'a crate::core::MachineRow,

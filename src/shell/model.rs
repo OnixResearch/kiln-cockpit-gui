@@ -100,4 +100,5 @@ pub struct CockpitApp {
     pub(crate) egglog_editor: Option<iced::widget::text_editor::Content>,
     pub(crate) egglog_output: Option<String>,
     pub(crate) egglog_inflight: bool,
+    pub(crate) hud: crate::shell::actions::tactical::panel::HudState,
 }

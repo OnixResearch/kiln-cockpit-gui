@@ -13,6 +13,9 @@ impl crate::shell::CockpitApp {
         {
             return iced::Task::none();
         }
+        if let Some(task) = self.on_hud_key(&key, modifiers) {
+            return task;
+        }
         if matches!(
             key,
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
@@ -20,6 +23,7 @@ impl crate::shell::CockpitApp {
             return self.handle_escape_shortcut();
         }
         let is_cmd_chord = modifiers.command() && !modifiers.alt();
+        #[cfg(not(target_arch = "wasm32"))]
         if matches!(
             key,
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab)
@@ -28,13 +32,16 @@ impl crate::shell::CockpitApp {
             let target = self.resolve_tab_cycle_target(modifiers.shift());
             return self.select_tab(target);
         }
-        if is_cmd_chord && let iced::keyboard::Key::Character(ref ch) = key {
+        if is_cmd_chord && let iced::keyboard::Key::Character(ch) = &key {
             return self.handle_cmd_character_shortcut(ch.as_str(), modifiers.shift());
         }
         iced::Task::none()
     }
 
     fn handle_escape_shortcut(&mut self) -> iced::Task<crate::shell::Message> {
+        if self.unwind_hud_escape() {
+            return iced::Task::none();
+        }
         if self.pending.is_some() {
             self.pending = None;
             self.notice = Some("Cancelled.".to_owned());
@@ -43,6 +50,8 @@ impl crate::shell::CockpitApp {
             self.mq_eject_reason.clear();
         } else if self.modules_drawer_open {
             self.modules_drawer_open = false;
+        } else if self.hud.expanded_host.is_some() {
+            self.hud.expanded_host = None;
         } else if self.tab == crate::core::CockpitTab::Editor
             && self.graph_editor.wiring_source().is_some()
         {
@@ -53,6 +62,7 @@ impl crate::shell::CockpitApp {
         iced::Task::none()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn resolve_tab_cycle_target(&self, is_reverse: bool) -> crate::core::CockpitTab {
         if !is_reverse {
             return self.modules.next_enabled(self.tab);
@@ -78,7 +88,8 @@ impl crate::shell::CockpitApp {
         is_shift: bool,
     ) -> iced::Task<crate::shell::Message> {
         match ch {
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" if !is_shift => {
+            #[cfg(not(target_arch = "wasm32"))]
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if !is_shift => {
                 if let Ok(idx) = ch.parse::<usize>()
                     && let Some(target) = self.modules.tab_for_hotkey(idx)
                 {
@@ -88,7 +99,9 @@ impl crate::shell::CockpitApp {
             "m" | "M" if !is_shift => {
                 self.modules_drawer_open = !self.modules_drawer_open;
             }
+            #[cfg(not(target_arch = "wasm32"))]
             "r" | "R" if !is_shift => return self.refresh_now(),
+            #[cfg(not(target_arch = "wasm32"))]
             "f" | "F"
                 if !is_shift
                     && !matches!(
@@ -108,6 +121,7 @@ impl crate::shell::CockpitApp {
             "y" | "Y" if !is_shift && self.tab == crate::core::CockpitTab::Editor => {
                 self.graph_editor.redo();
             }
+            #[cfg(not(target_arch = "wasm32"))]
             "d" | "D" if !is_shift => {
                 self.dark_mode = !self.dark_mode;
             }

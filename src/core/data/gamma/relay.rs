@@ -119,6 +119,8 @@ pub struct CockpitSnapshot {
     pub hc_connections: Vec<kiln_fleet_core::wire_types::HcConnectionProfileDto>,
     #[serde(default = "crate::core::schema::zero_u64")]
     pub hc_connections_rv: u64,
+    #[serde(default = "crate::core::schema::empty_vec")]
+    pub decisions: Vec<crate::core::upgrade::FleetDecisionRow>,
 }
 
 /// One typed watch delta frame parsed from `GET /v1/watch?since=<rv>`.

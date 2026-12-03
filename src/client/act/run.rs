@@ -1,6 +1,6 @@
 //! Exhaustive mutation dispatch plus session, Slurm, and hc connection handlers.
 
-enum MutationLane {
+enum MutationLane<'a> {
     HostClaim,
     AttemptGate,
     PolicyScale,
@@ -9,9 +9,10 @@ enum MutationLane {
     PaneProject,
     Cairn,
     SessionCluster,
+    Decision(&'a crate::core::upgrade::VerifiedDecisionAnswer),
 }
 
-fn classify_lane(mutation: &crate::core::PendingMutation) -> MutationLane {
+fn classify_lane(mutation: &crate::core::PendingMutation) -> MutationLane<'_> {
     match mutation {
         crate::core::PendingMutation::DrainMachine { .. }
         | crate::core::PendingMutation::PauseMachine { .. }
@@ -55,6 +56,7 @@ fn classify_lane(mutation: &crate::core::PendingMutation) -> MutationLane {
         | crate::core::PendingMutation::CancelSlurmJob { .. }
         | crate::core::PendingMutation::RegisterHcConnection { .. }
         | crate::core::PendingMutation::RemoveHcConnection { .. } => MutationLane::SessionCluster,
+        crate::core::PendingMutation::AnswerDecision { witness } => MutationLane::Decision(witness),
     }
 }
 
@@ -68,13 +70,9 @@ async fn exec_session_or_slurm(
         lease_minutes,
     } = mutation
     {
-        let resp = crate::client::renew_session_claims(
-            ctx.base,
-            witness,
-            tool.as_deref(),
-            *lease_minutes,
-        )
-        .await?;
+        let resp =
+            crate::client::renew_session_claims(ctx.base, witness, tool.as_deref(), *lease_minutes)
+                .await?;
         return Ok(crate::client::act::ops::MutationOutcome::text(
             crate::core::format_renew_session_notice(&resp),
         ));
@@ -178,5 +176,6 @@ pub async fn execute_mutation_for_connection(
         }
         MutationLane::Cairn => crate::client::act::extra::exec_cairn_op(&ctx, mutation).await,
         MutationLane::SessionCluster => exec_session_or_slurm(&ctx, mutation).await,
+        MutationLane::Decision(witness) => crate::client::answer_decision(ctx.base, witness).await,
     }
 }

@@ -11,4 +11,4 @@ mod engine;
 mod guard;
 mod matrix;
 mod raster;
-mod seed;
+pub(crate) mod seed;

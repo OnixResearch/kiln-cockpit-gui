@@ -1,7 +1,6 @@
-//! Test-only Catppuccin ANSI SGR color table and style-state decoder.
+//! Catppuccin ANSI SGR color table and style-state decoder.
 
 /// 24-bit sRGB color produced by the pure ANSI SGR parser.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AnsiRgb {
     pub r: u8,
@@ -9,7 +8,6 @@ pub struct AnsiRgb {
     pub b: u8,
 }
 
-#[cfg(test)]
 impl AnsiRgb {
     #[must_use]
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
@@ -18,7 +16,6 @@ impl AnsiRgb {
 }
 
 /// Catppuccin Mocha 16-color ANSI palette matching Herdr's dark terminal aesthetic.
-#[cfg(test)]
 const CATPPUCCIN_ANSI_16: [AnsiRgb; 16] = [
     AnsiRgb::new(69, 71, 90),
     AnsiRgb::new(243, 139, 168),
@@ -38,15 +35,11 @@ const CATPPUCCIN_ANSI_16: [AnsiRgb; 16] = [
     AnsiRgb::new(205, 214, 244),
 ];
 
-#[cfg(test)]
 const XTERM_CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-#[cfg(test)]
 pub(super) const MAX_CSI_SEQUENCE_CHARS: usize = 256;
-#[cfg(test)]
 pub(super) const MAX_OSC_SEQUENCE_CHARS: usize = 8_192;
 
 /// One styled run of visible text parsed from an ANSI terminal capture stream.
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StyledSpan {
     pub text: String,
@@ -57,7 +50,6 @@ pub struct StyledSpan {
     pub italic: bool,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct AnsiStyleState {
     pub(super) fg: Option<AnsiRgb>,
@@ -67,7 +59,6 @@ pub(super) struct AnsiStyleState {
     pub(super) italic: bool,
 }
 
-#[cfg(test)]
 impl AnsiStyleState {
     pub(super) fn reset(&mut self) {
         *self = Self {
@@ -80,7 +71,6 @@ impl AnsiStyleState {
     }
 }
 
-#[cfg(test)]
 #[must_use]
 fn ansi_color_256(index: u8) -> AnsiRgb {
     if let Some(base) = CATPPUCCIN_ANSI_16.get(usize::from(index)) {
@@ -104,13 +94,11 @@ fn ansi_color_256(index: u8) -> AnsiRgb {
     AnsiRgb::new(level, level, level)
 }
 
-#[cfg(test)]
 fn parse_u8_param(raw: Option<&str>) -> Option<u8> {
     raw.and_then(|s| s.parse::<u16>().ok())
         .map(|v| u8::try_from(v.min(255)).unwrap_or(255))
 }
 
-#[cfg(test)]
 fn set_ansi_color(style: &mut AnsiStyleState, is_fg: bool, color: AnsiRgb) {
     if is_fg {
         style.fg = Some(color);
@@ -119,7 +107,6 @@ fn set_ansi_color(style: &mut AnsiStyleState, is_fg: bool, color: AnsiRgb) {
     }
 }
 
-#[cfg(test)]
 fn apply_colon_extended_color(part: &str, style: &mut AnsiStyleState) {
     let mut sub = part.split(':');
     let Some(lead) = sub.next() else {
@@ -162,7 +149,6 @@ fn apply_colon_extended_color(part: &str, style: &mut AnsiStyleState) {
     }
 }
 
-#[cfg(test)]
 fn apply_extended_sgr_color<'a>(
     is_fg: bool,
     iter: &mut impl Iterator<Item = &'a str>,
@@ -190,7 +176,6 @@ fn apply_extended_sgr_color<'a>(
     true
 }
 
-#[cfg(test)]
 pub(super) fn apply_sgr_params(params: &str, style: &mut AnsiStyleState) {
     if params.is_empty() {
         style.reset();

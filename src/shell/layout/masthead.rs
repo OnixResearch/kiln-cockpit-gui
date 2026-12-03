@@ -55,46 +55,85 @@ impl crate::shell::CockpitApp {
             dispatch_tone,
             format!("DISPATCH: {}", self.snapshot.dispatch_state.to_uppercase()),
         );
-        let auth = self.caller_auth_context();
-        let dispatch_btn = iced::widget::button(
-            iced::widget::text(if is_paused { "RESUME" } else { "PAUSE" })
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(11)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .style(crate::theme::action_button_style(p, is_paused))
+        let armed_chord = self
+            .hud
+            .chord_armed(crate::client::unix_now_ms())
+            .then(|| chord_pill(p));
+        let commands_btn = iced::widget::button(header_button_text(format!(
+            "[{}] COMMANDS",
+            crate::views::chrome::PALETTE_KEY_LABEL
+        )))
+        .style(crate::theme::secondary_button_style(p))
         .padding([6, 12])
-        .on_press_maybe(
-            crate::core::prove_dispatch_toggle(&auth, &self.snapshot.dispatch_state, !is_paused)
+        .on_press(crate::shell::Message::Ui(crate::shell::UiMsg::OpenPalette));
+
+        let mut controls: Vec<iced::Element<'_, crate::shell::Message>> = Vec::with_capacity(5);
+        if let Some(pill) = armed_chord {
+            controls.push(pill);
+        }
+        controls.push(commands_btn.into());
+        controls.push(self.render_modules_button(p));
+        controls.push(dispatch_badge);
+        controls.push(self.render_dispatch_button(p, is_paused));
+
+        crate::views::wrap_row(controls)
+            .spacing(8.0)
+            .line_spacing(6.0)
+            .into()
+    }
+
+    /// `GLOBAL PAUSE` (danger) while running, `RESUME DISPATCH` (primary) while paused.
+    fn render_dispatch_button(
+        &self,
+        p: crate::theme::KilnPalette,
+        is_paused: bool,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let auth = self.caller_auth_context();
+        let label = if is_paused {
+            "RESUME DISPATCH"
+        } else {
+            "GLOBAL PAUSE"
+        };
+        let btn = iced::widget::button(header_button_text(label.to_owned()));
+        let btn = if is_paused {
+            btn.style(crate::theme::primary_button_style(p))
+        } else {
+            btn.style(crate::theme::danger_button_style(p))
+        };
+        btn.padding([6, 12])
+            .on_press_maybe(
+                crate::core::prove_dispatch_toggle(
+                    &auth,
+                    &self.snapshot.dispatch_state,
+                    !is_paused,
+                )
                 .ok()
                 .map(|witness| {
                     crate::shell::Message::RequestMutation(
                         crate::core::PendingMutation::DispatchPause { witness },
                     )
                 }),
-        );
-        let chevron = if self.modules_drawer_open { "^" } else { "v" };
-        let modules_btn_label = format!(
+            )
+            .into()
+    }
+
+    fn render_modules_button(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let chevron = if self.modules_drawer_open { "▲" } else { "▼" };
+        let label = format!(
             "MODULES ({}/{}) {chevron}",
             self.modules.enabled_tabs().len(),
             crate::core::COCKPIT_MODULES.len()
         );
-        let modules_btn = iced::widget::button(
-            iced::widget::text(modules_btn_label)
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(11)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .style(crate::theme::action_button_style(
-            p,
-            self.modules_drawer_open,
-        ))
-        .padding([6, 12])
-        .on_press(crate::shell::Message::ToggleModulesDrawer);
-
-        iced::widget::row![modules_btn, dispatch_badge, dispatch_btn]
-            .spacing(8)
-            .align_y(iced::Alignment::Center)
+        iced::widget::button(header_button_text(label))
+            .style(crate::theme::action_button_style(
+                p,
+                self.modules_drawer_open,
+            ))
+            .padding([6, 12])
+            .on_press(crate::shell::Message::ToggleModulesDrawer)
             .into()
     }
 
@@ -102,7 +141,14 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
     ) -> Vec<iced::Element<'_, crate::shell::Message>> {
-        let mut badges: Vec<iced::Element<'_, crate::shell::Message>> = Vec::with_capacity(6);
+        let mut badges: Vec<iced::Element<'_, crate::shell::Message>> = Vec::with_capacity(7);
+        if let Some(meta) = &self.hud.pending_audit_meta {
+            badges.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Info,
+                format!("APPLYING · {} {}", meta.action, meta.target),
+            ));
+        }
         badges.push(self.render_connection_pill(p));
         badges.push(crate::views::signal_badge(
             p,
@@ -196,4 +242,33 @@ impl crate::shell::CockpitApp {
         };
         crate::views::signal_badge(p, fin_tone, fin_label)
     }
+}
+
+fn header_button_text<'a>(label: String) -> iced::widget::Text<'a> {
+    iced::widget::text(label)
+        .font(crate::views::FONT_MONO_BOLD)
+        .size(11)
+        .wrapping(iced::widget::text::Wrapping::None)
+}
+
+/// Inverted-ink pill shown while the `G` jump chord waits for its second key.
+fn chord_pill<'a>(p: crate::theme::KilnPalette) -> iced::Element<'a, crate::shell::Message> {
+    iced::widget::container(
+        iced::widget::text("G -> M/I/C/W/Q/P/A/E/V")
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(11)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([5, 10])
+    .style(move |_theme: &iced::Theme| iced::widget::container::Style {
+        text_color: Some(p.background),
+        background: Some(iced::Background::Color(p.foreground)),
+        border: iced::Border {
+            color: p.foreground,
+            width: 1.0,
+            radius: iced::border::Radius::from(0.0),
+        },
+        shadow: crate::theme::no_shadow(),
+    })
+    .into()
 }

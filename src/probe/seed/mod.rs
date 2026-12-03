@@ -82,6 +82,7 @@ pub(crate) fn dense_cockpit_snapshot() -> Result<crate::core::CockpitSnapshot, S
         slurm_status: Some(terminal::build_slurm_status(now_ms)?),
         hc_connections: terminal::build_hc_connections(now_ms)?,
         hc_connections_rv: 14,
+        decisions: Vec::new(),
     })
 }
 

@@ -1,70 +1,130 @@
-//! Individual enrolled host card composition, pause reason, and telemetry meters.
+//! Dense 36px host ledger row composition and its optional inline detail drawer.
+//!
+//! Each row and the column-label strip are `responsive`, so columns drop by width tier
+//! (REV first, then DRIFT/SLOTS/RAM) instead of crushing the action buttons.
 
+mod actions;
+mod cells;
+mod drawer;
 mod header;
 mod meta;
+mod pulse;
+
+/// Fixed ledger row height so 20+ hosts fit above the fold.
+const ROW_HEIGHT: f32 = 36.0;
+/// Column-label strip height.
+const HEADER_HEIGHT: f32 = 24.0;
+/// Natural column widths; HOST takes the remaining width.
+const COL_STATUS: f32 = 90.0;
+const COL_DRIFT: f32 = 112.0;
+const COL_SLOTS: f32 = 88.0;
+const COL_REV: f32 = 136.0;
+const COL_USAGE: f32 = 96.0;
+/// Fixed action column fitting `RESUME` + `UNDRAIN`.
+const ACTIONS_WIDTH: f32 = 128.0;
+/// Ledger cell spacing.
+const CELL_GAP: f32 = 8.0;
+/// Row widths at which the medium and wide column sets fit beside a usable HOST cell.
+const MEDIUM_MIN_WIDTH: f32 = 760.0;
+const WIDE_MIN_WIDTH: f32 = 960.0;
+
+/// Column set rendered for the available row width.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Tier {
+    /// HOST · STATUS · CPU · ACTIONS.
+    Narrow,
+    /// Adds DRIFT, SLOTS, and RAM.
+    Medium,
+    /// Adds REV.
+    Wide,
+}
+
+/// Telemetry channel rendered by a compact usage cell.
+#[derive(Clone, Copy)]
+enum Usage {
+    Cpu,
+    Ram,
+}
+
+/// Witness-backed `(pause/resume, drain/undrain)` requests for one host row.
+type ActionMsgs = (Option<crate::shell::Message>, Option<crate::shell::Message>);
 
 impl crate::shell::CockpitApp {
-    pub(in crate::views::machines) fn view_machine_card<'a>(
+    /// One host: the dense ledger row plus, when expanded, its detail drawer.
+    pub(in crate::views::machines) fn view_ledger_entry<'a>(
         &'a self,
         p: crate::theme::KilnPalette,
         machine: &'a crate::core::MachineRow,
         auth: &crate::core::CallerAuthContext<'_>,
         unavailable_hosts: &std::collections::BTreeSet<String>,
+        now_ms: u64,
     ) -> iced::Element<'a, crate::shell::Message> {
-        let header = self.view_machine_card_header(p, machine, auth, unavailable_hosts);
-        let meta_row = self.view_machine_card_meta(p, machine, auth);
-        let mut item = iced::widget::column![header, meta_row].spacing(8);
-
-        if !machine.conditions.is_empty() || machine.drift_detail.is_some() {
-            item = self.push_machine_conditions(item, p, machine);
-        }
-
-        if let Some(reason) = &machine.pause_reason {
-            let display_reason = if reason.trim().is_empty() {
-                "(operator pause)"
-            } else {
-                reason.as_str()
-            };
-            item = item.push(
-                iced::widget::text(format!("PAUSE REASON: {display_reason}"))
-                    .font(crate::views::FONT_MONO)
-                    .size(11)
-                    .color(p.warning),
-            );
-        }
-
-        item = item.push(self.view_machine_meters(p, machine));
-
-        iced::widget::container(item)
-            .padding([14, 16])
+        let actions = Self::ledger_action_msgs(machine, auth, unavailable_hosts);
+        let line = crate::views::width_switch(
+            [
+                self.ledger_cells(p, machine, now_ms, actions.clone(), Tier::Narrow),
+                self.ledger_cells(p, machine, now_ms, actions.clone(), Tier::Medium),
+                self.ledger_cells(p, machine, now_ms, actions, Tier::Wide),
+            ],
+            (MEDIUM_MIN_WIDTH, WIDE_MIN_WIDTH),
+        );
+        let row = iced::widget::container(line)
+            .padding([0, 12])
             .width(iced::Length::Fill)
-            .into()
+            .height(iced::Length::Fixed(ROW_HEIGHT));
+        if self.hud.expanded_host.as_deref() == Some(machine.name.as_str()) {
+            iced::widget::column![row, self.view_ledger_detail(p, machine, auth)].into()
+        } else {
+            row.into()
+        }
     }
 
-    fn view_machine_meters<'a>(
-        &self,
+    fn ledger_cells<'a>(
+        &'a self,
         p: crate::theme::KilnPalette,
         machine: &'a crate::core::MachineRow,
+        now_ms: u64,
+        actions: ActionMsgs,
+        tier: Tier,
     ) -> iced::Element<'a, crate::shell::Message> {
-        if let (Some(cpu), Some(mem)) = (machine.cpu_pct, machine.mem_pct) {
-            let smooth_cpu = self.gauges.display(&machine.name, "cpu", cpu);
-            let smooth_mem = self.gauges.display(&machine.name, "mem", mem);
-            let mut meters = iced::widget::row![
-                crate::views::meter_block(p, "CPU", smooth_cpu),
-                crate::views::meter_block(p, "RAM", smooth_mem),
-            ]
-            .spacing(18);
-            if let Some(gpu) = machine.gpu_pct {
-                let smooth_gpu = self.gauges.display(&machine.name, "gpu", gpu);
-                meters = meters.push(crate::views::meter_block(p, "GPU", smooth_gpu));
-            }
-            meters.into()
-        } else {
-            iced::widget::text("NO PRESSURE SAMPLE RECEIVED")
-                .font(crate::views::FONT_MONO)
-                .size(11)
-                .color(p.muted_foreground)
-                .into()
+        let is_expanded = self.hud.expanded_host.as_deref() == Some(machine.name.as_str());
+        let is_medium = tier >= Tier::Medium;
+        let mut line = iced::widget::row![
+            Self::ledger_name_toggle(p, machine, is_expanded),
+            cell(Self::ledger_status_chip(p, machine), COL_STATUS),
+        ];
+        if is_medium {
+            line = line
+                .push(cell(self.ledger_drift_chip(p, machine, now_ms), COL_DRIFT))
+                .push(cell(Self::ledger_slots_text(p, machine), COL_SLOTS));
         }
+        if tier == Tier::Wide {
+            line = line.push(cell(Self::ledger_rev_chip(p, machine), COL_REV));
+        }
+        line = line.push(cell(self.ledger_usage_cell(p, machine, Usage::Cpu), COL_USAGE));
+        if is_medium {
+            line = line.push(cell(self.ledger_usage_cell(p, machine, Usage::Ram), COL_USAGE));
+        }
+        line.push(
+            iced::widget::container(Self::ledger_pause_drain(p, machine, actions))
+                .width(iced::Length::Fixed(ACTIONS_WIDTH))
+                .align_x(iced::alignment::Horizontal::Right),
+        )
+        .spacing(CELL_GAP)
+        .height(iced::Length::Fill)
+        .align_y(iced::Alignment::Center)
+        .into()
     }
+}
+
+/// Fixed-width, vertically centred, clipped ledger cell.
+fn cell(
+    content: iced::Element<'_, crate::shell::Message>,
+    width: f32,
+) -> iced::Element<'_, crate::shell::Message> {
+    iced::widget::container(content)
+        .width(iced::Length::Fixed(width))
+        .align_y(iced::alignment::Vertical::Center)
+        .clip(true)
+        .into()
 }

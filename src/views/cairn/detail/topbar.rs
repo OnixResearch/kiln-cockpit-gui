@@ -17,7 +17,12 @@ fn tab_chips<'a>(
         crate::core::CairnArtifactTab::Tasks,
     ];
     let mut left_items: Vec<iced::Element<'a, crate::shell::Message>> =
-        Vec::with_capacity(artifact_tabs.len() + 3);
+        Vec::with_capacity(artifact_tabs.len() + 4);
+    left_items.push(crate::views::chrome::copy_chip(
+        p,
+        detail.change_id.clone(),
+        detail.change_id.clone(),
+    ));
     left_items.push(crate::views::signal_badge(p, stage_tone, stage_label));
     for tab_kind in artifact_tabs {
         let is_active = app.cairn_artifact_tab == tab_kind;
@@ -72,8 +77,7 @@ pub(super) fn render_header<'a>(
     detail: &'a crate::core::CairnChangeDetailView,
 ) -> iced::Element<'a, crate::shell::Message> {
     let can_save = app.prove_cairn_artifact_save().is_ok();
-    iced::widget::row![
-        tab_chips(app, p, detail),
+    let actions = iced::widget::row![
         iced::widget::button(
             iced::widget::text("SAVE ARTIFACT")
                 .font(crate::views::FONT_MONO_BOLD)
@@ -94,9 +98,12 @@ pub(super) fn render_header<'a>(
         .on_press(crate::shell::Message::CloseCairnInspector),
     ]
     .spacing(6)
-    .align_y(iced::Alignment::Center)
-    .width(iced::Length::Fill)
-    .into()
+    .align_y(iced::Alignment::Center);
+    crate::views::wrap_row(vec![tab_chips(app, p, detail), actions.into()])
+        .spacing(8.0)
+        .line_spacing(6.0)
+        .justify_between(true)
+        .into()
 }
 
 pub(super) fn artifact_editor(

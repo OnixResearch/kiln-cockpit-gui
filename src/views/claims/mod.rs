@@ -202,29 +202,31 @@ impl crate::shell::CockpitApp {
         claim_meta: Option<&crate::core::ClaimItemMeta>,
         now_ms: u64,
     ) -> iced::Element<'a, crate::shell::Message> {
-        let mut title_row = iced::widget::row![crate::views::signal_badge(
-            p,
-            crate::theme::SignalTone::Info,
-            format!("#{}", claim.fence),
-        )]
-        .spacing(8)
-        .align_y(iced::Alignment::Center)
-        .width(iced::Length::Fill);
+        let short_id = crate::core::abbreviate_id(&claim.identity, 8);
+        let fence = format!("#{}", claim.fence);
+        let mut chips: Vec<iced::Element<'a, crate::shell::Message>> = vec![
+            crate::views::signal_badge(p, crate::theme::SignalTone::Info, fence),
+            crate::views::chrome::copy_chip(p, short_id, claim.identity.clone()),
+        ];
 
         if let Some(expires_ms) = claim_meta.and_then(|m| m.expires_ms) {
             let ttl = crate::core::classify_claim_ttl_badge(expires_ms, now_ms);
-            title_row = title_row.push(crate::views::signal_badge(p, ttl.tone, ttl.label));
+            chips.push(crate::views::signal_badge(p, ttl.tone, ttl.label));
         }
-        title_row
-            .push(
-                iced::widget::text(&claim.scope)
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(13)
-                    .color(p.foreground)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(iced::Length::Fill),
-            )
-            .into()
+        iced::widget::column![
+            crate::views::wrap_row(chips)
+                .spacing(6.0)
+                .line_spacing(4.0),
+            iced::widget::text(&claim.scope)
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(13)
+                .color(p.foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(iced::Length::Fill),
+        ]
+        .spacing(4)
+        .width(iced::Length::Fill)
+        .into()
     }
 
     fn prove_claim_actions(

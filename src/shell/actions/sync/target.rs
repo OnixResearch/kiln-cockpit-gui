@@ -35,14 +35,7 @@ impl crate::shell::CockpitApp {
             async move { Box::new(crate::client::fetch_snapshot(&url).await) },
             move |snap| crate::shell::Message::SnapshotLoaded(ep_gen, snap),
         ));
-        if cfg!(not(target_arch = "wasm32")) && self.url.starts_with("https://") {
-            self.sse_listening = true;
-            let sse_url = self.url.clone();
-            tasks.push(crate::shell::entry::async_task(
-                async move { crate::client::wait_next_sse_event(&sse_url).await },
-                move |res| crate::shell::Message::SseEventArrived(ep_gen, res),
-            ));
-        }
+        tasks.extend(self.arm_event_stream(ep_gen));
         iced::Task::batch(tasks)
     }
 

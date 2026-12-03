@@ -273,4 +273,5 @@ pub enum Message {
     RunEgglogOffline,
     EgglogFinished(u64, Result<String, String>),
     ClearEgglogOutput,
+    Ui(crate::shell::UiMsg),
 }

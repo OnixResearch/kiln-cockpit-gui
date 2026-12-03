@@ -107,10 +107,8 @@ fn check_machines_drift_badge() -> Result<(), String> {
         "bare UNKNOWN badge must not appear"
     );
     assert!(
-        texts
-            .iter()
-            .any(|t| t.content.contains("SLOTS 0/0 (UNCONFIGURED)")),
-        "expected unconfigured slot indicator for unavailable 0/0 host"
+        texts.iter().any(|t| t.content.contains("0/0 NO SLOTS")),
+        "expected explicit no-slot indicator for unavailable 0/0 host"
     );
     Ok(())
 }

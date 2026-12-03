@@ -56,6 +56,10 @@ web-sys = { version = "0.3", features = [
     "Performance",
     "Document",
     "HtmlElement",
+    "Element",
+    "History",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
     "console",
 ] }
 
@@ -68,6 +72,15 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+# `strip = true` would drop the `target_features` section wasm-bindgen reads; the web
+# bundle strips debug info and producer metadata in its `wasm-opt -Oz` pass instead.
+strip = "debuginfo"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -188,4 +188,7 @@ pub enum PendingMutation {
         request: kiln_fleet_core::wire_types::HcConnectionRemoveRequest,
         label: String,
     },
+    AnswerDecision {
+        witness: crate::core::upgrade::VerifiedDecisionAnswer,
+    },
 }

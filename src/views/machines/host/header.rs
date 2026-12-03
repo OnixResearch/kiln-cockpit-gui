@@ -1,123 +1,102 @@
-//! Host card header with health/drift badges and pause/drain actions.
+//! Ledger column-label row and the expand-chevron host name toggle.
+
+fn column_label<'a>(
+    p: crate::theme::KilnPalette,
+    text: &'static str,
+    width: iced::Length,
+) -> iced::widget::Text<'a> {
+    iced::widget::text(text)
+        .font(crate::views::FONT_MONO)
+        .size(9)
+        .color(p.muted_foreground)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .width(width)
+}
+
+/// Label strip for one width tier, matching `ledger_cells` column for column.
+fn column_strip<'a>(
+    p: crate::theme::KilnPalette,
+    tier: super::Tier,
+) -> iced::Element<'a, crate::shell::Message> {
+    let fixed = iced::Length::Fixed;
+    let is_medium = tier >= super::Tier::Medium;
+    let mut strip = iced::widget::row![
+        column_label(p, "HOST", iced::Length::Fill),
+        column_label(p, "STATUS", fixed(super::COL_STATUS)),
+    ];
+    if is_medium {
+        strip = strip
+            .push(column_label(p, "DRIFT", fixed(super::COL_DRIFT)))
+            .push(column_label(p, "SLOTS", fixed(super::COL_SLOTS)));
+    }
+    if tier == super::Tier::Wide {
+        strip = strip.push(column_label(p, "REV", fixed(super::COL_REV)));
+    }
+    strip = strip.push(column_label(p, "CPU 60S", fixed(super::COL_USAGE)));
+    if is_medium {
+        strip = strip.push(column_label(p, "RAM 60S", fixed(super::COL_USAGE)));
+    }
+    strip
+        .push(
+            iced::widget::container(column_label(p, "ACTIONS", iced::Length::Shrink))
+                .width(fixed(super::ACTIONS_WIDTH))
+                .align_x(iced::alignment::Horizontal::Right),
+        )
+        .spacing(super::CELL_GAP)
+        .height(iced::Length::Fill)
+        .align_y(iced::Alignment::Center)
+        .into()
+}
 
 impl crate::shell::CockpitApp {
-    pub(super) fn view_machine_card_header<'a>(
-        &'a self,
+    /// Muted mono column labels aligned with the host-row columns of the same tier.
+    pub(in crate::views::machines) fn view_ledger_columns<'a>(
         p: crate::theme::KilnPalette,
-        machine: &'a crate::core::MachineRow,
-        auth: &crate::core::CallerAuthContext<'_>,
-        unavailable_hosts: &std::collections::BTreeSet<String>,
     ) -> iced::Element<'a, crate::shell::Message> {
-        let is_paused = machine.pause_reason.is_some();
-        let is_degraded = crate::core::machine_is_degraded(machine);
-        let identity_items = Self::build_machine_identity_items(p, machine, is_paused);
-        let pause_resume_msg = if is_paused {
-            crate::core::prove_machine_resume(auth, &machine.name, is_degraded)
-                .ok()
-                .map(|witness| {
-                    crate::shell::Message::RequestMutation(
-                        crate::core::PendingMutation::ResumeMachine { witness },
-                    )
-                })
-        } else {
-            crate::core::prove_machine_pause(auth, &machine.name, &[], unavailable_hosts)
-                .ok()
-                .map(|witness| {
-                    crate::shell::Message::RequestMutation(
-                        crate::core::PendingMutation::PauseMachine {
-                            witness,
-                            reason: "kiln-cockpit-gui operator pause".to_owned(),
-                        },
-                    )
-                })
-        };
-        let drain_msg = crate::core::prove_machine_drain(auth, &machine.name, !machine.draining)
-            .ok()
-            .map(|witness| {
-                crate::shell::Message::RequestMutation(crate::core::PendingMutation::DrainMachine {
-                    witness,
-                })
-            });
-
-        iced::widget::row![
-            crate::views::wrap_row(identity_items)
-                .spacing(8.0)
-                .line_spacing(4.0),
-            iced::widget::button(
-                iced::widget::text(if is_paused { "RESUME" } else { "PAUSE" })
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(11)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .style(crate::theme::action_button_style(p, is_paused))
-            .padding([5, 11])
-            .on_press_maybe(pause_resume_msg),
-            iced::widget::button(
-                iced::widget::text(if machine.draining { "UNDRAIN" } else { "DRAIN" })
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(11)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .style(crate::theme::action_button_style(p, machine.draining))
-            .padding([5, 11])
-            .on_press_maybe(drain_msg),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center)
-        .width(iced::Length::Fill)
-        .into()
+        let strip = crate::views::width_switch(
+            [
+                column_strip(p, super::Tier::Narrow),
+                column_strip(p, super::Tier::Medium),
+                column_strip(p, super::Tier::Wide),
+            ],
+            (super::MEDIUM_MIN_WIDTH, super::WIDE_MIN_WIDTH),
+        );
+        iced::widget::container(strip)
+            .padding([0, 12])
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fixed(super::HEADER_HEIGHT))
+            .into()
     }
 
-    fn build_machine_identity_items<'a>(
+    /// `►`/`▼` chevron plus bold host name; toggles the inline detail drawer.
+    pub(super) fn ledger_name_toggle<'a>(
         p: crate::theme::KilnPalette,
         machine: &'a crate::core::MachineRow,
-        is_paused: bool,
-    ) -> Vec<iced::Element<'a, crate::shell::Message>> {
-        let (state_label, tone) = if is_paused {
-            ("PAUSED", crate::theme::SignalTone::Warning)
-        } else if machine.draining {
-            ("DRAINING", crate::theme::SignalTone::Warning)
-        } else if machine.overloaded {
-            ("OVERLOADED", crate::theme::SignalTone::Danger)
-        } else if machine.health.eq_ignore_ascii_case("available") {
-            ("AVAILABLE", crate::theme::SignalTone::Success)
-        } else {
-            ("UNAVAILABLE", crate::theme::SignalTone::Danger)
-        };
-
-        let mut items: Vec<iced::Element<'a, crate::shell::Message>> = vec![
-            iced::widget::text(&machine.name)
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(15)
-                .color(p.foreground)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            crate::views::signal_badge(p, tone, state_label.to_owned()),
-        ];
-
-        if let Some(drift) = &machine.drift_state {
-            let (drift_label, drift_tone) = match drift.as_str() {
-                "in_sync" => ("IN_SYNC".to_owned(), crate::theme::SignalTone::Success),
-                "drifted" => ("DRIFTED".to_owned(), crate::theme::SignalTone::Warning),
-                "degraded" => ("DEGRADED".to_owned(), crate::theme::SignalTone::Danger),
-                "unknown" => (
-                    "DRIFT: UNKNOWN".to_owned(),
-                    crate::theme::SignalTone::Queued,
-                ),
-                other => (
-                    format!("DRIFT: {}", other.to_uppercase()),
-                    crate::theme::SignalTone::Queued,
-                ),
-            };
-            items.push(crate::views::signal_badge(p, drift_tone, drift_label));
-        }
-        if is_paused && machine.draining {
-            items.push(crate::views::signal_badge(
-                p,
-                crate::theme::SignalTone::Warning,
-                "[PAUSED]".to_owned(),
-            ));
-        }
-        items
+        is_expanded: bool,
+    ) -> iced::Element<'a, crate::shell::Message> {
+        let chevron = if is_expanded { "▼" } else { "►" };
+        iced::widget::button(
+            iced::widget::row![
+                iced::widget::text(chevron)
+                    .font(crate::views::FONT_MONO)
+                    .size(9)
+                    .color(p.muted_foreground),
+                iced::widget::text(&machine.name)
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(12)
+                    .color(p.foreground)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        )
+        .style(crate::theme::row_select_button_style(p, is_expanded))
+        .padding([4, 6])
+        .width(iced::Length::Fill)
+        .clip(true)
+        .on_press(crate::shell::Message::Ui(
+            crate::shell::UiMsg::ToggleExpandHost(machine.name.clone()),
+        ))
+        .into()
     }
 }

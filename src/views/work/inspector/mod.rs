@@ -11,6 +11,7 @@ struct MetaLabels<'a> {
     sources: String,
     outcome: &'a str,
     display_id: String,
+    full_id: String,
 }
 
 fn format_meta_labels<'a>(
@@ -67,6 +68,7 @@ fn format_meta_labels<'a>(
         sources,
         outcome,
         display_id,
+        full_id: item_id.to_owned(),
     }
 }
 
@@ -81,12 +83,21 @@ fn metadata_column<'a>(
     };
     iced::widget::column![
         crate::views::wrap_row(vec![
-            iced::widget::text(format!("WORK ID: {}", labels.display_id))
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(11)
-                .color(p.foreground)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
+            iced::widget::row![
+                iced::widget::text("WORK ID")
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(11)
+                    .color(p.foreground)
+                    .wrapping(iced::widget::text::Wrapping::None),
+                crate::views::chrome::copy_chip(
+                    p,
+                    labels.display_id.clone(),
+                    labels.full_id.clone()
+                ),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into(),
             iced::widget::text(format!(
                 "REV: {}  ·  ATTEMPTS: {}  ·  TARGET: {}",
                 labels.rev, labels.attempts, labels.target

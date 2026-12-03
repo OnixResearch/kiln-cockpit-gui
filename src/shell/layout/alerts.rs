@@ -70,7 +70,7 @@ impl crate::shell::CockpitApp {
                         .into(),
                     iced::widget::row![
                         iced::widget::button(
-                            iced::widget::text("CONFIRM")
+                            iced::widget::text("[ENTER] CONFIRM")
                                 .font(crate::views::FONT_MONO_BOLD)
                                 .size(11)
                                 .wrapping(iced::widget::text::Wrapping::None),
@@ -79,7 +79,7 @@ impl crate::shell::CockpitApp {
                         .padding([5, 11])
                         .on_press(crate::shell::Message::ConfirmMutation),
                         iced::widget::button(
-                            iced::widget::text("ESC")
+                            iced::widget::text("[ESC] ABORT")
                                 .font(crate::views::FONT_MONO)
                                 .size(11)
                                 .wrapping(iced::widget::text::Wrapping::None),

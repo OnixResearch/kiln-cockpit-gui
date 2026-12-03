@@ -1,7 +1,7 @@
 //! Exhaustive top-level message dispatcher on `CockpitApp`.
 
 impl crate::shell::CockpitApp {
-    pub(crate) fn update(
+    pub(crate) fn dispatch(
         &mut self,
         message: crate::shell::Message,
     ) -> iced::Task<crate::shell::Message> {
@@ -244,6 +244,7 @@ impl crate::shell::CockpitApp {
             super::Message::RunEgglogOffline => self.on_run_egglog_offline(),
             super::Message::EgglogFinished(g, r) => self.on_egglog_finished(g, r),
             super::Message::ClearEgglogOutput => self.set_none(|s| s.egglog_output = None),
+            super::Message::Ui(msg) => self.on_ui(msg),
             super::Message::SetMergeQueueFilter(f) => self.set_none(|s| s.mq_filter = f),
             super::Message::SelectMergeQueuePr(pr) => self.on_select_mq_pr(pr),
             super::Message::MergeQueuePauseReasonChanged(v) => {

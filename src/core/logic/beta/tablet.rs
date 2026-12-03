@@ -1,14 +1,11 @@
-//! Test-only ANSI SGR stream line parser.
+//! ANSI SGR stream line parser.
 
-#[cfg(test)]
 const MAX_ANSI_PARSED_LINES: usize = 10_000;
 
-#[cfg(test)]
 struct StyledLineBuffer {
     spans: Vec<super::brush::StyledSpan>,
 }
 
-#[cfg(test)]
 impl StyledLineBuffer {
     fn new() -> Self {
         Self { spans: Vec::new() }
@@ -46,7 +43,6 @@ impl StyledLineBuffer {
     }
 }
 
-#[cfg(test)]
 fn consume_osc_or_st_string<I: Iterator<Item = char>>(iter: &mut std::iter::Peekable<I>) {
     for _ in 0..super::brush::MAX_OSC_SEQUENCE_CHARS {
         let Some(ch) = iter.next() else {
@@ -62,7 +58,6 @@ fn consume_osc_or_st_string<I: Iterator<Item = char>>(iter: &mut std::iter::Peek
     }
 }
 
-#[cfg(test)]
 fn consume_escape_sequence<I: Iterator<Item = char>>(
     chars: &mut std::iter::Peekable<I>,
     style: &mut super::brush::AnsiStyleState,
@@ -109,7 +104,6 @@ fn consume_escape_sequence<I: Iterator<Item = char>>(
 /// and 24-bit RGB escapes plus bold/dim/italic/reset to Herdr's Catppuccin dark
 /// terminal palette while safely stripping all non-SGR control and OSC sequences
 /// (including OSC 7501).
-#[cfg(test)]
 #[must_use]
 pub(crate) fn parse_ansi_styled_lines(
     raw: &str,

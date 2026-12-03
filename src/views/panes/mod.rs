@@ -2,6 +2,7 @@
 
 mod badges;
 mod connect;
+mod diff;
 mod groups;
 mod toolbar;
 mod unlinked;

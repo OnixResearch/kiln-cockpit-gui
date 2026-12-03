@@ -1,5 +1,6 @@
 //! Legacy multi-endpoint snapshot assembly for older coordinators lacking `/v1/snapshot`.
 
+#[derive(Default)]
 struct LegacyAuxData {
     dispatch_val: Option<serde_json::Value>,
     dispatch_state: String,
@@ -77,12 +78,7 @@ async fn fetch_legacy_aux(
             workload_identity,
             projects,
             cairn_changes,
-            whoami: None,
-            fairness: None,
-            presence: Vec::new(),
-            slurm_status: None,
-            hc_connections: Vec::new(),
-            hc_connections_rv: 0,
+            ..LegacyAuxData::default()
         },
     )
     .await
@@ -102,14 +98,13 @@ async fn fetch_legacy_aux_tail(
     aux.presence = crate::client::query::aux::fetch_presence(ctx.base_url, ctx.prefix)
         .await
         .unwrap_or_else(|| prev.map(|s| s.presence.clone()).unwrap_or_default());
-    aux.slurm_status = match crate::client::query::queue::fetch_slurm_status_global(ctx.base_url)
-        .await
-    {
-        Some(crate::core::FetchOutcome::Modified(s)) => s,
-        Some(crate::core::FetchOutcome::NotModified) | None => {
-            prev.and_then(|s| s.slurm_status.clone())
-        }
-    };
+    aux.slurm_status =
+        match crate::client::query::queue::fetch_slurm_status_global(ctx.base_url).await {
+            Some(crate::core::FetchOutcome::Modified(s)) => s,
+            Some(crate::core::FetchOutcome::NotModified) | None => {
+                prev.and_then(|s| s.slurm_status.clone())
+            }
+        };
     let (hc_connections, hc_connections_rv) =
         match crate::client::query::nodes::fetch_hc_connections_global(ctx.base_url).await {
             Some(crate::core::FetchOutcome::Modified(list)) => (list.connections, list.rv),
@@ -145,21 +140,10 @@ fn decode_legacy_work(
             let (work_meta, work_summary) = crate::core::parse_work_meta_and_summary(val);
             (work, work_meta, work_summary)
         }
-        Ok(crate::core::FetchOutcome::NotModified) => prev.map_or_else(
-            || {
-                (
-                    Vec::new(),
-                    std::collections::BTreeMap::new(),
-                    crate::core::WorkQueueSummary::default(),
-                )
-            },
-            |s| (s.work.clone(), s.work_meta.clone(), s.work_summary.clone()),
-        ),
-        Err(_) => (
-            Vec::new(),
-            std::collections::BTreeMap::new(),
-            crate::core::WorkQueueSummary::default(),
-        ),
+        Ok(crate::core::FetchOutcome::NotModified) => prev.map_or_else(Default::default, |s| {
+            (s.work.clone(), s.work_meta.clone(), s.work_summary.clone())
+        }),
+        Err(_) => Default::default(),
     }
 }
 
@@ -250,11 +234,7 @@ fn assemble_legacy_snapshot(
         panes: core.panes,
         pane_meta: core.pane_meta,
         dispatch_state: aux.dispatch_state,
-        error: None,
         observed_at_ms: now_ms,
-        head_rv: 0,
-        finalizers: Vec::new(),
-        finalizer_pending_keys: std::collections::BTreeMap::new(),
         reconcile_plan: aux.reconcile_plan,
         tokens: aux.tokens,
         approvals: aux.approvals,
@@ -268,6 +248,7 @@ fn assemble_legacy_snapshot(
         slurm_status: aux.slurm_status,
         hc_connections: aux.hc_connections,
         hc_connections_rv: aux.hc_connections_rv,
+        ..crate::core::CockpitSnapshot::default()
     }
 }
 
