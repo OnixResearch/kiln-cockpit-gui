@@ -33,6 +33,10 @@ fn stage_bar<'a>(
             crate::core::CairnStageFilter::Ready,
             format!("READY ({})", counts.ready),
         ),
+        (
+            crate::core::CairnStageFilter::Completed,
+            format!("COMPLETED ({})", counts.completed),
+        ),
         (crate::core::CairnStageFilter::Archived, archived_label),
     ];
 

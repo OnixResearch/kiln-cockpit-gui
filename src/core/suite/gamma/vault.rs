@@ -11,11 +11,25 @@ fn sample_cairn_changes_json() -> serde_json::Value {
                 "has_proposal": true,
                 "has_design": true,
                 "has_tasks": true,
-                "task_done": 3,
-                "task_total": 3,
+                "task_done": 2,
+                "task_total": 4,
                 "depends_on": ["base-api"],
                 "summary": "Full Cairn UI",
                 "updated_ms": 200
+            },
+            {
+                "repository": "onixresearch/kiln",
+                "change_id": "done-change",
+                "stage": "ready",
+                "archived": false,
+                "has_proposal": true,
+                "has_design": true,
+                "has_tasks": true,
+                "task_done": 3,
+                "task_total": 3,
+                "depends_on": [],
+                "summary": "All tasks complete awaiting archive",
+                "updated_ms": 175
             },
             {
                 "repository": "onixresearch/kiln",
@@ -89,12 +103,13 @@ fn parses_projects_json_positive_and_negative() {
 fn parses_and_filters_cairn_changes_and_tones() {
     let changes_val = sample_cairn_changes_json();
     let changes = crate::core::parse_cairn_changes_json(&changes_val);
-    assert_eq!(changes.len(), 3);
+    assert_eq!(changes.len(), 4);
     let counts = crate::core::summarize_cairn_stages(&changes);
-    assert_eq!(counts.total, 3);
+    assert_eq!(counts.total, 4);
     assert_eq!(counts.total_active, 2);
     assert_eq!(counts.ready, 1);
     assert_eq!(counts.design, 1);
+    assert_eq!(counts.completed, 1);
     assert_eq!(counts.archived, 1);
 
     assert_eq!(
@@ -124,6 +139,18 @@ fn parses_and_filters_cairn_changes_and_tones() {
     assert_eq!(
         ready_only.first().map(|c| c.change_id.as_str()),
         Some("add-cairn-ui")
+    );
+
+    let completed_only = crate::core::filter_cairn_changes(
+        &changes,
+        crate::core::CairnStageFilter::Completed,
+        None,
+        "",
+    );
+    assert_eq!(completed_only.len(), 1);
+    assert_eq!(
+        completed_only.first().map(|c| c.change_id.as_str()),
+        Some("done-change")
     );
 
     let archived_only = crate::core::filter_cairn_changes(

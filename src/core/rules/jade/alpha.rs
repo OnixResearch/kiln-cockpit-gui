@@ -31,6 +31,10 @@ pub fn summarize_cairn_stages(
             counts.archived = counts.archived.saturating_add(1);
             continue;
         }
+        if crate::core::cairn_change_tasks_complete(c) {
+            counts.completed = counts.completed.saturating_add(1);
+            continue;
+        }
         counts.total_active = counts.total_active.saturating_add(1);
         match c.stage.to_ascii_lowercase().as_str() {
             "ready" => counts.ready = counts.ready.saturating_add(1),
@@ -95,20 +99,22 @@ pub fn filter_cairn_changes<'a>(
                 return false;
             }
             let is_archived = c.archived || c.stage.eq_ignore_ascii_case("archived");
+            let is_completed = !is_archived && crate::core::cairn_change_tasks_complete(c);
             let is_stage_ok = match stage {
-                crate::core::CairnStageFilter::All => !is_archived,
+                crate::core::CairnStageFilter::All => !is_archived && !is_completed,
+                crate::core::CairnStageFilter::Completed => is_completed,
                 crate::core::CairnStageFilter::Archived => is_archived,
                 crate::core::CairnStageFilter::Proposal => {
-                    !is_archived && c.stage.eq_ignore_ascii_case("proposal")
+                    !is_archived && !is_completed && c.stage.eq_ignore_ascii_case("proposal")
                 }
                 crate::core::CairnStageFilter::Design => {
-                    !is_archived && c.stage.eq_ignore_ascii_case("design")
+                    !is_archived && !is_completed && c.stage.eq_ignore_ascii_case("design")
                 }
                 crate::core::CairnStageFilter::Tasks => {
-                    !is_archived && c.stage.eq_ignore_ascii_case("tasks")
+                    !is_archived && !is_completed && c.stage.eq_ignore_ascii_case("tasks")
                 }
                 crate::core::CairnStageFilter::Ready => {
-                    !is_archived && c.stage.eq_ignore_ascii_case("ready")
+                    !is_archived && !is_completed && c.stage.eq_ignore_ascii_case("ready")
                 }
             };
             if !is_stage_ok {

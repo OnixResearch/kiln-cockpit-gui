@@ -21,12 +21,13 @@ const MQ_FILTERS: [crate::core::MergeQueueFilter; 5] = [
     crate::core::MergeQueueFilter::Skipped,
     crate::core::MergeQueueFilter::GreenUnder2h,
 ];
-const CAIRN_FILTERS: [crate::core::CairnStageFilter; 6] = [
+const CAIRN_FILTERS: [crate::core::CairnStageFilter; 7] = [
     crate::core::CairnStageFilter::All,
     crate::core::CairnStageFilter::Proposal,
     crate::core::CairnStageFilter::Design,
     crate::core::CairnStageFilter::Tasks,
     crate::core::CairnStageFilter::Ready,
+    crate::core::CairnStageFilter::Completed,
     crate::core::CairnStageFilter::Archived,
 ];
 

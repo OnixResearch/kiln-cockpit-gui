@@ -20,13 +20,13 @@ fn build_subtitle(
     };
     if total_matching > visible_len {
         format!(
-            "SHOWING {visible_len} OF {total_matching} · {} ACTIVE · {} READY · {archived_subtitle}",
-            counts.total_active, counts.ready,
+            "SHOWING {visible_len} OF {total_matching} · {} ACTIVE · {} COMPLETED · {archived_subtitle}",
+            counts.total_active, counts.completed,
         )
     } else {
         format!(
-            "{total_matching} MATCHING · {} ACTIVE · {} READY · {archived_subtitle}",
-            counts.total_active, counts.ready,
+            "{total_matching} MATCHING · {} ACTIVE · {} COMPLETED · {archived_subtitle}",
+            counts.total_active, counts.completed,
         )
     }
 }
@@ -94,17 +94,22 @@ fn pagination_bar(
 
 fn scope_changes(
     app: &crate::shell::CockpitApp,
-    is_showing_archived: bool,
+    stage_filter: crate::core::CairnStageFilter,
 ) -> Vec<crate::core::CairnChangeSummaryView> {
     app.snapshot
         .cairn_changes
         .iter()
         .filter(|change| {
             let is_arch = change.archived || change.stage.eq_ignore_ascii_case("archived");
-            if is_showing_archived {
-                is_arch
-            } else {
-                !is_arch
+            let is_done = !is_arch && crate::core::cairn_change_tasks_complete(change);
+            match stage_filter {
+                crate::core::CairnStageFilter::Archived => is_arch,
+                crate::core::CairnStageFilter::Completed => is_done,
+                crate::core::CairnStageFilter::All
+                | crate::core::CairnStageFilter::Proposal
+                | crate::core::CairnStageFilter::Design
+                | crate::core::CairnStageFilter::Tasks
+                | crate::core::CairnStageFilter::Ready => !is_arch && !is_done,
             }
         })
         .cloned()
@@ -162,8 +167,7 @@ pub(super) fn render_panel(
 ) -> iced::Element<'_, crate::shell::Message> {
     let auth = app.caller_auth_context();
     let counts = crate::core::summarize_cairn_stages(&app.snapshot.cairn_changes);
-    let is_showing_archived = app.cairn_stage_filter == crate::core::CairnStageFilter::Archived;
-    let scoped = scope_changes(app, is_showing_archived);
+    let scoped = scope_changes(app, app.cairn_stage_filter);
     let top_repos = crate::core::summarize_cairn_repos(&scoped);
     let filtered_all = crate::core::filter_cairn_changes(
         &app.snapshot.cairn_changes,

@@ -173,6 +173,7 @@ pub enum CairnStageFilter {
     Design,
     Tasks,
     Ready,
+    Completed,
     Archived,
 }
 
@@ -216,6 +217,7 @@ pub struct CairnStageCounts {
     pub design: usize,
     pub tasks: usize,
     pub ready: usize,
+    pub completed: usize,
     pub archived: usize,
 }
 
