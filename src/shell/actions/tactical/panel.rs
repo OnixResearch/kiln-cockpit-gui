@@ -27,7 +27,7 @@ pub(crate) struct PendingAuditMeta {
     pub(crate) decision_id: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct HudState {
     pub(crate) chord: crate::core::upgrade::KeyChordState,
     pub(crate) palette_open: bool,
@@ -59,9 +59,67 @@ pub(crate) struct HudState {
     pub(crate) log_job: Option<String>,
     /// Tick before which the browser watch stream is not retried after a failure.
     pub(crate) stream_retry_tick: u64,
+    /// Pan/zoom camera for the spatial factory floor.
+    pub(crate) factory_camera: crate::core::factory::ViewportCamera,
+    /// Selected entity in the right-edge tactical inspector.
+    pub(crate) factory_selected: Option<crate::core::factory::EntityId>,
+    /// Continuous animation clock (seconds) driving live conduit packets.
+    pub(crate) factory_phase_secs: f32,
+    /// Toggle live 60 FPS conduit pulse motion on the factory floor.
+    pub(crate) factory_anim_enabled: bool,
+    /// Cached static schematic layer (grid, conduits, entity blocks).
+    pub(crate) factory_static_cache: iced::widget::canvas::Cache,
+    /// Dynamic animation layer (moving bus packets, pulse rings, hover tooltip).
+    pub(crate) factory_dynamic_cache: iced::widget::canvas::Cache,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            chord: crate::core::upgrade::KeyChordState::default(),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            help_open: false,
+            rail_compact: false,
+            debug_hud: false,
+            telemetry: crate::core::upgrade::TelemetryHistory::default(),
+            expanded_host: None,
+            log_search: String::new(),
+            log_collapsed: std::collections::BTreeSet::new(),
+            log_anchor: None,
+            log_range: None,
+            log_page_offset: 0,
+            decision_drafts: std::collections::BTreeMap::new(),
+            audit: crate::core::upgrade::AuditTimeline::default(),
+            audit_filter: String::new(),
+            pending_audit_meta: None,
+            pane_show_diff: false,
+            audit_awaiting_rv: None,
+            synced_route: None,
+            announced: String::new(),
+            log_job: None,
+            stream_retry_tick: 0,
+            factory_camera: crate::core::factory::ViewportCamera::default(),
+            factory_selected: None,
+            factory_phase_secs: 0.0,
+            factory_anim_enabled: true,
+            factory_static_cache: iced::widget::canvas::Cache::new(),
+            factory_dynamic_cache: iced::widget::canvas::Cache::new(),
+        }
+    }
 }
 
 impl HudState {
+    /// Whether the spatial factory floor needs a 60 FPS animation frame tick.
+    #[must_use]
+    pub(crate) fn factory_animating(&self) -> bool {
+        let cam = &self.factory_camera;
+        let is_easing = (cam.target_pan_x - cam.pan_x).abs() >= 0.25
+            || (cam.target_pan_y - cam.pan_y).abs() >= 0.25
+            || (cam.target_zoom - cam.zoom).abs() >= 0.002;
+        self.factory_anim_enabled || is_easing
+    }
     /// Reset per-job log viewer state when another Slurm job is inspected.
     pub(crate) fn reset_log_view(&mut self, job: Option<String>) {
         self.log_job = job;

@@ -4,6 +4,7 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CockpitTab {
+    Factory,
     Machines,
     Inbox,
     Claims,
@@ -20,6 +21,7 @@ impl CockpitTab {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Factory => "factory",
             Self::Machines => "machines",
             Self::Inbox => "inbox",
             Self::Claims => "claims",
@@ -36,6 +38,7 @@ impl CockpitTab {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let normalized = raw.trim().to_ascii_lowercase();
         match normalized.as_str() {
+            "factory" | "floor" | "map" => Ok(Self::Factory),
             "machines" => Ok(Self::Machines),
             "inbox" => Ok(Self::Inbox),
             "claims" => Ok(Self::Claims),
@@ -46,7 +49,7 @@ impl CockpitTab {
             "editor" => Ok(Self::Editor),
             "egglog" => Ok(Self::Egglog),
             other => Err(format!(
-                "unknown view '{other}' (expected machines, inbox, claims, work, merge_queue, panes, cairn, editor, or egglog)"
+                "unknown view '{other}' (expected factory, machines, inbox, claims, work, merge_queue, panes, cairn, editor, or egglog)"
             )),
         }
     }
@@ -56,6 +59,7 @@ impl CockpitTab {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
+            Self::Factory => Self::Machines,
             Self::Machines => Self::Inbox,
             Self::Inbox => Self::Claims,
             Self::Claims => Self::Work,
@@ -64,7 +68,7 @@ impl CockpitTab {
             Self::Panes => Self::Cairn,
             Self::Cairn => Self::Editor,
             Self::Editor => Self::Egglog,
-            Self::Egglog => Self::Machines,
+            Self::Egglog => Self::Factory,
         }
     }
 }
@@ -85,7 +89,16 @@ pub struct CockpitModuleSpec {
 ///
 /// `Egglog` is opt-in (`default_enabled: false`) so the default cockpit loads the 8 core
 /// Factory views (`Machines`, `Inbox`, `Claims`, `Work`, `MergeQueue`, `Panes`, `Cairn`, `Editor`).
-pub const COCKPIT_MODULES: [CockpitModuleSpec; 9] = [
+pub const COCKPIT_MODULES: [CockpitModuleSpec; 10] = [
+    CockpitModuleSpec {
+        tab: CockpitTab::Factory,
+        id: "factory",
+        label: "Factory Floor",
+        short_label: "FACTORY",
+        kicker: "SPATIAL TOPOLOGY · LIVE 60 FPS GPU FLOOR",
+        title: "Kiln Factory Floor",
+        default_enabled: true,
+    },
     CockpitModuleSpec {
         tab: CockpitTab::Machines,
         id: "machines",
@@ -173,6 +186,7 @@ pub const COCKPIT_MODULES: [CockpitModuleSpec; 9] = [
 #[must_use]
 pub const fn module_spec(tab: CockpitTab) -> &'static CockpitModuleSpec {
     let [
+        factory,
         machines,
         inbox,
         claims,
@@ -184,6 +198,7 @@ pub const fn module_spec(tab: CockpitTab) -> &'static CockpitModuleSpec {
         egglog,
     ] = &COCKPIT_MODULES;
     match tab {
+        CockpitTab::Factory => factory,
         CockpitTab::Machines => machines,
         CockpitTab::Inbox => inbox,
         CockpitTab::Claims => claims,

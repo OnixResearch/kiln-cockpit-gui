@@ -49,9 +49,12 @@ pub fn wasm_main() {
     let system_clock: boot::SystemClockFn = web_time::SystemTime::now;
     boot::install(boot::ProcessEnv::default(), system_clock);
     let initial_url = shell::browser_origin_url();
-    let modules = shell::load_persisted_modules().unwrap_or_default();
+    let mut modules = shell::load_persisted_modules().unwrap_or_default();
+    if !modules.is_enabled(core::CockpitTab::Factory) {
+        let _ = modules.toggle(core::CockpitTab::Factory);
+    }
     let routed_tab = shell::webnav::read_initial_browser_route()
-        .map_or(core::CockpitTab::Machines, |route| route.tab);
+        .map_or(core::CockpitTab::Factory, |route| route.tab);
     let initial_tab = modules.ensure_active_tab(routed_tab);
     if let Err(err) = iced::application(
         shell::CockpitApp::title,

@@ -31,11 +31,11 @@ pub use surfaces::{
     signal_badge_style, table_head_style, terminal_panel_style,
 };
 pub use tokens::{
-    BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_FG, SIDEBAR_MUTED,
+    BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_BG, SIDEBAR_FG, SIDEBAR_MUTED,
     aligned_canvas_text, canvas_text, hex, hex_alpha, no_shadow, solid_stroke, square_border,
 };
 pub use triggers::{
-    action_button_style, danger_button_style, ghost_button_style, primary_button_style,
-    row_select_button_style, secondary_button_style, sidebar_control_button_style,
-    sidebar_nav_button_style,
+    action_button_style, button_style, danger_button_style, ghost_button_style,
+    primary_button_style, row_select_button_style, secondary_button_style,
+    sidebar_control_button_style, sidebar_nav_button_style,
 };

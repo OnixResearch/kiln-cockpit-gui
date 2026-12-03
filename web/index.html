@@ -278,12 +278,25 @@
       });
       observer.observe(document.body, { childList: true, subtree: true });
 
-      import("./kiln_cockpit_gui.js")
-        .then((mod) => mod.default())
-        .then(() => {
-          hideOverlay();
-        })
-        .catch((err) => {
+      // wgpu 0.19 selects WebGPU whenever navigator.gpu is defined, even if
+      // requestAdapter() returns null (e.g., Linux Chromium without Vulkan WebGPU).
+      // Probe once before WASM boot so browsers without a WebGPU adapter cleanly
+      // use GPU WebGL2 instead of failing adapter creation.
+      const bootCockpit = async () => {
+        if (typeof navigator !== "undefined" && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
+          const adapter = await navigator.gpu.requestAdapter().catch(() => null);
+          if (!adapter) {
+            try {
+              Object.defineProperty(navigator, "gpu", { value: undefined, configurable: true });
+            } catch (_) {}
+          }
+        }
+        const mod = await import("./kiln_cockpit_gui.js");
+        await mod.default();
+        hideOverlay();
+      };
+
+      bootCockpit().catch((err) => {
           const msg = String(err || "");
           if (msg.includes("Using exceptions for control flow")) {
             hideOverlay();

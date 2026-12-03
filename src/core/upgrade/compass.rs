@@ -4,7 +4,8 @@
 /// Window in which a pending `g` chord accepts its second key.
 pub const CHORD_TIMEOUT_MS: u64 = 1_200;
 /// Second keys of `g` chords and the tab each one jumps to.
-pub const CHORD_BINDINGS: [(&str, crate::core::CockpitTab); 9] = [
+pub const CHORD_BINDINGS: [(&str, crate::core::CockpitTab); 10] = [
+    ("f", crate::core::CockpitTab::Factory),
     ("m", crate::core::CockpitTab::Machines),
     ("i", crate::core::CockpitTab::Inbox),
     ("c", crate::core::CockpitTab::Claims),

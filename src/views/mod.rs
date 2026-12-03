@@ -10,6 +10,7 @@ pub(crate) mod chrome;
 pub mod claims;
 pub mod editor;
 pub mod egglog;
+pub(crate) mod factory;
 pub(crate) mod inbox;
 pub(crate) mod logs;
 pub mod machines;
@@ -101,6 +102,7 @@ pub(crate) fn render_active_view(
     p: crate::theme::KilnPalette,
 ) -> iced::Element<'_, crate::shell::Message> {
     match app.tab {
+        crate::core::CockpitTab::Factory => app.render_factory_hud(p),
         crate::core::CockpitTab::Machines => app.view_machines(p),
         crate::core::CockpitTab::Inbox => inbox::render_board(app, p),
         crate::core::CockpitTab::Claims => app.view_claims(p),

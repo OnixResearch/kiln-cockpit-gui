@@ -117,6 +117,12 @@ impl crate::shell::CockpitApp {
         tab: crate::core::CockpitTab,
     ) -> Option<iced::Color> {
         match tab {
+            crate::core::CockpitTab::Factory => self
+                .snapshot
+                .machines
+                .iter()
+                .any(|m| m.overloaded || !m.health.eq_ignore_ascii_case("available"))
+                .then_some(crate::theme::BRAND_RED),
             crate::core::CockpitTab::Inbox => crate::core::upgrade::build_inbox_items(&self.snapshot)
                 .iter()
                 .any(|item| item.urgency == crate::core::upgrade::InboxUrgency::Critical)
@@ -144,6 +150,7 @@ impl crate::shell::CockpitApp {
         active_attempts: usize,
     ) -> String {
         match tab {
+            crate::core::CockpitTab::Factory => "MAP".to_owned(),
             crate::core::CockpitTab::Machines => format!("{}", self.snapshot.machines.len()),
             crate::core::CockpitTab::Inbox => {
                 format!(

@@ -16,7 +16,19 @@ impl crate::shell::CockpitApp {
             self.fps_estimate = self.fps_estimate * 0.85 + instant_fps * 0.15;
         }
         self.gauges.step(dt);
-        if !self.gauges.is_animating() {
+        if self.tab == crate::core::CockpitTab::Factory {
+            if self.hud.factory_anim_enabled {
+                self.hud.factory_phase_secs = (self.hud.factory_phase_secs + dt).rem_euclid(600.0);
+                self.hud.factory_dynamic_cache.clear();
+            }
+            if crate::core::factory::step_camera_ease(&mut self.hud.factory_camera, dt) {
+                self.hud.factory_static_cache.clear();
+                self.hud.factory_dynamic_cache.clear();
+            }
+        }
+        let is_running = self.gauges.is_animating()
+            || (self.tab == crate::core::CockpitTab::Factory && self.hud.factory_animating());
+        if !is_running {
             self.last_frame = None;
         }
         iced::Task::none()

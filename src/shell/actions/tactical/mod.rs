@@ -62,16 +62,23 @@ impl crate::shell::CockpitApp {
         message: crate::shell::Message,
     ) -> iced::Task<crate::shell::Message> {
         let is_frame = matches!(message, crate::shell::Message::Frame(_));
+        let is_theme = matches!(message, crate::shell::Message::ToggleTheme);
         let effect = self.effect_of(&message);
         if matches!(effect, Effect::Confirm) {
             self.stage_audit_meta();
         }
         let mut task = self.dispatch(message);
+        if is_theme {
+            self.hud.factory_static_cache.clear();
+            self.hud.factory_dynamic_cache.clear();
+        }
         match effect {
             Effect::Snapshot => {
                 self.hud
                     .telemetry
                     .record_snapshot(&self.snapshot.machines, self.snapshot.observed_at_ms);
+                self.hud.factory_static_cache.clear();
+                self.hud.factory_dynamic_cache.clear();
                 self.flush_awaiting_audit(Some(self.snapshot.head_rv));
                 if let Some(stream) = self.arm_event_stream(self.endpoint_gen) {
                     task = iced::Task::batch([task, stream]);
@@ -127,6 +134,71 @@ impl crate::shell::CockpitApp {
                 self.copy_to_clipboard("audit log", export)
             }
             UiMsg::TogglePaneDiff => self.set_none(|s| s.hud.pane_show_diff = !s.hud.pane_show_diff),
+            UiMsg::FactoryPan { dx, dy } => self.set_none(|s| {
+                crate::core::factory::pan_camera(&mut s.hud.factory_camera, dx, dy);
+                s.hud.factory_static_cache.clear();
+                s.hud.factory_dynamic_cache.clear();
+            }),
+            UiMsg::FactoryZoom {
+                anchor_x,
+                anchor_y,
+                factor,
+            } => self.set_none(|s| {
+                crate::core::factory::zoom_camera_at(
+                    &mut s.hud.factory_camera,
+                    crate::core::factory::ScreenPoint {
+                        x: anchor_x,
+                        y: anchor_y,
+                    },
+                    factor,
+                );
+                s.hud.factory_static_cache.clear();
+                s.hud.factory_dynamic_cache.clear();
+            }),
+            UiMsg::FactorySelect(entity) => self.set_none(|s| {
+                s.hud.factory_selected = entity;
+                s.hud.factory_static_cache.clear();
+            }),
+            UiMsg::FactorySnap(entity) => self.set_none(|s| {
+                let now_ms = crate::client::unix_now_ms();
+                let scene = crate::core::factory::build_scene(
+                    &s.snapshot,
+                    &s.hud.telemetry,
+                    now_ms,
+                );
+                crate::core::factory::snap_camera_to_entity(
+                    &mut s.hud.factory_camera,
+                    &scene,
+                    &entity,
+                    crate::core::factory::CameraSpan {
+                        width: 1400.0,
+                        height: 900.0,
+                    },
+                );
+                s.hud.factory_selected = Some(entity);
+                s.hud.factory_static_cache.clear();
+            }),
+            UiMsg::FactoryFit => self.set_none(|s| {
+                let now_ms = crate::client::unix_now_ms();
+                let scene = crate::core::factory::build_scene(
+                    &s.snapshot,
+                    &s.hud.telemetry,
+                    now_ms,
+                );
+                crate::core::factory::fit_bounds(
+                    &mut s.hud.factory_camera,
+                    &scene,
+                    crate::core::factory::CameraSpan {
+                        width: 1400.0,
+                        height: 900.0,
+                    },
+                );
+                s.hud.factory_static_cache.clear();
+            }),
+            UiMsg::FactoryToggleAnim => self.set_none(|s| {
+                s.hud.factory_anim_enabled = !s.hud.factory_anim_enabled;
+                s.hud.factory_dynamic_cache.clear();
+            }),
         }
     }
 

@@ -38,7 +38,7 @@ portable-pty = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "advanced", "canvas"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "webgl", "tiny-skia", "advanced", "canvas"] }
 instant = { version = "0.1", features = ["wasm-bindgen"] }
 js-sys = "0.3"
 wasm-bindgen = "=0.2.130"

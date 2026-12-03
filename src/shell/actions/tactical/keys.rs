@@ -75,6 +75,13 @@ impl crate::shell::CockpitApp {
             self.tab,
             crate::core::CockpitTab::Editor | crate::core::CockpitTab::Egglog
         );
+        if is_plain
+            && !is_text_surface
+            && !self.hud.chord_armed(crate::client::unix_now_ms())
+            && let Some(task) = self.on_factory_or_hotbar_key(key)
+        {
+            return Some(task);
+        }
         let event = crate::core::upgrade::WebKeyEvent {
             key: key_name(key),
             ctrl_or_cmd: is_ctrl_or_cmd(modifiers),
@@ -123,13 +130,54 @@ impl crate::shell::CockpitApp {
         }
     }
 
-    /// Close the help overlay or collapse the expanded host; `true` when consumed.
+    /// Close the help overlay or selected factory entity; `true` when consumed.
     pub(crate) fn unwind_hud_escape(&mut self) -> bool {
         self.hud.chord = crate::core::upgrade::KeyChordState::default();
         if self.hud.help_open {
             self.hud.help_open = false;
             return true;
         }
+        if self.tab == crate::core::CockpitTab::Factory && self.hud.factory_selected.is_some() {
+            self.hud.factory_selected = None;
+            self.hud.factory_static_cache.clear();
+            return true;
+        }
         false
+    }
+
+    fn on_factory_or_hotbar_key(
+        &mut self,
+        key: &iced::keyboard::Key,
+    ) -> Option<iced::Task<crate::shell::Message>> {
+        if self.tab == crate::core::CockpitTab::Factory
+            && matches!(key, iced::keyboard::Key::Named(iced::keyboard::key::Named::Space))
+        {
+            return Some(self.on_ui(crate::shell::UiMsg::FactoryToggleAnim));
+        }
+        let iced::keyboard::Key::Character(ch) = key else {
+            return None;
+        };
+        let s = ch.as_str();
+        if matches!(s, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+            && let Ok(slot) = s.parse::<usize>()
+            && let Some(target) = self
+                .modules
+                .enabled_tabs()
+                .get(slot.saturating_sub(1))
+                .copied()
+        {
+            return Some(self.select_tab(target));
+        }
+        if self.tab != crate::core::CockpitTab::Factory {
+            return None;
+        }
+        match s {
+            "w" | "W" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: 0.0, dy: 64.0 })),
+            "s" | "S" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: 0.0, dy: -64.0 })),
+            "a" | "A" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: 64.0, dy: 0.0 })),
+            "d" | "D" => Some(self.on_ui(crate::shell::UiMsg::FactoryPan { dx: -64.0, dy: 0.0 })),
+            "f" | "F" | "0" => Some(self.on_ui(crate::shell::UiMsg::FactoryFit)),
+            _ => None,
+        }
     }
 }

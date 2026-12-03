@@ -56,7 +56,7 @@ fn run_seed_episode(
             super::super::engine::verify::inspect_app_view(&app, viewport, tags, &ctx),
         );
     }
-    if crate::core::COCKPIT_MODULES.len() != 9 {
+    if crate::core::COCKPIT_MODULES.len() != 10 {
         return Err("unexpected COCKPIT_MODULES count".to_owned());
     }
     Ok(steps)

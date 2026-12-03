@@ -10,13 +10,17 @@ mod strip;
 impl crate::shell::CockpitApp {
     pub(crate) fn view(&self) -> iced::Element<'_, crate::shell::Message> {
         let p = crate::theme::KilnPalette::for_mode(self.dark_mode);
-        let sidebar = self.render_sidebar(p);
-        let workspace = self.render_workspace(p);
-        let shell = iced::widget::row![sidebar, workspace]
-            .width(iced::Length::Fill)
-            .height(iced::Length::Fill);
+        let shell: iced::Element<'_, crate::shell::Message> =
+            if self.tab == crate::core::CockpitTab::Factory {
+                self.render_factory_hud(p)
+            } else {
+                iced::widget::row![self.render_sidebar(p), self.render_workspace(p)]
+                    .width(iced::Length::Fill)
+                    .height(iced::Length::Fill)
+                    .into()
+            };
         if !(self.hud.palette_open || self.hud.help_open) {
-            return shell.into();
+            return shell;
         }
         iced::widget::stack![shell, self.render_overlay(p)]
             .width(iced::Length::Fill)

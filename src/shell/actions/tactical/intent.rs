@@ -40,4 +40,17 @@ pub enum UiMsg {
     AuditFilterChanged(String),
     CopyAuditExport,
     TogglePaneDiff,
+    FactoryPan {
+        dx: f32,
+        dy: f32,
+    },
+    FactoryZoom {
+        anchor_x: f32,
+        anchor_y: f32,
+        factor: f32,
+    },
+    FactorySelect(Option<crate::core::factory::EntityId>),
+    FactorySnap(crate::core::factory::EntityId),
+    FactoryFit,
+    FactoryToggleAnim,
 }

@@ -6,6 +6,7 @@
 
 mod codec;
 mod data;
+pub mod factory;
 mod logic;
 mod rules;
 pub(crate) mod schema;
