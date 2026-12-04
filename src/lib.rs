@@ -31,6 +31,41 @@ pub fn run_native(
     shell::run_cli(cli_args)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn report_wasm_fatal_to_shell(msg: &str) {
+    web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(msg));
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let key = wasm_bindgen::JsValue::from_str("__kilnShowFatal");
+    let Ok(handler) = js_sys::Reflect::get(&win, &key) else {
+        return;
+    };
+    if let Ok(func) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(handler) {
+        let _ = func.call1(&win, &wasm_bindgen::JsValue::from_str(msg));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn initial_browser_viewport_size() -> iced::Size {
+    let Some(win) = web_sys::window() else {
+        return iced::Size::new(1280.0, 800.0);
+    };
+    let w = win
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v.is_finite() && v >= 240.0)
+        .unwrap_or(1280.0) as f32;
+    let h = win
+        .inner_height()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v.is_finite() && v >= 320.0)
+        .unwrap_or(800.0) as f32;
+    iced::Size::new(w, h)
+}
+
 /// WebAssembly browser entry point launching the unified `iced` Steering Cockpit.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
@@ -42,13 +77,13 @@ pub fn run_native(
 )]
 pub fn wasm_main() {
     std::panic::set_hook(Box::new(|info| {
-        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
-            "kiln-cockpit-gui wasm panic: {info}"
-        )));
+        report_wasm_fatal_to_shell(&format!("kiln-cockpit-gui wasm panic: {info}"));
     }));
     let system_clock: boot::SystemClockFn = web_time::SystemTime::now;
     boot::install(boot::ProcessEnv::default(), system_clock);
     let initial_url = shell::browser_origin_url();
+    let initial_viewport = initial_browser_viewport_size();
+    let compact_mobile_rail = initial_viewport.width < 760.0;
     let mut modules = shell::load_persisted_modules().unwrap_or_default();
     if !modules.is_enabled(core::CockpitTab::Factory) {
         let _ = modules.toggle(core::CockpitTab::Factory);
@@ -68,11 +103,14 @@ pub fn wasm_main() {
     .default_font(views::FONT_SANS)
     .subscription(shell::CockpitApp::subscription)
     .theme(shell::CockpitApp::theme)
-    .window_size(iced::Size::new(1280.0, 800.0))
-    .run_with(move || shell::CockpitApp::new(initial_url, modules, initial_tab))
-    {
-        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
-            "kiln-cockpit-gui wasm init error: {err}"
-        )));
+    .window_size(initial_viewport)
+    .run_with(move || {
+        let (mut app, task) = shell::CockpitApp::new(initial_url, modules, initial_tab);
+        if compact_mobile_rail {
+            app.hud.rail_compact = true;
+        }
+        (app, task)
+    }) {
+        report_wasm_fatal_to_shell(&format!("kiln-cockpit-gui wasm init error: {err}"));
     }
 }

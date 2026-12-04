@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>Kiln — Steering Cockpit</title>
     <link rel="modulepreload" href="./kiln_cockpit_gui.js" />
@@ -24,7 +24,10 @@
         padding: 0;
         width: 100%;
         height: 100%;
+        height: 100dvh;
         overflow: hidden;
+        overscroll-behavior: none;
+        -webkit-text-size-adjust: 100%;
         background: var(--paper);
         color: var(--ink);
         font-family: "Liberation Sans", Helvetica, Arial, sans-serif;
@@ -32,8 +35,9 @@
 
       canvas {
         display: block;
-        width: 100vw;
-        height: 100vh;
+        width: 100%;
+        height: 100%;
+        touch-action: none;
       }
 
       #cockpit-loading {
@@ -43,6 +47,8 @@
         display: grid;
         grid-template-columns: 240px 1fr;
         background: var(--paper);
+        padding-top: env(safe-area-inset-top, 0px);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
       }
 
       #cockpit-loading[hidden] {
@@ -95,8 +101,9 @@
         display: flex;
         align-items: baseline;
         justify-content: space-between;
-        gap: 16px;
-        padding: 18px 28px 12px;
+        flex-wrap: wrap;
+        gap: 12px 16px;
+        padding: 18px 24px 12px;
         border-bottom: 3px solid var(--red);
       }
 
@@ -118,12 +125,18 @@
         font: 12px/1.4 ui-monospace, "Liberation Mono", Menlo, Consolas, monospace;
         color: var(--muted);
         text-align: right;
+        word-break: break-word;
+      }
+
+      #cockpit-status.fatal {
+        color: var(--red);
+        text-align: left;
       }
 
       .body {
         flex: 1;
-        overflow: hidden;
-        padding: 24px 28px;
+        overflow-y: auto;
+        padding: 20px 24px;
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
         align-content: start;
@@ -141,8 +154,8 @@
       #cockpit-preview {
         grid-column: 1 / -1;
         margin: 6px 0 0;
-        max-height: 50vh;
-        overflow: hidden;
+        max-height: 45vh;
+        overflow: auto;
         font: 12px/1.45 ui-monospace, "Liberation Mono", Menlo, Consolas, monospace;
         white-space: pre-wrap;
         color: var(--ink);
@@ -154,12 +167,23 @@
 
       .fallback {
         grid-column: 1 / -1;
-        font-size: 12px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        font-size: 13px;
         color: var(--muted);
       }
 
-      .fallback a {
-        color: var(--ink);
+      .fallback a.fallback-btn {
+        display: inline-block;
+        padding: 10px 14px;
+        border: 1px solid var(--ink);
+        background: var(--ink);
+        color: var(--paper);
+        text-decoration: none;
+        font: 700 12px/1 ui-monospace, "Liberation Mono", Menlo, Consolas, monospace;
+        letter-spacing: 0.06em;
       }
 
       .sr-only {
@@ -200,6 +224,14 @@
         .rail {
           display: none;
         }
+
+        header {
+          padding: 14px 16px 10px;
+        }
+
+        .body {
+          padding: 14px 16px;
+        }
       }
     </style>
   </head>
@@ -231,7 +263,10 @@
           <div class="card" aria-hidden="true"></div>
           <div class="card" aria-hidden="true"></div>
           <pre id="cockpit-preview" aria-label="Server-rendered fleet preview"></pre>
-          <div class="fallback"><a href="/cockpit/ssr">Open zero-JS SSR fallback</a></div>
+          <div class="fallback">
+            <a class="fallback-btn" href="/cockpit/ssr">OPEN SSR FALLBACK CONSOLE</a>
+            <span>Zero-JS / low-memory HTML view</span>
+          </div>
         </section>
       </main>
     </div>
@@ -242,14 +277,53 @@
       const liveRegion = document.getElementById("cockpit-a11y");
       const MAX_PREVIEW_CHARS = 4000;
       let booted = false;
+      let fatalShown = false;
 
       const hideOverlay = () => {
+        if (fatalShown) {
+          return;
+        }
         booted = true;
         if (overlay) {
           overlay.hidden = true;
           overlay.removeAttribute("aria-busy");
         }
       };
+
+      const showFatal = (detail) => {
+        const msg = String(detail || "Unknown graphics/WASM error");
+        if (msg.includes("Using exceptions for control flow")) {
+          return;
+        }
+        fatalShown = true;
+        booted = false;
+        if (overlay) {
+          overlay.hidden = false;
+          overlay.removeAttribute("aria-busy");
+        }
+        if (statusEl) {
+          statusEl.classList.add("fatal");
+          statusEl.textContent = `Cockpit graphics init failed: ${msg.slice(0, 260)}`;
+        }
+        if (liveRegion) {
+          liveRegion.textContent = "Cockpit failed to load. Use the SSR fallback console link.";
+        }
+        console.error("kiln-cockpit-gui fatal:", msg);
+      };
+
+      window.__kilnShowFatal = showFatal;
+      window.addEventListener("error", (ev) => {
+        const msg = ev && (ev.message || (ev.error && ev.error.message));
+        if (msg && !booted) {
+          showFatal(msg);
+        }
+      });
+      window.addEventListener("unhandledrejection", (ev) => {
+        const msg = ev && ev.reason ? String(ev.reason) : "";
+        if (msg && !msg.includes("Using exceptions for control flow")) {
+          showFatal(msg);
+        }
+      });
 
       // Non-blocking SSR preview; rendered as plain text only and dropped silently on failure.
       const previewAbort = new AbortController();
@@ -268,8 +342,19 @@
         })
         .catch(() => {});
 
+      const attachCanvasLifecycle = (canvas) => {
+        canvas.addEventListener("webglcontextlost", (ev) => {
+          ev.preventDefault();
+          showFatal("WebGL2 context lost by browser GPU process; reload or open SSR fallback.");
+        });
+      };
+
+      // Only hide the loading shell once iced_winit actually mounts the live <canvas>
+      // (after async compositor boot succeeds). Never hide blindly on winit control-flow throws.
       const observer = new MutationObserver(() => {
-        if (document.querySelector("canvas")) {
+        const canvas = document.querySelector("canvas");
+        if (canvas && !fatalShown) {
+          attachCanvasLifecycle(canvas);
           hideOverlay();
           previewAbort.abort();
           observer.disconnect();
@@ -277,39 +362,74 @@
       });
       observer.observe(document.body, { childList: true, subtree: true });
 
-      // wgpu 0.19 selects WebGPU whenever navigator.gpu is defined, even if
-      // requestAdapter() returns null (e.g., Linux Chromium without Vulkan WebGPU).
-      // Probe once before WASM boot so browsers without a WebGPU adapter cleanly
-      // use GPU WebGL2 instead of failing adapter creation.
+      // wgpu 0.19.4 (bundled by iced 0.13) is incompatible with modern 2025/2026
+      // mobile & desktop WebGPU implementations (Safari 26 / Chrome 135+ removed
+      // `maxInterStageShaderComponents` and reject 0.19's GPUBuffer.getMappedRange).
+      // Force the hardware-accelerated WebGL2 backend unless `?webgpu=1` is requested
+      // explicitly, by hiding `navigator.gpu` on both instance and prototype.
+      const forceWebGpu = new URLSearchParams(window.location.search).get("webgpu") === "1";
+      const hideNavigatorGpu = () => {
+        if (typeof navigator === "undefined") {
+          return;
+        }
+        const hideOn = (obj) => {
+          try {
+            Object.defineProperty(obj, "gpu", {
+              get() {
+                return undefined;
+              },
+              configurable: true,
+            });
+          } catch (_) {}
+        };
+        hideOn(navigator);
+        if (typeof Navigator !== "undefined" && Navigator.prototype) {
+          hideOn(Navigator.prototype);
+        }
+      };
+
+      const hasWebGl2 = () => {
+        try {
+          const probe = document.createElement("canvas");
+          const gl = probe.getContext("webgl2");
+          if (gl) {
+            const lose = gl.getExtension("WEBGL_lose_context");
+            if (lose) {
+              lose.loseContext();
+            }
+            return true;
+          }
+          return false;
+        } catch (_) {
+          return false;
+        }
+      };
+
       const wasmFetch = fetch("./kiln_cockpit_gui_bg.wasm", { credentials: "same-origin" });
       const bootCockpit = async () => {
-        if (typeof navigator !== "undefined" && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
-          const adapter = await navigator.gpu.requestAdapter().catch(() => null);
-          if (!adapter) {
-            try {
-              Object.defineProperty(navigator, "gpu", { value: undefined, configurable: true });
-            } catch (_) {}
+        if (!forceWebGpu) {
+          hideNavigatorGpu();
+          if (!hasWebGl2()) {
+            showFatal("WebGL2 is unavailable in this browser.");
+            return;
           }
         }
         const [mod, wasmResp] = await Promise.all([import("./kiln_cockpit_gui.js"), wasmFetch]);
-        await mod.default(wasmResp);
-        hideOverlay();
+        await mod.default({ module_or_path: wasmResp });
+        if (document.querySelector("canvas") && !fatalShown) {
+          hideOverlay();
+        }
       };
 
       bootCockpit().catch((err) => {
-          const msg = String(err || "");
-          if (msg.includes("Using exceptions for control flow")) {
-            hideOverlay();
-            return;
-          }
-          if (statusEl) {
-            statusEl.textContent = `WebAssembly init failed: ${msg}`;
-          }
-          if (liveRegion) {
-            liveRegion.textContent = "Cockpit failed to load. The zero-JS fallback link remains available.";
-          }
-          console.error("kiln-cockpit-gui wasm boot failed:", err);
-        });
+        const msg = String(err || "");
+        if (msg.includes("Using exceptions for control flow")) {
+          // winit yields control to the browser event loop via this sentinel exception;
+          // wait for MutationObserver to hide the overlay once <canvas> mounts.
+          return;
+        }
+        showFatal(msg);
+      });
     </script>
   </body>
 </html>

@@ -209,3 +209,67 @@ fn audit_kiln_web_surface_probe() -> Result<(), String> {
     println!("{compact}");
     Ok(())
 }
+
+#[test]
+fn web_shell_enforces_mobile_webgl2_and_fatal_recovery_invariants() {
+    let html = include_str!("../../../../web/index.html");
+    for required in [
+        "viewport-fit=cover",
+        "100dvh",
+        "touch-action: none",
+        "hideNavigatorGpu",
+        "hasWebGl2",
+        "__kilnShowFatal",
+        "webglcontextlost",
+        "unhandledrejection",
+        "/cockpit/ssr",
+    ] {
+        assert!(
+            html.contains(required),
+            "web/index.html missing required mobile anti-black-screen guard: `{required}`"
+        );
+    }
+    // Must never blindly hide the loading overlay when winit throws its control-flow sentinel.
+    if let Some(idx) = html.find("Using exceptions for control flow") {
+        let after = html.get(idx..html.len().min(idx + 300)).unwrap_or("");
+        assert!(
+            !after.contains("hideOverlay()"),
+            "web/index.html must not hide #cockpit-loading on winit control-flow exception before <canvas> mounts"
+        );
+    }
+}
+
+#[test]
+fn mobile_390x844_compact_rail_renders_command_deck_and_cairn_without_blank_canvas()
+-> Result<(), String> {
+    let dense = super::super::super::seed::dense_cockpit_snapshot()?;
+    let vp = iced::Size::new(390.0, 844.0);
+    for tab in [crate::core::CockpitTab::Factory, crate::core::CockpitTab::Cairn] {
+        let modules = crate::core::CockpitModuleConfig::default();
+        let (mut app, _) =
+            crate::shell::CockpitApp::new("http://127.0.0.1:8095".to_owned(), modules, tab);
+        app.loading = false;
+        app.dark_mode = true;
+        app.hud.rail_compact = true;
+        app.snapshot = dense.clone();
+        super::super::super::engine::dispatch(&mut app, crate::shell::Message::Noop);
+        let out = std::env::temp_dir().join(format!("kiln_mobile_390_{}.png", tab.as_str()));
+        super::super::deck::render_app_to_png(&app, vp, &out)?;
+        let bytes = std::fs::read(&out).map_err(|e| format!("read {}: {e}", out.display()))?;
+        let img = super::super::compare::decode_uncompressed_png(&bytes)?;
+        let _ = std::fs::remove_file(&out);
+        let non_black = img
+            .pixels
+            .chunks_exact(4)
+            .filter(|px| {
+                matches!(px, [r, g, b, _] if *r > 24 || *g > 24 || *b > 24)
+            })
+            .count();
+        assert!(
+            non_black > 2_000,
+            "mobile 390x844 {} rendered near-blank screen ({non_black} non-dark pixels)",
+            tab.as_str()
+        );
+    }
+    Ok(())
+}
