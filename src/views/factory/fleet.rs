@@ -21,16 +21,41 @@ impl crate::shell::CockpitApp {
             right,
         );
 
+        let now_ms = crate::client::unix_now_ms();
+        let mut ranked_panes: Vec<(&crate::core::PaneRow, Option<&crate::core::HerdrPaneMeta>)> =
+            self.snapshot
+                .panes
+                .iter()
+                .map(|pane| {
+                    let meta = self
+                        .snapshot
+                        .pane_meta
+                        .get(&crate::core::pane_meta_key(&pane.machine, &pane.pane_id));
+                    (pane, meta)
+                })
+                .collect();
+        ranked_panes.sort_by(|(a_pane, a_meta), (b_pane, b_meta)| {
+            let a_rank = crate::core::herdr_attention_rank(
+                a_meta.and_then(|m| m.agent_status.as_deref()),
+                a_meta.is_none_or(|m| m.seen),
+            );
+            let b_rank = crate::core::herdr_attention_rank(
+                b_meta.and_then(|m| m.agent_status.as_deref()),
+                b_meta.is_none_or(|m| m.seen),
+            );
+            (a_rank, &a_pane.machine, &a_pane.pane_id).cmp(&(
+                b_rank,
+                &b_pane.machine,
+                &b_pane.pane_id,
+            ))
+        });
+
         let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
         let mut shown = 0usize;
-        for pane in &self.snapshot.panes {
+        for (pane, meta) in ranked_panes {
             if shown >= crate::core::factory::DECK_PANE_LIMIT {
                 break;
             }
-            let meta = self
-                .snapshot
-                .pane_meta
-                .get(&crate::core::pane_meta_key(&pane.machine, &pane.pane_id));
             let label = pane_primary_label(pane, meta);
             let sub = crate::core::format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
             if !self.filter.trim().is_empty()
@@ -51,7 +76,11 @@ impl crate::shell::CockpitApp {
                 Some(crate::core::factory::DeckFocus::Pane { machine, pane_id })
                     if machine == &pane.machine && pane_id == &pane.pane_id
             );
-            list = list.push(render_pane_row(p, &PaneDisplay { pane, meta, label, sub, is_selected }));
+            list = list.push(render_pane_row(
+                p,
+                &PaneDisplay { pane, meta, label, sub, is_selected },
+                now_ms,
+            ));
         }
 
         if shown == 0 {
@@ -135,34 +164,79 @@ fn pane_primary_label(
 fn render_pane_row<'a>(
     p: crate::theme::KilnPalette,
     disp: &PaneDisplay<'a>,
+    now_ms: u64,
 ) -> iced::Element<'a, crate::shell::Message> {
-    let status_txt = disp
-        .meta
-        .and_then(|m| m.agent_status.as_deref())
-        .unwrap_or("LIVE")
-        .to_uppercase();
-    let status_tone = if status_txt.contains("WAIT") || status_txt.contains("ERR") {
-        crate::theme::SignalTone::Warning
-    } else if status_txt.contains("RUN") || status_txt.contains("WORK") || status_txt.contains("BUSY") {
-        crate::theme::SignalTone::Info
-    } else {
-        crate::theme::SignalTone::Success
-    };
+    let (status_txt, status_tone) = crate::core::format_herdr_status_badge(disp.meta);
+    let mut chips: Vec<iced::Element<'a, crate::shell::Message>> = vec![
+        crate::views::signal_badge(p, crate::theme::SignalTone::Info, disp.pane.machine.clone()),
+        crate::views::signal_badge(p, status_tone, status_txt),
+    ];
+    if let Some(m) = disp.meta {
+        if m.backend
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("rex"))
+        {
+            chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Info,
+                "REX".to_owned(),
+            ));
+        }
+        if let Some(unseen) = m.unseen_turns
+            && unseen > 0
+        {
+            chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Warning,
+                format!("+{unseen} NEW"),
+            ));
+        }
+        for port in m.listening_ports.iter().take(2) {
+            chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Queued,
+                format!(":{port}"),
+            ));
+        }
+        if let Some(turn) = m.turn {
+            chips.push(
+                iced::widget::text(format!("T#{turn}"))
+                    .font(crate::views::FONT_MONO)
+                    .size(9)
+                    .color(p.muted_foreground)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+        if let Some(since_ms) = m.status_ms {
+            chips.push(
+                iced::widget::text(crate::core::format_herdr_elapsed_age(since_ms, now_ms))
+                    .font(crate::views::FONT_MONO)
+                    .size(9)
+                    .color(p.muted_foreground)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+    }
+    chips.push(
+        iced::widget::text(crate::core::abbreviate_id(&disp.label, 28))
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(10)
+            .color(if disp.is_selected {
+                crate::theme::BRAND_RED
+            } else {
+                p.foreground
+            })
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+    );
 
     let select_body = iced::widget::column![
-        crate::views::wrap_row(vec![
-            crate::views::signal_badge(p, crate::theme::SignalTone::Info, disp.pane.machine.clone()),
-            crate::views::signal_badge(p, status_tone, status_txt),
-            iced::widget::text(crate::core::abbreviate_id(&disp.label, 28))
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(10)
-                .color(if disp.is_selected { crate::theme::BRAND_RED } else { p.foreground })
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .into(),
-        ])
-        .spacing(5.0)
-        .line_spacing(3.0),
-        iced::widget::text(crate::core::abbreviate_id(&disp.sub, 56))
+        crate::views::wrap_row(chips)
+            .spacing(5.0)
+            .line_spacing(3.0),
+        iced::widget::text(crate::core::abbreviate_id(&disp.sub, 72))
             .font(crate::views::FONT_MONO)
             .size(9)
             .color(p.muted_foreground)

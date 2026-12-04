@@ -141,10 +141,7 @@ impl crate::shell::CockpitApp {
     ) -> Vec<iced::Element<'a, crate::shell::Message>> {
         let pane = item.pane;
         let meta = item.meta;
-        let (badge_label, badge_tone) = crate::core::classify_herdr_pane_badge(
-            meta.and_then(|m| m.agent_status.as_deref()),
-            meta.is_none_or(|m| m.seen),
-        );
+        let (badge_label, badge_tone) = crate::core::format_herdr_status_badge(meta);
         let primary_label = item
             .attempt
             .map(|a| a.agent_name.clone())
@@ -153,7 +150,7 @@ impl crate::shell::CockpitApp {
             .unwrap_or_else(|| pane.pane_id.clone());
 
         let mut title_items: Vec<iced::Element<'a, crate::shell::Message>> = vec![
-            crate::views::signal_badge(p, badge_tone, badge_label.to_owned()),
+            crate::views::signal_badge(p, badge_tone, badge_label),
             iced::widget::text(primary_label.clone())
                 .font(crate::views::FONT_MONO_BOLD)
                 .size(13)
@@ -200,6 +197,84 @@ impl crate::shell::CockpitApp {
         }
 
         if let Some(m) = item.meta {
+            if let Some(unseen) = m.unseen_turns
+                && unseen > 0
+            {
+                title_items.push(crate::views::signal_badge(
+                    p,
+                    crate::theme::SignalTone::Warning,
+                    format!("+{unseen} NEW"),
+                ));
+            }
+            if let Some(turn) = m.turn {
+                title_items.push(
+                    iced::widget::text(format!("T#{turn}"))
+                        .font(crate::views::FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                );
+            }
+            if let Some(since_ms) = m.status_ms {
+                let age = crate::core::format_herdr_elapsed_age(
+                    since_ms,
+                    crate::client::unix_now_ms(),
+                );
+                title_items.push(
+                    iced::widget::text(age)
+                        .font(crate::views::FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                );
+            }
+            if let Some(parent) = &m.parent_pane_id {
+                title_items.push(
+                    iced::widget::text(format!("FROM {parent}"))
+                        .font(crate::views::FONT_MONO)
+                        .size(10)
+                        .color(p.muted_foreground)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                );
+            }
+            if m.backend
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("rex"))
+            {
+                title_items.push(crate::views::signal_badge(
+                    p,
+                    crate::theme::SignalTone::Info,
+                    "REX".to_owned(),
+                ));
+            }
+            if m.osc7501_reported == Some(true) {
+                let label = match m.status_records_count {
+                    Some(n) if n > 1 => format!("7501 · {n}"),
+                    _ => "7501".to_owned(),
+                };
+                title_items.push(crate::views::signal_badge(
+                    p,
+                    crate::theme::SignalTone::Info,
+                    label,
+                ));
+            }
+            if let Some(resume_prog) = &m.resume_program {
+                title_items.push(crate::views::signal_badge(
+                    p,
+                    crate::theme::SignalTone::Success,
+                    format!("RESUME {resume_prog}"),
+                ));
+            }
+            for port in m.listening_ports.iter().take(4) {
+                title_items.push(crate::views::signal_badge(
+                    p,
+                    crate::theme::SignalTone::Queued,
+                    format!(":{port}"),
+                ));
+            }
             if m.focused {
                 title_items.push(crate::views::signal_badge(
                     p,

@@ -92,6 +92,23 @@ fn build_pane_meta_item(
         }),
         revision: Some(900 + i_u64),
         terminal_id: Some(format!("term-{i:02}")),
+        status_kind: i.is_multiple_of(4).then(|| "permission".to_owned()),
+        status_msg: match i % 4 {
+            0 => Some("Approve cargo clippy --workspace?".to_owned()),
+            1 => Some("Running integration verification suite".to_owned()),
+            _ => None,
+        },
+        status_progress: (i % 4 == 1).then_some(72),
+        status_ms: Some(1_735_000_000_000_u64.saturating_sub(i_u64 * 45_000)),
+        turn: Some(12 + i_u64),
+        unseen_turns: Some(if i == 0 { 3 } else { 0 }),
+        foreground_cmd: Some(if i.is_multiple_of(2) { "claude" } else { "omp" }.to_owned()),
+        parent_pane_id: (i > 0).then(|| "pane-00".to_owned()),
+        osc7501_reported: Some(i % 4 != 3),
+        backend: Some(if i == 2 { "rex" } else { "hc" }.to_owned()),
+        listening_ports: if i == 2 { vec![3000, 8095] } else { Vec::new() },
+        resume_program: (i == 2).then(|| "claude".to_owned()),
+        status_records_count: if i == 2 { Some(3) } else { Some(1) },
     }
 }
 

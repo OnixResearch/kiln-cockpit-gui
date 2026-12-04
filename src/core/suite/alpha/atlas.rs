@@ -74,11 +74,16 @@ fn parses_machines_claims_work_and_osc7501_pane_status() {
     let pane = "build output\x1b]7501;state=blocked:kind=permission:app=omp:msg=QXBwcm92ZT8=\x1b\\";
     assert_eq!(
         crate::core::summarize_pane_osc7501(pane),
-        Some("OSC 7501: omp:blocked (Approve?)".to_owned())
+        Some("OSC 7501: omp:blocked/permission (Approve?)".to_owned())
     );
     assert_eq!(
         crate::core::summarize_pane_osc7501("\x1b]7501;state=working:msg=YQpi\x1b\\"),
         None
+    );
+    let resume_pane = "\x1b]7577;pid=1234:time=1700000000:argv=Y2xhdWRl,LS1yZXN1bWU=,YWJj:mac=1111111111111111111111111111111111111111111111111111111111111111\x1b\\";
+    assert_eq!(
+        crate::core::summarize_pane_osc7501(resume_pane),
+        Some("OSC 7577: resume claude".to_owned())
     );
 }
 

@@ -60,6 +60,19 @@ fn parse_window_meta_from_dto(
         scroll,
         revision: dto.revision,
         terminal_id: crate::core::schema::clean_opt_string(dto.terminal_id),
+        status_kind: crate::core::schema::clean_opt_string(dto.status_kind),
+        status_msg: crate::core::schema::clean_opt_string(dto.status_msg),
+        status_progress: dto.status_progress.map(|p| p.min(100)),
+        status_ms: dto.status_ms,
+        turn: dto.turn,
+        unseen_turns: dto.unseen_turns,
+        foreground_cmd: crate::core::schema::clean_opt_string(dto.foreground_cmd),
+        parent_pane_id: crate::core::schema::clean_opt_string(dto.parent_pane_id),
+        osc7501_reported: dto.osc7501_reported,
+        backend: crate::core::schema::clean_opt_string(dto.backend),
+        listening_ports: dto.listening_ports.unwrap_or_default(),
+        resume_program: crate::core::schema::clean_opt_string(dto.resume_program),
+        status_records_count: dto.status_records_count,
     })
 }
 
@@ -139,6 +152,44 @@ fn parse_window_meta_legacy(machine: &str, row: &serde_json::Value) -> crate::co
         terminal_id: crate::core::codec::amber::alpha::non_empty_json_string(
             row.get("terminal_id"),
         ),
+        status_kind: crate::core::codec::amber::alpha::non_empty_json_string(
+            row.get("status_kind"),
+        ),
+        status_msg: crate::core::codec::amber::alpha::non_empty_json_string(row.get("status_msg")),
+        status_progress: row
+            .get("status_progress")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u8::try_from(v.min(100)).ok()),
+        status_ms: row.get("status_ms").and_then(serde_json::Value::as_u64),
+        turn: row.get("turn").and_then(serde_json::Value::as_u64),
+        unseen_turns: row.get("unseen_turns").and_then(serde_json::Value::as_u64),
+        foreground_cmd: crate::core::codec::amber::alpha::non_empty_json_string(
+            row.get("foreground_cmd"),
+        ),
+        parent_pane_id: crate::core::codec::amber::alpha::non_empty_json_string(
+            row.get("parent_pane_id"),
+        ),
+        osc7501_reported: row
+            .get("osc7501_reported")
+            .and_then(serde_json::Value::as_bool),
+        backend: crate::core::codec::amber::alpha::non_empty_json_string(row.get("backend")),
+        listening_ports: row
+            .get("listening_ports")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|p| u16::try_from(p).ok()))
+                    .take(16)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        resume_program: crate::core::codec::amber::alpha::non_empty_json_string(
+            row.get("resume_program"),
+        ),
+        status_records_count: row
+            .get("status_records_count")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok()),
     }
 }
 

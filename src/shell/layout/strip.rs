@@ -1,12 +1,14 @@
 //! One-row telemetry bar at the top of the workspace and shared rail module counters.
 
-/// Muted mono label + bold mono value on one line, spread across the bar.
+/// Muted mono label + bold mono value on one line, spread across the bar on desktop
+/// or compact shrink-wrapped on narrow mobile viewports.
 fn telemetry_cell<'a>(
     p: crate::theme::KilnPalette,
     label: &'static str,
     value: String,
     color: iced::Color,
     extra: Option<(String, iced::Color)>,
+    compact: bool,
 ) -> iced::Element<'a, crate::shell::Message> {
     iced::widget::row![
         iced::widget::text(label)
@@ -16,21 +18,25 @@ fn telemetry_cell<'a>(
             .wrapping(iced::widget::text::Wrapping::None),
         iced::widget::text(value)
             .font(crate::views::FONT_MONO_BOLD)
-            .size(12)
+            .size(if compact { 11 } else { 12 })
             .color(color)
             .wrapping(iced::widget::text::Wrapping::None),
     ]
     .push_maybe(extra.map(|(text, tone)| {
         iced::widget::text(text)
             .font(crate::views::FONT_MONO_BOLD)
-            .size(12)
+            .size(if compact { 11 } else { 12 })
             .color(tone)
             .wrapping(iced::widget::text::Wrapping::None)
     }))
-    .spacing(6)
-    .padding([0, 12])
+    .spacing(if compact { 4 } else { 6 })
+    .padding(if compact { [3, 6] } else { [0, 12] })
     .align_y(iced::Alignment::Center)
-    .width(iced::Length::Fill)
+    .width(if compact {
+        iced::Length::Shrink
+    } else {
+        iced::Length::Fill
+    })
     .into()
 }
 
@@ -49,11 +55,22 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
+        let compact = self.hud.rail_compact;
+        if compact {
+            let wrapped = crate::views::wrap_row(self.telemetry_cells(p, true))
+                .spacing(6.0)
+                .line_spacing(4.0);
+            return iced::widget::container(wrapped)
+                .padding([4, 6])
+                .width(iced::Length::Fill)
+                .style(crate::theme::framed_panel_style(p))
+                .into();
+        }
         let mut bar = iced::widget::row![]
             .height(iced::Length::Fixed(34.0))
             .align_y(iced::Alignment::Center)
             .width(iced::Length::Fill);
-        for (idx, cell) in self.telemetry_cells(p).into_iter().enumerate() {
+        for (idx, cell) in self.telemetry_cells(p, false).into_iter().enumerate() {
             if idx > 0 {
                 bar = bar.push(
                     iced::widget::vertical_rule(1).style(crate::theme::hairline_rule_style(p)),
@@ -71,6 +88,7 @@ impl crate::shell::CockpitApp {
     fn telemetry_cells(
         &self,
         p: crate::theme::KilnPalette,
+        compact: bool,
     ) -> Vec<iced::Element<'_, crate::shell::Message>> {
         let avail_hosts = self
             .snapshot
@@ -101,11 +119,18 @@ impl crate::shell::CockpitApp {
         let work = format!("{}", self.snapshot.work.len());
         let attempts = format!("{active_attempts}/{}", self.snapshot.panes.len());
         vec![
-            telemetry_cell(p, "HOSTS", hosts, hosts_color, None),
-            telemetry_cell(p, "INBOX", format!("{}", inbox.len()), inbox_color, None),
-            telemetry_cell(p, "CLAIMS", claims, p.foreground, None),
-            telemetry_cell(p, "WORK", work, p.foreground, blocked),
-            telemetry_cell(p, "ATTEMPTS", attempts, attempts_color, None),
+            telemetry_cell(p, "HOSTS", hosts, hosts_color, None, compact),
+            telemetry_cell(
+                p,
+                "INBOX",
+                format!("{}", inbox.len()),
+                inbox_color,
+                None,
+                compact,
+            ),
+            telemetry_cell(p, "CLAIMS", claims, p.foreground, None, compact),
+            telemetry_cell(p, "WORK", work, p.foreground, blocked, compact),
+            telemetry_cell(p, "ATTEMPTS", attempts, attempts_color, None, compact),
         ]
     }
 
@@ -133,10 +158,20 @@ impl crate::shell::CockpitApp {
                 .iter()
                 .any(|m| m.overloaded || is_drifting(m))
                 .then_some(p.warning),
+            crate::core::CockpitTab::Panes => self
+                .snapshot
+                .pane_meta
+                .values()
+                .any(|m| {
+                    m.agent_status.as_deref().is_some_and(|s| {
+                        let low = s.trim().to_ascii_lowercase();
+                        matches!(low.as_str(), "blocked" | "needs_attention" | "error" | "failed")
+                    })
+                })
+                .then_some(crate::theme::BRAND_RED),
             crate::core::CockpitTab::Claims
             | crate::core::CockpitTab::Work
             | crate::core::CockpitTab::MergeQueue
-            | crate::core::CockpitTab::Panes
             | crate::core::CockpitTab::Cairn
             | crate::core::CockpitTab::Editor
             | crate::core::CockpitTab::Egglog => None,

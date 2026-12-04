@@ -141,13 +141,15 @@ pub use logic::{
     build_window_send_typed, check_claim_mutation_outcome, classify_attempt_phase_tone,
     classify_egglog_output, classify_herdr_pane_badge, classify_work_badge, condition_signal_tone,
     filter_and_sort_work, finalizer_clearable_keys, format_condition_badge_label,
-    format_endpoint_label, format_herdr_pane_subtitle, format_http_status_error,
+    format_endpoint_label, format_herdr_elapsed_age, format_herdr_pane_subtitle,
+    format_herdr_status_badge, format_http_status_error,
     format_machine_conditions_summary, format_transport_error_message, format_work_secondary_meta,
     herdr_attention_rank, herdr_status_filter_token, is_attempt_active, is_valid_finalizer_key,
     machine_matches_filter, map_vt_bytes_to_window_op, matches_filter,
     normalize_merge_train_dequeue_reason, parse_machines_json, parse_snapshot_json,
     parse_watch_poll_batch, resolve_actor_label, resolve_egglog_url, resolve_hc_target_address,
-    summarize_work_queue, validate_merge_train_enqueue_form, validate_work_admit_form,
+    short_status_kind_tag, summarize_work_queue, validate_merge_train_enqueue_form,
+    validate_work_admit_form,
 };
 #[cfg(test)]
 pub use logic::{

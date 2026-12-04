@@ -10,9 +10,10 @@ pub use alpha::{
     HerdrPaneGroup, LinkedPaneItem, PanesViewModel, WindowKeyOrText, api_prefix,
     build_attempt_prompt_payload, build_pane_capture_ansi_subpath, build_pane_capture_subpath,
     classify_attempt_phase_tone, classify_herdr_pane_badge, format_endpoint_label,
-    format_herdr_pane_subtitle, format_http_status_error, format_transport_error_message,
-    herdr_attention_rank, herdr_status_filter_token, is_attempt_active, map_vt_bytes_to_window_op,
-    resolve_egglog_url,
+    format_herdr_elapsed_age, format_herdr_pane_subtitle, format_herdr_status_badge,
+    format_http_status_error, format_transport_error_message, herdr_attention_rank,
+    herdr_status_filter_token, is_attempt_active, map_vt_bytes_to_window_op, resolve_egglog_url,
+    short_status_kind_tag,
 };
 #[cfg(test)]
 pub use alpha::{extract_server_error_detail, format_pane_subtitle};

@@ -1,11 +1,11 @@
 //! Herdr status classification, path shortening, attempt activity, and pane subtitles.
 
 /// Attention-priority sort rank matching Herdr's agent sidebar:
-/// `blocked (0) -> working (1) -> done (2) -> idle (3) -> shell (4)`.
+/// `blocked/error (0) -> working (1) -> done (2) -> idle (3) -> shell (4)`.
 #[must_use]
 pub fn herdr_attention_rank(status: Option<&str>, seen: bool) -> u8 {
     match normalized_herdr_status(status, seen) {
-        HerdrStatusKind::Blocked => 0,
+        HerdrStatusKind::Blocked | HerdrStatusKind::Error => 0,
         HerdrStatusKind::Working => 1,
         HerdrStatusKind::Done => 2,
         HerdrStatusKind::Idle => 3,
@@ -13,11 +13,12 @@ pub fn herdr_attention_rank(status: Option<&str>, seen: bool) -> u8 {
     }
 }
 
-/// Lowercase canonical filter keyword for a Herdr pane's 5-state status.
+/// Lowercase canonical filter keyword for a Herdr pane's status.
 #[must_use]
 pub fn herdr_status_filter_token(status: Option<&str>, seen: bool) -> &'static str {
     match normalized_herdr_status(status, seen) {
         HerdrStatusKind::Blocked => "blocked",
+        HerdrStatusKind::Error => "error",
         HerdrStatusKind::Working => "working",
         HerdrStatusKind::Done => "done",
         HerdrStatusKind::Idle => "idle",
@@ -28,6 +29,7 @@ pub fn herdr_status_filter_token(status: Option<&str>, seen: bool) -> &'static s
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HerdrStatusKind {
     Blocked,
+    Error,
     Working,
     Done,
     Idle,
@@ -40,11 +42,63 @@ pub(super) fn normalized_herdr_status(status: Option<&str>, seen: bool) -> Herdr
     };
     match raw.trim().to_ascii_lowercase().as_str() {
         "blocked" | "needs_attention" => HerdrStatusKind::Blocked,
+        "error" | "failed" => HerdrStatusKind::Error,
         "working" | "running" => HerdrStatusKind::Working,
         "done" => HerdrStatusKind::Done,
         "idle" if seen => HerdrStatusKind::Idle,
         "idle" => HerdrStatusKind::Done,
         _ => HerdrStatusKind::Shell,
+    }
+}
+
+/// Short uppercase tag for OSC 7501 `status.kind` (`permission`, `question`, `auth`).
+#[must_use]
+pub fn short_status_kind_tag(kind: &str) -> &'static str {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "permission" | "perm" => "PERM",
+        "question" | "ask" => "ASK",
+        "auth" | "login" => "AUTH",
+        _ => "WAIT",
+    }
+}
+
+/// Format a rich status badge label + semantic tone combining OSC 7501 `state`,
+/// blocked sub-kind (`PERM`/`ASK`/`AUTH`), and optional `progress` percentage.
+#[must_use]
+pub fn format_herdr_status_badge(
+    meta: Option<&crate::core::HerdrPaneMeta>,
+) -> (String, kiln_ui_core::identity::SignalTone) {
+    let status = meta.and_then(|m| m.agent_status.as_deref());
+    let seen = meta.is_none_or(|m| m.seen);
+    let (base, tone) = super::portal::classify_herdr_pane_badge(status, seen);
+    let Some(m) = meta else {
+        return (base.to_owned(), tone);
+    };
+    if base == "BLOCKED"
+        && let Some(kind) = m.status_kind.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        return (format!("BLOCKED · {}", short_status_kind_tag(kind)), tone);
+    }
+    if let Some(pct) = m.status_progress
+        && base == "WORKING"
+    {
+        return (format!("WORKING · {}%", pct.min(100)), tone);
+    }
+    (base.to_owned(), tone)
+}
+
+/// Format elapsed duration since `status_ms` relative to `now_ms` (pure & deterministic).
+#[must_use]
+pub fn format_herdr_elapsed_age(status_ms: u64, now_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(status_ms) / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
     }
 }
 
@@ -123,14 +177,33 @@ pub fn format_herdr_pane_subtitle(
     let Some(m) = meta else {
         return super::portal::format_pane_subtitle(fallback_cmd, fallback_title);
     };
-    let mut parts: Vec<String> = Vec::with_capacity(4);
-    if let Some(title) = pick_herdr_title(m, fallback_title) {
+    let mut parts: Vec<String> = Vec::with_capacity(6);
+    if let Some(msg) = m
+        .status_msg
+        .as_deref()
+        .map(crate::core::schema::clean_inline_text)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(msg);
+    }
+    if let Some(title) = pick_herdr_title(m, fallback_title)
+        && !parts.iter().any(|existing| existing == &title)
+    {
         parts.push(title);
     }
     if let Some(agent) = pick_herdr_agent(m, fallback_cmd)
         && !parts.iter().any(|existing| existing == &agent)
     {
         parts.push(agent);
+    }
+    if let Some(fg) = m
+        .foreground_cmd
+        .as_deref()
+        .map(crate::core::schema::clean_inline_text)
+        .filter(|s| !s.is_empty() && s != "?")
+        && !parts.iter().any(|existing| existing.eq_ignore_ascii_case(&fg))
+    {
+        parts.push(format!("[{fg}]"));
     }
     if let Some(cwd_raw) = m.foreground_cwd.as_deref().or(m.cwd.as_deref()) {
         let short = shorten_display_path(cwd_raw);

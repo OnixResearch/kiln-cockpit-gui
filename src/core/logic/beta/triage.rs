@@ -81,6 +81,21 @@ fn pane_meta_matches_filter(trimmed: &str, m: &crate::core::HerdrPaneMeta) -> bo
         || m.terminal_title_stripped
             .as_deref()
             .is_some_and(|v| crate::core::matches_filter(trimmed, v))
+        || m.status_kind
+            .as_deref()
+            .is_some_and(|v| crate::core::matches_filter(trimmed, v))
+        || m.status_msg
+            .as_deref()
+            .is_some_and(|v| crate::core::matches_filter(trimmed, v))
+        || m.foreground_cmd
+            .as_deref()
+            .is_some_and(|v| crate::core::matches_filter(trimmed, v))
+        || m.backend
+            .as_deref()
+            .is_some_and(|v| crate::core::matches_filter(trimmed, v))
+        || m.resume_program
+            .as_deref()
+            .is_some_and(|v| crate::core::matches_filter(trimmed, v))
 }
 
 pub(super) fn pane_matches_attempt_agent_name(

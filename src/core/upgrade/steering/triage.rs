@@ -23,6 +23,7 @@ impl InboxUrgency {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum InboxItemKind {
     OpenDecision,
+    BlockedPane,
     PendingApproval,
     StuckFinalizer,
     BlockedAttempt,
@@ -57,6 +58,62 @@ fn is_blocked_state(raw: &str) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "blocked" | "needs_attention" | "stalled" | "awaiting_input"
     )
+}
+
+fn is_error_state(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "error" | "failed")
+}
+
+/// Herdr Core OSC 7501 blocked/error agent panes surfaced into the operator inbox.
+fn blocked_pane_items(snapshot: &crate::core::CockpitSnapshot) -> Vec<InboxItem> {
+    let mut items = Vec::new();
+    for meta in snapshot.pane_meta.values() {
+        let Some(status) = meta.agent_status.as_deref() else {
+            continue;
+        };
+        let is_err = is_error_state(status);
+        let is_blk = is_blocked_state(status);
+        if !is_err && !is_blk {
+            continue;
+        }
+        let tag = if is_err {
+            "ERROR"
+        } else if let Some(kind) = meta.status_kind.as_deref().filter(|s| !s.trim().is_empty()) {
+            crate::core::short_status_kind_tag(kind)
+        } else {
+            "BLOCKED"
+        };
+        let urgency = if is_err || meta.status_kind.is_some() {
+            InboxUrgency::Critical
+        } else {
+            InboxUrgency::ActionNeeded
+        };
+        let who = meta
+            .name
+            .as_deref()
+            .or(meta.agent.as_deref())
+            .or(meta.foreground_cmd.as_deref())
+            .unwrap_or(&meta.pane_id);
+        let title = format!("[{tag}] {who} · {}", meta.pane_id);
+        let detail = meta
+            .status_msg
+            .clone()
+            .or_else(|| meta.terminal_title_stripped.clone())
+            .or_else(|| {
+                meta.cwd
+                    .as_deref()
+                    .map(crate::core::logic::alpha::glyph::shorten_display_path)
+            })
+            .unwrap_or_else(|| format!("Herdr pane {} requires operator attention", meta.pane_id));
+        let id = format!("{}:{}", meta.machine, meta.pane_id);
+        items.push(InboxItem {
+            detail,
+            machine: Some(meta.machine.clone()),
+            created_ms: meta.status_ms,
+            ..item(InboxItemKind::BlockedPane, urgency, &id, title)
+        });
+    }
+    items
 }
 
 /// Open decisions (agent blocked, Critical) and pending PR approvals (ActionNeeded).
@@ -135,6 +192,7 @@ fn health_items(snapshot: &crate::core::CockpitSnapshot) -> Vec<InboxItem> {
 #[must_use]
 pub fn build_inbox_items(snapshot: &crate::core::CockpitSnapshot) -> Vec<InboxItem> {
     let mut items = operator_items(snapshot);
+    items.extend(blocked_pane_items(snapshot));
     items.extend(health_items(snapshot));
     items.sort_by(|a, b| {
         let undated = |i: &InboxItem| i.created_ms.is_none();

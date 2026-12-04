@@ -40,6 +40,37 @@ fn render_inbox_controls<'a>(
     item_id: &str,
     kind: crate::core::upgrade::InboxItemKind,
 ) -> iced::Element<'a, crate::shell::Message> {
+    if matches!(kind, crate::core::upgrade::InboxItemKind::BlockedPane)
+        && let Some((machine, pane_id)) = item_id.split_once(':')
+    {
+        return iced::widget::row![
+            iced::widget::button(
+                iced::widget::text("ATTACH LIVE RIO")
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .style(crate::theme::primary_button_style(p))
+            .padding([6, 10])
+            .on_press(crate::shell::Message::OpenRioPane(
+                machine.to_owned(),
+                pane_id.to_owned(),
+            )),
+            iced::widget::button(
+                iced::widget::text("ALL PANES ->")
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .style(crate::theme::secondary_button_style(p))
+            .padding([6, 10])
+            .on_press(crate::shell::Message::SelectTab(
+                crate::core::CockpitTab::Panes,
+            )),
+        ]
+        .spacing(6)
+        .into();
+    }
     if !matches!(kind, crate::core::upgrade::InboxItemKind::OpenDecision) {
         return iced::widget::button(
             iced::widget::text("HANDLE IN FULL INBOX ->")
@@ -109,7 +140,12 @@ pub(super) fn render_pane_action<'a>(
         .find(|row| row.machine == machine && row.pane_id == pane_id);
 
     let title = meta
-        .and_then(|m| m.pane_label.as_deref().or(m.name.as_deref()))
+        .and_then(|m| {
+            m.terminal_title_stripped
+                .as_deref()
+                .or(m.pane_label.as_deref())
+                .or(m.name.as_deref())
+        })
         .unwrap_or(pane_id);
     let cwd = meta
         .and_then(|m| m.foreground_cwd.as_deref().or(m.cwd.as_deref()))
@@ -117,28 +153,109 @@ pub(super) fn render_pane_action<'a>(
 
     let actions = pane_action_buttons(p, machine, pane_id);
     let terminal_box = pane_terminal_preview(app, machine, pane_id);
-    let cmd = pane.map_or("—", |row| row.command.as_str());
-    iced::widget::container(
-        iced::widget::column![
-            iced::widget::text(format!("{machine} · {title}"))
+    let cmd = meta
+        .and_then(|m| m.foreground_cmd.as_deref().or(m.agent.as_deref()))
+        .or_else(|| pane.map(|row| row.command.as_str()))
+        .unwrap_or("—");
+    let now_ms = crate::client::unix_now_ms();
+    let (badge_label, badge_tone) = crate::core::format_herdr_status_badge(meta);
+    let mut proto_chips: Vec<iced::Element<'a, crate::shell::Message>> =
+        vec![crate::views::signal_badge(p, badge_tone, badge_label)];
+    if let Some(m) = meta {
+        if let Some(unseen) = m.unseen_turns
+            && unseen > 0
+        {
+            proto_chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Warning,
+                format!("+{unseen} NEW"),
+            ));
+        }
+        if let Some(turn) = m.turn {
+            proto_chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Queued,
+                format!("T#{turn}"),
+            ));
+        }
+        if let Some(since_ms) = m.status_ms {
+            proto_chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Queued,
+                crate::core::format_herdr_elapsed_age(since_ms, now_ms),
+            ));
+        }
+        if m.backend
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("rex"))
+        {
+            proto_chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Info,
+                "REX".to_owned(),
+            ));
+        }
+        if m.osc7501_reported == Some(true) {
+            let label = match m.status_records_count {
+                Some(n) if n > 1 => format!("OSC 7501 · {n}"),
+                _ => "OSC 7501".to_owned(),
+            };
+            proto_chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Info,
+                label,
+            ));
+        }
+        if let Some(resume_prog) = &m.resume_program {
+            proto_chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Success,
+                format!("7577 {resume_prog}"),
+            ));
+        }
+        for port in m.listening_ports.iter().take(4) {
+            proto_chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Queued,
+                format!(":{port}"),
+            ));
+        }
+    }
+    let mut col = iced::widget::column![
+        iced::widget::text(format!("{machine} · {title}"))
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(12)
+            .color(p.foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        crate::views::wrap_row(proto_chips)
+            .spacing(5.0)
+            .line_spacing(3.0),
+    ]
+    .spacing(8)
+    .width(iced::Length::Fill);
+    if let Some(msg) = meta.and_then(|m| m.status_msg.as_deref()) {
+        col = col.push(
+            iced::widget::text(msg.to_owned())
                 .font(crate::views::FONT_MONO_BOLD)
-                .size(12)
-                .color(p.foreground)
+                .size(10)
+                .color(p.warning)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        );
+    }
+    col = col
+        .push(
             iced::widget::text(format!("CMD {cmd} · CWD {cwd}"))
                 .font(crate::views::FONT_MONO)
                 .size(9)
                 .color(p.muted_foreground)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            actions,
-            terminal_box,
-        ]
-        .spacing(8)
-        .width(iced::Length::Fill),
-    )
-    .padding(10)
-    .width(iced::Length::Fill)
-    .into()
+        )
+        .push(actions)
+        .push(terminal_box);
+    iced::widget::container(col)
+        .padding(10)
+        .width(iced::Length::Fill)
+        .into()
 }
 
 fn pane_action_buttons<'a>(

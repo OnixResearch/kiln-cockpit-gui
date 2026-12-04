@@ -11,7 +11,8 @@ pub use bridge::{
 };
 pub use glyph::{
     HerdrPaneGroup, LinkedPaneItem, PanesViewModel, classify_attempt_phase_tone,
-    format_herdr_pane_subtitle, herdr_attention_rank, herdr_status_filter_token, is_attempt_active,
+    format_herdr_elapsed_age, format_herdr_pane_subtitle, format_herdr_status_badge,
+    herdr_attention_rank, herdr_status_filter_token, is_attempt_active, short_status_kind_tag,
 };
 #[cfg(test)]
 pub use portal::format_pane_subtitle;

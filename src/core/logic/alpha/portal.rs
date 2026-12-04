@@ -196,6 +196,9 @@ pub fn classify_herdr_pane_badge(
         super::glyph::HerdrStatusKind::Blocked => {
             ("BLOCKED", kiln_ui_core::identity::SignalTone::Danger)
         }
+        super::glyph::HerdrStatusKind::Error => {
+            ("ERROR", kiln_ui_core::identity::SignalTone::Danger)
+        }
         super::glyph::HerdrStatusKind::Working => {
             ("WORKING", kiln_ui_core::identity::SignalTone::Warning)
         }

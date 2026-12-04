@@ -77,6 +77,45 @@ pub struct HerdrPaneMeta {
     pub scroll: Option<HerdrScrollMetrics>,
     pub revision: Option<u64>,
     pub terminal_id: Option<String>,
+    /// OSC 7501 blocked sub-kind (`permission`, `question`, `auth`).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub status_kind: Option<String>,
+    /// Agent's own OSC 7501 status message.
+    #[serde(default = "crate::core::schema::none_option")]
+    pub status_msg: Option<String>,
+    /// Optional OSC 7501 progress percentage (`0..=100`).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub status_progress: Option<u8>,
+    /// Unix epoch milliseconds when the agent status last transitioned.
+    #[serde(default = "crate::core::schema::none_option")]
+    pub status_ms: Option<u64>,
+    /// Monotonic Herdr Core turn counter.
+    #[serde(default = "crate::core::schema::none_option")]
+    pub turn: Option<u64>,
+    /// Turns elapsed since `herdr.seen` (`0` when caught up).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub unseen_turns: Option<u64>,
+    /// Live foreground process name (`foreground.name`).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub foreground_cmd: Option<String>,
+    /// Spawning parent terminal/pane identifier (`parent`).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub parent_pane_id: Option<String>,
+    /// `true` when status came directly from OSC 7501 reporting.
+    #[serde(default = "crate::core::schema::none_option")]
+    pub osc7501_reported: Option<bool>,
+    /// Terminal multiplexer backend owning this pane (`"hc"`, `"herdr"`, `"rex"`).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub backend: Option<String>,
+    /// TCP listening ports inside this terminal (Rex `com.superlogical.terminal.ports`, bounded to 16).
+    #[serde(default = "crate::core::schema::empty_vec")]
+    pub listening_ports: Vec<u16>,
+    /// Redacted program name from OSC 7577 Program Resume (e.g. `"claude"`, `"nvim"`).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub resume_program: Option<String>,
+    /// Total active OSC 7501 records (root + hierarchical child `id` tasks).
+    #[serde(default = "crate::core::schema::none_option")]
+    pub status_records_count: Option<u16>,
 }
 
 /// Canonical lookup key for [`HerdrPaneMeta`] in [`crate::core::CockpitSnapshot::pane_meta`].

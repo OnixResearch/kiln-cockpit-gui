@@ -138,6 +138,9 @@ fn render_inbox_row<'a>(
         crate::core::upgrade::InboxItemKind::OpenDecision => {
             ("DECISION", crate::theme::SignalTone::Danger)
         }
+        crate::core::upgrade::InboxItemKind::BlockedPane => {
+            ("AGENT", crate::theme::SignalTone::Danger)
+        }
         crate::core::upgrade::InboxItemKind::PendingApproval => {
             ("APPROVAL", crate::theme::SignalTone::Warning)
         }

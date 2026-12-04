@@ -223,7 +223,7 @@ impl crate::shell::CockpitApp {
             ),
             Self::hc_register_field(
                 p,
-                "Local socket_path (optional, e.g. /run/user/1001/herdr-core/daemon.sock)",
+                "Socket path (optional, e.g. /run/user/1000/herdr-core/daemon.sock)",
                 &form.socket_path,
                 (3, can_register),
                 crate::shell::Message::HcRegisterSocketChanged,
@@ -243,7 +243,7 @@ impl crate::shell::CockpitApp {
         iced::widget::row![
             Self::hc_register_field(
                 p,
-                "herdr_machine alias (optional)",
+                "herdr machine alias (optional)",
                 &form.herdr_machine,
                 (2, can_register),
                 crate::shell::Message::HcRegisterHerdrMachineChanged,

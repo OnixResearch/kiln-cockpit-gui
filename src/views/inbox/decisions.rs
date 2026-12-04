@@ -25,6 +25,7 @@ fn urgency_marks(
 fn kind_label(kind: crate::core::upgrade::InboxItemKind) -> &'static str {
     match kind {
         crate::core::upgrade::InboxItemKind::OpenDecision => "DECISION",
+        crate::core::upgrade::InboxItemKind::BlockedPane => "HERDR AGENT",
         crate::core::upgrade::InboxItemKind::PendingApproval => "PR APPROVAL",
         crate::core::upgrade::InboxItemKind::StuckFinalizer => "FINALIZER",
         crate::core::upgrade::InboxItemKind::BlockedAttempt => "BLOCKED",
@@ -35,6 +36,7 @@ fn kind_label(kind: crate::core::upgrade::InboxItemKind) -> &'static str {
 fn jump_target(kind: crate::core::upgrade::InboxItemKind) -> Option<crate::core::CockpitTab> {
     match kind {
         crate::core::upgrade::InboxItemKind::OpenDecision => None,
+        crate::core::upgrade::InboxItemKind::BlockedPane => Some(crate::core::CockpitTab::Panes),
         crate::core::upgrade::InboxItemKind::PendingApproval => {
             Some(crate::core::CockpitTab::Work)
         }
@@ -77,6 +79,20 @@ fn item_header<'a>(
         crate::core::abbreviate_id(&item.id, 14),
         item.id.clone(),
     ));
+    if matches!(item.kind, crate::core::upgrade::InboxItemKind::BlockedPane)
+        && let Some((machine, pane_id)) = item.id.split_once(':')
+    {
+        cells.push(
+            iced::widget::button(super::mono_label("OPEN RIO".to_owned(), 10))
+                .style(crate::theme::primary_button_style(p))
+                .padding([3, 8])
+                .on_press(crate::shell::Message::OpenRioPane(
+                    machine.to_owned(),
+                    pane_id.to_owned(),
+                ))
+                .into(),
+        );
+    }
     if let Some(tab) = jump_target(item.kind) {
         cells.push(
             iced::widget::button(super::mono_label("JUMP ->".to_owned(), 10))

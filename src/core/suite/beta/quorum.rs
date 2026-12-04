@@ -208,3 +208,121 @@ fn deduplicates_pane_subtitle_and_omits_focused_text() {
     assert_eq!(sub, "cargo test  ·  codex  ·  ~/git/kiln");
     assert!(!sub.contains("FOCUSED"));
 }
+
+#[test]
+fn herdr_core_osc7501_badges_elapsed_age_and_blocked_inbox_items() {
+    let perm_meta = crate::core::HerdrPaneMeta {
+        machine: "aspen3".to_owned(),
+        pane_id: "t11".to_owned(),
+        agent_status: Some("blocked".to_owned()),
+        agent: Some("claude".to_owned()),
+        status_kind: Some("permission".to_owned()),
+        status_msg: Some("Allow cargo test?".to_owned()),
+        status_ms: Some(1_000_000),
+        turn: Some(45),
+        unseen_turns: Some(3),
+        foreground_cmd: Some("cargo".to_owned()),
+        osc7501_reported: Some(true),
+        ..crate::core::HerdrPaneMeta::default()
+    };
+    assert_eq!(
+        crate::core::format_herdr_status_badge(Some(&perm_meta)),
+        ("BLOCKED · PERM".to_owned(), crate::core::SignalTone::Danger)
+    );
+    let sub = crate::core::format_herdr_pane_subtitle(Some(&perm_meta), "", "");
+    assert!(sub.contains("Allow cargo test?"), "sub={sub}");
+    assert!(sub.contains("[cargo]"), "sub={sub}");
+
+    let working_meta = crate::core::HerdrPaneMeta {
+        agent_status: Some("working".to_owned()),
+        status_progress: Some(72),
+        ..crate::core::HerdrPaneMeta::default()
+    };
+    assert_eq!(
+        crate::core::format_herdr_status_badge(Some(&working_meta)),
+        ("WORKING · 72%".to_owned(), crate::core::SignalTone::Warning)
+    );
+
+    let err_meta = crate::core::HerdrPaneMeta {
+        agent_status: Some("error".to_owned()),
+        ..crate::core::HerdrPaneMeta::default()
+    };
+    assert_eq!(
+        crate::core::format_herdr_status_badge(Some(&err_meta)),
+        ("ERROR".to_owned(), crate::core::SignalTone::Danger)
+    );
+    assert_eq!(crate::core::herdr_attention_rank(Some("error"), true), 0);
+
+    // Deterministic elapsed formatting including clock-skew clamping.
+    assert_eq!(crate::core::format_herdr_elapsed_age(10_000, 5_000), "0s");
+    assert_eq!(crate::core::format_herdr_elapsed_age(0, 45_000), "45s");
+    assert_eq!(crate::core::format_herdr_elapsed_age(0, 180_000), "3m");
+    assert_eq!(crate::core::format_herdr_elapsed_age(0, 7_200_000), "2h");
+
+    // Blocked Herdr pane surfaces in Inbox with Critical urgency + status_msg.
+    let mut snap = crate::core::CockpitSnapshot::default();
+    snap.pane_meta.insert(
+        crate::core::pane_meta_key("aspen3", "t11"),
+        perm_meta,
+    );
+    let inbox = crate::core::upgrade::build_inbox_items(&snap);
+    assert_eq!(inbox.len(), 1);
+    let first = inbox.first().unwrap_or_else(|| unreachable!("expected 1 item"));
+    assert_eq!(first.kind, crate::core::upgrade::InboxItemKind::BlockedPane);
+    assert_eq!(first.urgency, crate::core::upgrade::InboxUrgency::Critical);
+    assert!(first.title.contains("[PERM]"), "title={}", first.title);
+    assert_eq!(first.detail, "Allow cargo test?");
+}
+
+#[test]
+fn rex_backend_ports_osc7577_resume_and_multi_record_osc7501_roundtrip() {
+    let bulk_json = serde_json::json!({
+        "rv": 9,
+        "cached_at_ms": 1_735_000_000_000_u64,
+        "hosts": [{
+            "machine": "britton-desktop",
+            "cached_at_ms": 1_735_000_000_000_u64,
+            "stale": false,
+            "windows": [{
+                "pane_id": "block:01234567-89ab-cdef-0123-456789abcde1",
+                "workspace_id": "kiln-dev",
+                "tab_id": "window:aaaa",
+                "agent_status": "blocked",
+                "agent": "claude",
+                "status_kind": "permission",
+                "status_msg": "Allow rex deploy?",
+                "status_progress": 80,
+                "status_ms": 1_735_000_000_000_u64,
+                "osc7501_reported": true,
+                "backend": "rex",
+                "listening_ports": [3000, 8095],
+                "resume_program": "claude",
+                "status_records_count": 3
+            }]
+        }]
+    });
+    let (panes, meta_map) = crate::core::parse_bulk_windows_json(&bulk_json)
+        .unwrap_or_else(|| unreachable!("valid Rex bulk response must parse"));
+    assert_eq!(panes.len(), 1);
+    let key = crate::core::pane_meta_key(
+        "britton-desktop",
+        "block:01234567-89ab-cdef-0123-456789abcde1",
+    );
+    let meta = meta_map
+        .get(&key)
+        .unwrap_or_else(|| unreachable!("missing Rex pane meta"));
+    assert_eq!(meta.backend.as_deref(), Some("rex"));
+    assert_eq!(meta.listening_ports, vec![3000, 8095]);
+    assert_eq!(meta.resume_program.as_deref(), Some("claude"));
+    assert_eq!(meta.status_records_count, Some(3));
+    assert_eq!(meta.osc7501_reported, Some(true));
+
+    // Pane stream URL builder accepts Rex `block:<uuid>` handles cleanly.
+    let stream_url = crate::core::build_pane_stream_subpath(
+        "britton-desktop",
+        "block:01234567-89ab-cdef-0123-456789abcde1",
+        200,
+        true,
+    );
+    assert!(stream_url.is_ok(), "stream_url={stream_url:?}");
+}

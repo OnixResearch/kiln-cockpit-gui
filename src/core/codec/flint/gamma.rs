@@ -131,27 +131,47 @@ pub fn format_plain_snapshot(url: &str, snap: &crate::core::CockpitSnapshot) -> 
 #[must_use]
 pub fn summarize_pane_osc7501(stream: &str) -> Option<String> {
     let events = kiln_ui_core::terminal_protocol::extract_osc7501_sequences(stream);
-    if events.is_empty() {
+    let resume_events = kiln_ui_core::terminal_protocol::extract_osc7577_sequences(stream);
+    if events.is_empty() && resume_events.is_empty() {
         return None;
     }
-    let mut store = Osc7501Tracker::new();
-    for ev in events {
-        store.apply(ev);
+    let mut sections: Vec<String> = Vec::with_capacity(2);
+    if !events.is_empty() {
+        let mut store = Osc7501Tracker::new();
+        for ev in events {
+            store.apply(ev);
+        }
+        let active = store.active_records();
+        if active.is_empty() {
+            sections.push("OSC 7501: cleared".to_owned());
+        } else {
+            let summary = active
+                .into_iter()
+                .map(|rec| {
+                    let app = store.effective_app(rec.id.as_deref()).unwrap_or("agent");
+                    let mut tag = format!("{app}:{}", rec.state.as_str());
+                    if let Some(kind) = rec.kind {
+                        tag.push('/');
+                        tag.push_str(kind.as_str());
+                    }
+                    if let Some(pct) = rec.progress {
+                        tag.push_str(&format!(" {pct}%"));
+                    }
+                    match rec.msg.as_deref().filter(|m| !m.is_empty()) {
+                        Some(msg) => format!("{tag} ({msg})"),
+                        None => tag,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            sections.push(format!("OSC 7501: {summary}"));
+        }
     }
-    let active = store.active_records();
-    if active.is_empty() {
-        return Some("OSC 7501: cleared".to_owned());
+    if let Some(last_resume) = resume_events.last() {
+        match last_resume.program_name() {
+            Some(prog) => sections.push(format!("OSC 7577: resume {prog}")),
+            None => sections.push("OSC 7577: cleared".to_owned()),
+        }
     }
-    let summary = active
-        .into_iter()
-        .map(|rec| {
-            let app = store.effective_app(rec.id.as_deref()).unwrap_or("agent");
-            match rec.msg.as_deref().filter(|m| !m.is_empty()) {
-                Some(msg) => format!("{app}:{} ({msg})", rec.state.as_str()),
-                None => format!("{app}:{}", rec.state.as_str()),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" | ");
-    Some(format!("OSC 7501: {summary}"))
+    Some(sections.join("  ·  "))
 }
