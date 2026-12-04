@@ -11,6 +11,7 @@ mod forms_diffs_projects;
 mod inbox_claims_mq;
 mod kiln_web_surface;
 mod machines_editor_deep;
+mod stress_edge_interactions;
 mod work_slurm_panes;
 
 use super::super::engine::{self, model, verify};
@@ -385,7 +386,7 @@ fn audit_master_summary() -> Result<(), String> {
     let root_dir = std::path::PathBuf::from(&root_str);
     let cairn_dir = std::env::var("KILN_CAIRN_AUDIT_DIR")
         .unwrap_or_else(|_| "/tmp/kiln-cairn-ui-audit".to_owned());
-    let domain_paths: [(&str, std::path::PathBuf); 9] = [
+    let domain_paths: [(&str, std::path::PathBuf); 10] = [
         (
             "cmd-machines",
             root_dir.join("cmd-machines/comparison_report.json"),
@@ -421,6 +422,10 @@ fn audit_master_summary() -> Result<(), String> {
         (
             "kiln-web-surface",
             root_dir.join("kiln-web-surface/comparison_report.json"),
+        ),
+        (
+            "stress-edge-interactions",
+            root_dir.join("stress-edge-interactions/comparison_report.json"),
         ),
     ];
 

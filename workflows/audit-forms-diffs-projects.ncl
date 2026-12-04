@@ -70,7 +70,7 @@ let make_pass_gate = fun id => {
   effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
   command = "", cwd = [], env = [], secret_env = [],
   http_method = "", url = "", headers = [], body = [],
-  file_operation = "read", file_path = "PASS.ok",
+  file_operation = "read", file_path = "forms-diffs-projects/PASS.ok",
   file_content = [], overwrite = false, allowed_roots = ["audit"],
   image_path = "", image_allowed_roots = [], image_max_bytes = 0,
   agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",

@@ -105,12 +105,14 @@ pub(crate) struct DrawnTextSample {
     pub(crate) min_bounds: iced::Size,
     pub(crate) color: iced::Color,
     pub(crate) from_canvas: bool,
+    pub(crate) layer_idx: usize,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct DrawnQuadSample {
     pub(crate) bounds: iced::Rectangle,
     pub(crate) color: iced::Color,
+    pub(crate) layer_idx: usize,
 }
 
 #[derive(Clone, Debug)]

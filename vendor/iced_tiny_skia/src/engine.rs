@@ -339,7 +339,7 @@ impl Engine {
                 paragraph,
                 position,
                 color,
-                clip_bounds: _, // TODO
+                clip_bounds: text_clip_bounds,
                 transformation: local_transformation,
             } => {
                 let transformation = transformation * *local_transformation;
@@ -348,27 +348,43 @@ impl Engine {
                     Rectangle::new(*position, paragraph.min_bounds)
                         * transformation;
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                let text_clip = *text_clip_bounds * transformation;
+                let Some(effective_clip) = clip_bounds.intersection(&text_clip)
+                else {
+                    return;
+                };
+
+                if !effective_clip.intersects(&physical_bounds) {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let tightened = effective_clip != clip_bounds;
+                if tightened {
+                    adjust_clip_mask(clip_mask, effective_clip);
+                }
+
+                let active_mask = (tightened
+                    || !physical_bounds.is_within(&effective_clip))
+                .then_some(clip_mask as &_);
 
                 self.text_pipeline.draw_paragraph(
                     paragraph,
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    active_mask,
                     transformation,
                 );
+
+                if tightened {
+                    adjust_clip_mask(clip_mask, clip_bounds);
+                }
             }
             Text::Editor {
                 editor,
                 position,
                 color,
-                clip_bounds: _, // TODO
+                clip_bounds: text_clip_bounds,
                 transformation: local_transformation,
             } => {
                 let transformation = transformation * *local_transformation;
@@ -376,21 +392,37 @@ impl Engine {
                 let physical_bounds =
                     Rectangle::new(*position, editor.bounds) * transformation;
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                let text_clip = *text_clip_bounds * transformation;
+                let Some(effective_clip) = clip_bounds.intersection(&text_clip)
+                else {
+                    return;
+                };
+
+                if !effective_clip.intersects(&physical_bounds) {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let tightened = effective_clip != clip_bounds;
+                if tightened {
+                    adjust_clip_mask(clip_mask, effective_clip);
+                }
+
+                let active_mask = (tightened
+                    || !physical_bounds.is_within(&effective_clip))
+                .then_some(clip_mask as &_);
 
                 self.text_pipeline.draw_editor(
                     editor,
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    active_mask,
                     transformation,
                 );
+
+                if tightened {
+                    adjust_clip_mask(clip_mask, clip_bounds);
+                }
             }
             Text::Cached {
                 content,
@@ -402,16 +434,23 @@ impl Engine {
                 horizontal_alignment,
                 vertical_alignment,
                 shaping,
-                clip_bounds: text_bounds, // TODO
+                clip_bounds: text_bounds,
             } => {
-                let physical_bounds = *text_bounds * transformation;
-
-                if !clip_bounds.intersects(&physical_bounds) {
+                let text_clip = *text_bounds * transformation;
+                let Some(effective_clip) = clip_bounds.intersection(&text_clip)
+                else {
                     return;
+                };
+
+                let physical_bounds = *bounds * transformation;
+                let tightened = effective_clip != clip_bounds;
+                if tightened {
+                    adjust_clip_mask(clip_mask, effective_clip);
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let active_mask = (tightened
+                    || !physical_bounds.is_within(&effective_clip))
+                .then_some(clip_mask as &_);
 
                 self.text_pipeline.draw_cached(
                     content,
@@ -424,9 +463,13 @@ impl Engine {
                     *vertical_alignment,
                     *shaping,
                     pixels,
-                    clip_mask,
+                    active_mask,
                     transformation,
                 );
+
+                if tightened {
+                    adjust_clip_mask(clip_mask, clip_bounds);
+                }
             }
             Text::Raw {
                 raw,

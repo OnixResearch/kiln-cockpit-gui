@@ -29,13 +29,14 @@ pub(crate) fn extract_drawn_quads(
     let layers = tiny_skia_layers(renderer);
     let capacity: usize = layers.iter().map(|layer| layer.quads.len()).sum();
     let mut out = Vec::with_capacity(capacity);
-    for layer in layers {
+    for (layer_idx, layer) in layers.iter().enumerate() {
         for (quad, bg) in &layer.quads {
             let color = super::super::raster::blit::background_to_color(bg);
             if color.a >= 0.85 && quad.bounds.width >= 8.0 && quad.bounds.height >= 8.0 {
                 out.push(super::model::DrawnQuadSample {
                     bounds: quad.bounds,
                     color,
+                    layer_idx,
                 });
             }
         }
@@ -53,12 +54,12 @@ pub(crate) fn extract_drawn_texts(
         .map(|item| item.as_slice().len())
         .sum();
     let mut out = Vec::with_capacity(capacity);
-    for layer in layers {
+    for (layer_idx, layer) in layers.iter().enumerate() {
         for item in &layer.text {
             let item_clip = item.clip_bounds();
             let item_tx = item.transformation();
             for txt in item.as_slice() {
-                if let Some(sample) = extract_text_item(txt, item_clip, item_tx) {
+                if let Some(sample) = extract_text_item(txt, item_clip, item_tx, layer_idx) {
                     out.push(sample);
                 }
             }
@@ -71,6 +72,7 @@ fn extract_text_item(
     txt: &iced::advanced::graphics::text::Text,
     item_clip: iced::Rectangle,
     item_tx: iced::Transformation,
+    layer_idx: usize,
 ) -> Option<super::model::DrawnTextSample> {
     match txt {
         iced::advanced::graphics::text::Text::Paragraph {
@@ -85,6 +87,7 @@ fn extract_text_item(
             *color,
             (*clip_bounds, item_clip),
             *transformation * item_tx,
+            layer_idx,
         )),
         iced::advanced::graphics::text::Text::Cached {
             content,
@@ -101,6 +104,7 @@ fn extract_text_item(
                 min_bounds: b.size(),
                 color: *color,
                 from_canvas: true,
+                layer_idx,
             })
         }
         iced::advanced::graphics::text::Text::Editor {
@@ -122,6 +126,7 @@ fn extract_text_item(
                 min_bounds: iced::Size::ZERO,
                 color: *color,
                 from_canvas: false,
+                layer_idx,
             })
         }
         iced::advanced::graphics::text::Text::Raw { .. } => None,
@@ -134,6 +139,7 @@ fn build_paragraph_sample(
     color: iced::Color,
     clips: (iced::Rectangle, iced::Rectangle),
     tx: iced::Transformation,
+    layer_idx: usize,
 ) -> super::model::DrawnTextSample {
     let mut pos = position * tx;
     let min_bounds = paragraph.min_bounds * tx.scale_factor();
@@ -169,5 +175,6 @@ fn build_paragraph_sample(
         min_bounds,
         color,
         from_canvas: false,
+        layer_idx,
     }
 }

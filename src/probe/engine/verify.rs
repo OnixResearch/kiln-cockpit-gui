@@ -79,7 +79,10 @@ impl<'a> super::traverse::WalkCtx<'a> {
                 .drawn_quads
                 .iter()
                 .rev()
-                .find(|q| super::geom::point_inside_rect(center, q.bounds, 0.5))
+                .find(|q| {
+                    q.layer_idx <= sample.layer_idx
+                        && super::geom::point_inside_rect(center, q.bounds, 0.5)
+                })
                 .map_or(self.default_bg, |q| q.color);
             let ratio = super::geom::contrast_ratio(sample.color, bg);
             if ratio < 2.2 {

@@ -191,7 +191,7 @@ fn build_action_items<'a>(
                 .on_input(crate::shell::Message::MergeQueuePauseReasonChanged)
                 .padding([5, 8])
                 .size(11)
-                .width(iced::Length::Fixed(180.0))
+                .width(iced::Length::Fixed(240.0))
                 .into(),
         );
     }

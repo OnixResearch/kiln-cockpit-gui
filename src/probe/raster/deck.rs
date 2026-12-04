@@ -1,4 +1,4 @@
-//! Offscreen app rendering into `RgbaCanvas` and PNG output with scroll snapping.
+//! Offscreen app rendering via real `iced_tiny_skia::Renderer::draw` into `RgbaCanvas` PNGs.
 
 struct WorkspaceScrollSnap {
     rel_y: f32,
@@ -97,8 +97,7 @@ pub(crate) fn render_app_to_png_scrolled(
     );
     let width = viewport.width.round().max(1.0) as usize;
     let height = viewport.height.round().max(1.0) as usize;
-    let mut canvas = super::bitmap::RgbaCanvas::new(width, height, palette.background);
-    paint_all_layers(&mut canvas, &mut renderer, viewport_rect, &palette)?;
+    let canvas = rasterize_tiny_skia(&mut renderer, (width, height), viewport_rect, palette)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
@@ -107,169 +106,163 @@ pub(crate) fn render_app_to_png_scrolled(
     std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn paint_all_layers(
-    canvas: &mut super::bitmap::RgbaCanvas,
+fn rasterize_tiny_skia(
     renderer: &mut iced::Renderer,
+    dims: (usize, usize),
     viewport_rect: iced::Rectangle,
-    palette: &crate::theme::KilnPalette,
-) -> Result<(), String> {
-    let mut swash = iced::advanced::graphics::text::cosmic_text::SwashCache::new();
-    let mut text_cache = iced::advanced::graphics::text::Cache::new();
-    for layer in super::super::engine::ink::tiny_skia_layers(renderer) {
-        let Some(layer_clip) = layer.bounds.intersection(&viewport_rect) else {
-            continue;
-        };
-        paint_layer_quads_and_prims(canvas, layer, layer_clip, palette);
-        let Ok(mut fs_guard) = iced::advanced::graphics::text::font_system().write() else {
-            return Err("failed to lock cosmic_text font_system".to_owned());
-        };
-        let fs = fs_guard.raw();
-        for item in &layer.text {
-            let item_tx = item.transformation();
-            let item_clip = item.clip_bounds() * item_tx;
-            for txt in item.as_slice() {
-                super::blit::paint_text_item(
-                    canvas,
-                    fs,
-                    (&mut swash, &mut text_cache),
-                    txt,
-                    (item_tx, item_clip, layer_clip),
-                );
+    palette: crate::theme::KilnPalette,
+) -> Result<super::bitmap::RgbaCanvas, String> {
+    let (width, height) = dims;
+    let width_u32 = u32::try_from(width).map_err(|_| format!("invalid width {width}"))?;
+    let height_u32 = u32::try_from(height).map_err(|_| format!("invalid height {height}"))?;
+    let skia = super::super::engine::ink::tiny_skia_renderer_mut(renderer)
+        .ok_or_else(|| "expected tiny-skia secondary renderer".to_owned())?;
+    let mut pixmap = tiny_skia::Pixmap::new(width_u32, height_u32)
+        .ok_or_else(|| format!("tiny-skia Pixmap::new({width_u32}, {height_u32}) failed"))?;
+    let mut clip_mask = tiny_skia::Mask::new(width_u32, height_u32)
+        .ok_or_else(|| format!("tiny-skia Mask::new({width_u32}, {height_u32}) failed"))?;
+    let vp = iced::advanced::graphics::Viewport::with_physical_size(
+        iced::Size::new(width_u32, height_u32),
+        1.0,
+    );
+    let empty_overlay: [&str; 0] = [];
+    skia.draw(
+        &mut pixmap.as_mut(),
+        &mut clip_mask,
+        &vp,
+        &[viewport_rect],
+        palette.background,
+        &empty_overlay,
+    );
+    Ok(bgra_pixmap_to_rgba_canvas(&pixmap, width, height))
+}
+
+fn bgra_pixmap_to_rgba_canvas(
+    pixmap: &tiny_skia::Pixmap,
+    width: usize,
+    height: usize,
+) -> super::bitmap::RgbaCanvas {
+    let src = pixmap.data();
+    let mut pixels = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
+    for (dst, chunk) in pixels.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        if let ([dr, dg, db, da], &[b, g, r, a]) = (dst, chunk) {
+            if a == 255 {
+                *dr = r;
+                *dg = g;
+                *db = b;
+                *da = 255;
+            } else if a == 0 {
+                *dr = 0;
+                *dg = 0;
+                *db = 0;
+                *da = 255;
+            } else {
+                let alpha = u16::from(a);
+                let half = alpha / 2;
+                *dr = ((u16::from(r) * 255 + half) / alpha).min(255) as u8;
+                *dg = ((u16::from(g) * 255 + half) / alpha).min(255) as u8;
+                *db = ((u16::from(b) * 255 + half) / alpha).min(255) as u8;
+                *da = 255;
             }
         }
     }
-    Ok(())
+    super::bitmap::RgbaCanvas {
+        width,
+        height,
+        pixels,
+    }
 }
 
-fn paint_layer_quads_and_prims(
-    canvas: &mut super::bitmap::RgbaCanvas,
-    layer: &iced_tiny_skia::Layer,
-    layer_clip: iced::Rectangle,
-    palette: &crate::theme::KilnPalette,
-) {
-    for (quad, bg) in &layer.quads {
-        let color = super::blit::background_to_color(bg);
-        canvas.fill_rect(quad.bounds, layer_clip, color);
-        if quad.border.width > 0.0 {
-            canvas.stroke_rect(
-                quad.bounds,
-                layer_clip,
-                quad.border.width,
-                quad.border.color,
-            );
-        }
-    }
-    for item in &layer.primitives {
-        let tx = item.transformation();
-        let Some(prim_clip) = (item.clip_bounds() * tx).intersection(&layer_clip) else {
-            continue;
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tiny_skia_rasterizer_renders_true_dark_canvas_colors_not_placeholder_gray()
+    -> Result<(), String> {
+        let modules = crate::core::CockpitModuleConfig::default();
+        let (mut app, _) = crate::shell::CockpitApp::new(
+            "http://127.0.0.1:8095".to_owned(),
+            modules,
+            crate::core::CockpitTab::Editor,
+        );
+        app.loading = false;
+        app.dark_mode = true;
+        let out = std::env::temp_dir().join("kiln_cockpit_tiny_skia_color_check.png");
+        super::render_app_to_png(&app, iced::Size::new(1440.0, 900.0), &out)?;
+        let bytes = std::fs::read(&out).map_err(|e| format!("read {}: {e}", out.display()))?;
+        let img = super::super::compare::decode_uncompressed_png(&bytes)?;
+        let _ = std::fs::remove_file(&out);
+        let idx = (260 * img.width + 360) * 4;
+        let &[r, g, b, _] = img
+            .pixels
+            .get(idx..idx + 4)
+            .ok_or_else(|| "missing sampled pixel".to_owned())?
+        else {
+            return Err("invalid sampled pixel slice".to_owned());
         };
-        for prim in item.as_slice() {
-            let bounds = prim.visible_bounds() * tx;
-            let tint = iced::Color::from_rgba(
-                palette.primary.r,
-                palette.primary.g,
-                palette.primary.b,
-                0.16,
-            );
-            canvas.fill_rect(bounds, prim_clip, tint);
-            canvas.stroke_rect(bounds, prim_clip, 1.0, palette.border);
+        if r >= 32 || g >= 32 || b >= 36 {
+            return Err(format!(
+                "dark Visual Editor canvas background must render true dark (#090A0C), got RGB=({r}, {g}, {b})"
+            ));
         }
+        Ok(())
     }
-}
 
-pub(super) fn paint_cached_text_item(
-    canvas: &mut super::bitmap::RgbaCanvas,
-    fs: &mut iced::advanced::graphics::text::cosmic_text::FontSystem,
-    caches: (
-        &mut iced::advanced::graphics::text::cosmic_text::SwashCache,
-        &mut iced::advanced::graphics::text::Cache,
-    ),
-    txt: &iced::advanced::graphics::text::Text,
-    ctx: (iced::Transformation, iced::Rectangle, iced::Rectangle),
-) {
-    let (swash, text_cache) = caches;
-    let (item_tx, item_clip, layer_clip) = ctx;
-    let iced::advanced::graphics::text::Text::Cached {
-        content,
-        bounds,
-        color,
-        size,
-        line_height,
-        font,
-        horizontal_alignment,
-        vertical_alignment,
-        shaping,
-        clip_bounds,
-    } = txt
-    else {
-        return;
-    };
-    let Some(clip) = (*clip_bounds * item_tx)
-        .intersection(&item_clip)
-        .and_then(|c| c.intersection(&layer_clip))
-    else {
-        return;
-    };
-    let key = iced::advanced::graphics::text::cache::Key {
-        bounds: bounds.size(),
-        content,
-        font: *font,
-        size: f32::from(*size),
-        line_height: f32::from(*line_height),
-        shaping: *shaping,
-    };
-    let (_, entry) = text_cache.allocate(fs, key);
-    let params = super::blit::TextDrawParams {
-        bounds: iced::Rectangle {
-            width: entry.min_bounds.width,
-            height: entry.min_bounds.height,
-            ..*bounds
-        },
-        color: *color,
-        horizontal_alignment: *horizontal_alignment,
-        vertical_alignment: *vertical_alignment,
-        clip,
-        transformation: item_tx,
-    };
-    canvas.draw_cosmic_buffer(fs, swash, &entry.buffer, &params);
-}
+    #[test]
+    fn tiny_skia_text_input_never_bleeds_outside_input_bounds() -> Result<(), String> {
+        let palette = crate::theme::KilnPalette::for_mode(false);
+        let input: iced::Element<'_, ()> = iced::widget::container(
+            iced::widget::text_input(
+                "placeholder",
+                "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+            )
+            .style(crate::theme::input_style(palette))
+            .padding([5, 8])
+            .size(12)
+            .width(iced::Length::Fixed(100.0)),
+        )
+        .padding([10, 10])
+        .width(iced::Length::Fixed(320.0))
+        .height(iced::Length::Fixed(60.0))
+        .into();
 
-pub(super) fn paint_editor_text_item(
-    canvas: &mut super::bitmap::RgbaCanvas,
-    fs: &mut iced::advanced::graphics::text::cosmic_text::FontSystem,
-    swash: &mut iced::advanced::graphics::text::cosmic_text::SwashCache,
-    txt: &iced::advanced::graphics::text::Text,
-    ctx: (iced::Transformation, iced::Rectangle, iced::Rectangle),
-) {
-    let (item_tx, item_clip, layer_clip) = ctx;
-    let iced::advanced::graphics::text::Text::Editor {
-        editor,
-        position,
-        color,
-        clip_bounds,
-        transformation,
-    } = txt
-    else {
-        return;
-    };
-    let Some(ed) = editor.upgrade() else {
-        return;
-    };
-    let tx = *transformation * item_tx;
-    let Some(clip) = (*clip_bounds * tx)
-        .intersection(&item_clip)
-        .and_then(|c| c.intersection(&layer_clip))
-    else {
-        return;
-    };
-    let params = super::blit::TextDrawParams {
-        bounds: iced::Rectangle::new(*position, editor.bounds),
-        color: *color,
-        horizontal_alignment: iced::alignment::Horizontal::Left,
-        vertical_alignment: iced::alignment::Vertical::Top,
-        clip,
-        transformation: tx,
-    };
-    canvas.draw_cosmic_buffer(fs, swash, ed.buffer(), &params);
+        let viewport = iced::Size::new(320.0, 60.0);
+        let viewport_rect = iced::Rectangle::with_size(viewport);
+        let mut renderer = super::super::super::engine::ink::new_test_renderer();
+        let theme = iced::Theme::Light;
+        let mut tree = iced::advanced::widget::Tree::new(&input);
+        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport);
+        let node = input.as_widget().layout(&mut tree, &renderer, &limits);
+        let layout = iced::advanced::layout::Layout::new(&node);
+        input.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &iced::advanced::renderer::Style {
+                text_color: iced::Color::BLACK,
+            },
+            layout,
+            iced::mouse::Cursor::Unavailable,
+            &viewport_rect,
+        );
+        let canvas = super::rasterize_tiny_skia(&mut renderer, (320, 60), viewport_rect, palette)?;
+        let [bg_r, bg_g, bg_b, _] = palette.background.into_rgba8();
+        // Input spans x=[10..110]; check x=[116..300], y=[12..44] has ZERO bled glyph ink.
+        let mut bled_pixels = 0usize;
+        for y in 12..44 {
+            for x in 116..300 {
+                let idx = (y * canvas.width + x) * 4;
+                if let Some(&[r, g, b, _]) = canvas.pixels.get(idx..idx + 4)
+                    && (r.abs_diff(bg_r) > 6 || g.abs_diff(bg_g) > 6 || b.abs_diff(bg_b) > 6)
+                {
+                    bled_pixels += 1;
+                }
+            }
+        }
+        if bled_pixels > 0 {
+            return Err(format!(
+                "TextInput overflowed and painted {bled_pixels} bled ink pixels outside x=[10..110]"
+            ));
+        }
+        Ok(())
+    }
 }

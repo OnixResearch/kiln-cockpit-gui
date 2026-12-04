@@ -107,11 +107,17 @@ impl super::GraphEditorState {
         } else {
             padding - min_x * scale
         };
-        self.pan_y = if scaled_h + padding * 2.0 <= height {
-            (height - scaled_h) * 0.5 - min_y * scale
+        // Cap vertical top inset at `padding` so short graphs sit near the top
+        // of the canvas and remain visible above the fold on compact 800x600
+        // stacked viewports instead of floating below the fold.
+        let top_offset = if scaled_h + padding * 2.0 <= height {
+            ((height - scaled_h) * 0.5).min(padding)
+        } else if scaled_h < height {
+            ((height - scaled_h) * 0.5).max(16.0)
         } else {
-            padding - min_y * scale
+            padding
         };
+        self.pan_y = top_offset - min_y * scale;
     }
 
     /// Hit test a port socket at world coordinates `(wx, wy)` within `radius` world units.
@@ -158,5 +164,22 @@ impl super::GraphEditorState {
             }
         }
         hit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fit_to_viewport_keeps_short_graph_visible_above_compact_fold() {
+        let ed = super::super::GraphEditorState::new_lattice_template();
+        let min_y = ed
+            .graph()
+            .nodes()
+            .map(|n| ed.world_to_screen(n.x as f32, n.y as f32).1)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (0.0..=crate::blueprint::FIT_VIEW_PADDING + 12.0).contains(&min_y),
+            "short starter graph must anchor near top of canvas so 800x600 stacked viewports show nodes above fold (min_y={min_y})"
+        );
     }
 }
