@@ -31,27 +31,23 @@ impl crate::shell::CockpitApp {
         machine: &crate::core::MachineRow,
         now_ms: u64,
     ) -> iced::Element<'a, crate::shell::Message> {
-        if self
-            .snapshot
-            .host_pulse(&machine.name)
-            .is_some_and(crate::core::HostPulseSummary::is_synced)
-        {
-            return crate::views::signal_badge(
-                p,
-                crate::theme::SignalTone::Success,
-                "SYNCED".to_owned(),
-            );
-        }
         let state = machine
             .drift_state
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase());
+        let pulse_synced = self
+            .snapshot
+            .host_pulse(&machine.name)
+            .is_some_and(crate::core::HostPulseSummary::is_synced);
         let aged = |base: &str| match self.hud.telemetry.drift_age_label(&machine.name, now_ms) {
             Some(age) => format!("{base} {age}"),
             None => base.to_owned(),
         };
         let (label, tone) = match state.as_deref() {
             Some("in_sync") => ("SYNCED".to_owned(), crate::theme::SignalTone::Success),
+            Some("drifted") if pulse_synced => {
+                ("SYNCED".to_owned(), crate::theme::SignalTone::Success)
+            }
             Some("drifted") => (aged("DRIFTED"), crate::theme::SignalTone::Warning),
             Some("degraded") => (aged("DEGRADED"), crate::theme::SignalTone::Danger),
             _ => ("DRIFT: UNKNOWN".to_owned(), crate::theme::SignalTone::Queued),

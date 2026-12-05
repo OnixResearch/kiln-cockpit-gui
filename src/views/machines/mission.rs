@@ -10,6 +10,37 @@ const GPU_MINI_BAR_HEIGHT: f32 = 8.0;
 const TOUCHED_SAMPLE_PREVIEW: usize = 3;
 const GEN_SHORT_CHARS: usize = 24;
 
+/// Mobile-safe panel header that stacks title & subtitle cleanly instead of
+/// squeezing the subtitle into a narrow vertical column at `390x844`.
+fn mission_panel_header<'a>(
+    p: crate::theme::KilnPalette,
+    title: &'static str,
+    subtitle: String,
+) -> iced::Element<'a, crate::shell::Message> {
+    iced::widget::container(
+        iced::widget::column![
+            iced::widget::text(title)
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(11)
+                .color(p.foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(iced::Length::Fill),
+            iced::widget::text(subtitle)
+                .font(crate::views::FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(iced::Length::Fill),
+        ]
+        .spacing(2)
+        .width(iced::Length::Fill),
+    )
+    .padding([8, 12])
+    .width(iced::Length::Fill)
+    .style(crate::theme::table_head_style(p))
+    .into()
+}
+
 /// Renders a wrapping telemetry badge strip for one host's [`crate::core::HostPulseSummary`].
 pub(crate) fn render_host_pulse_strip<'a>(
     p: crate::theme::KilnPalette,
@@ -337,7 +368,7 @@ impl crate::shell::CockpitApp {
         };
 
         let mut panel = iced::widget::column![
-            crate::views::panel_header(p, "HAPPENING RIGHT NOW — ACTIVE AGENTS", subtitle),
+            mission_panel_header(p, "HAPPENING RIGHT NOW — ACTIVE AGENTS", subtitle),
             iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
         ];
 
@@ -425,7 +456,7 @@ impl crate::shell::CockpitApp {
             .map_or(&[], |pulse| pulse.swarm_news.as_slice());
 
         let mut panel = iced::widget::column![
-            crate::views::panel_header(
+            mission_panel_header(
                 p,
                 "LIVE SWARM FEED (bots.announce)",
                 format!("{} POSTS · SWARM.BLR.DEV", news.len()),
@@ -479,7 +510,7 @@ impl crate::shell::CockpitApp {
             .map_or(&[], |pulse| pulse.lattice_runs.as_slice());
 
         let mut panel = iced::widget::column![
-            crate::views::panel_header(
+            mission_panel_header(
                 p,
                 "RECENT DEPLOYS & LATTICE RUNS",
                 format!("{} RECEIPTS · {} RUNS", receipts.len(), runs.len()),
