@@ -42,8 +42,10 @@ pub use beta::parse_compute_provider_kind;
 pub use beta::{
     AdmitWorkSpec, ApiTokenView, AttemptRow, AutoscaleDecisionView, COMPUTE_SCALE_PROVIDERS,
     ComputeScaleInput, GreenFreshnessView, HerdrPaneMeta, HerdrScrollMetrics, LivePolicyView,
-    MANTLE_STATUS_SCHEMA_V1, MachineConditionSummary, MachineRow, MantleBuilderNode,
-    MantleLastBuildSummary, MantleStatusSnapshot, MergeQueueFilter, MergeQueueRowKind,
+    MANTLE_STATUS_SCHEMA_V1, MAX_DIFF_REASONS, MAX_RECENT_BUILDS, MachineConditionSummary,
+    MachineRow, MantleBuilderNode, MantleCacheDiffSummary, MantleLastBuildSummary,
+    MantleProvenanceChain, MantleReproducibilityState, MantleStatusSnapshot, MergeQueueFilter,
+    MergeQueueRowKind,
     MergeQueueUnifiedRow,
     MergeTrainActiveBatchView, MergeTrainAllowlistRuleView, MergeTrainBisectPhaseView,
     MergeTrainBisectView, MergeTrainConflictLocationView, MergeTrainEnqueueForm,

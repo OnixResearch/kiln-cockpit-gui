@@ -18,8 +18,9 @@ pub use forge::{
     compute_provider_label, compute_provider_wire_str,
 };
 pub use mantle::{
-    MANTLE_STATUS_SCHEMA_V1, MantleBuilderNode, MantleLastBuildSummary, MantleStatusSnapshot,
-    parse_mantle_status_json,
+    MANTLE_STATUS_SCHEMA_V1, MAX_DIFF_REASONS, MAX_RECENT_BUILDS, MantleBuilderNode,
+    MantleCacheDiffSummary, MantleLastBuildSummary, MantleProvenanceChain,
+    MantleReproducibilityState, MantleStatusSnapshot, parse_mantle_status_json,
 };
 pub use prism::{
     ApiTokenView, AttemptRow, HerdrPaneMeta, HerdrScrollMetrics, MachineConditionSummary,

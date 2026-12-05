@@ -15,6 +15,7 @@ pub mod core;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod probe;
 pub mod shell;
+pub mod sse;
 pub mod theme;
 pub mod tty;
 pub mod views;

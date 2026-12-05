@@ -3,7 +3,199 @@
 /// Canonical wire schema identifier for `GET /api/mantle/status`.
 pub const MANTLE_STATUS_SCHEMA_V1: &str = "kiln.mantle-status.v1";
 
+/// Maximum recent builds retained in [`MantleStatusSnapshot::recent_builds`].
+pub const MAX_RECENT_BUILDS: usize = 16;
+
+/// Maximum changed-input reasons retained in [`MantleCacheDiffSummary::changed_inputs`].
+pub const MAX_DIFF_REASONS: usize = 16;
+
+/// Maximum recent build outcomes previewed in compact UI readouts.
+const MAX_RECENT_BUILD_PREVIEW: usize = 4;
+
+/// Maximum changed-input reasons previewed in compact UI readouts.
+const MAX_DIFF_REASON_PREVIEW: usize = 3;
+
+const PROVENANCE_COMMIT_PREVIEW_CHARS: usize = 12;
+const PROVENANCE_HASH_PREVIEW_CHARS: usize = 16;
 const PERCENT_SCALE: u128 = 100;
+
+/// Reproducibility verification state for the latest Mantle build.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MantleReproducibilityState {
+    #[default]
+    None,
+    SingleHost,
+    VerifiedDualHost,
+    Equivocation,
+}
+
+impl serde::Serialize for MantleReproducibilityState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MantleReproducibilityState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ReproVisitor;
+        impl serde::de::Visitor<'_> for ReproVisitor {
+            type Value = MantleReproducibilityState;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "one of \"none\", \"single_host\", \"verified_dual_host\", \"equivocation\"",
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "none" => Ok(MantleReproducibilityState::None),
+                    "single_host" => Ok(MantleReproducibilityState::SingleHost),
+                    "verified_dual_host" => Ok(MantleReproducibilityState::VerifiedDualHost),
+                    "equivocation" => Ok(MantleReproducibilityState::Equivocation),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["none", "single_host", "verified_dual_host", "equivocation"],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_str(ReproVisitor)
+    }
+}
+
+impl MantleReproducibilityState {
+    /// Canonical snake_case wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SingleHost => "single_host",
+            Self::VerifiedDualHost => "verified_dual_host",
+            Self::Equivocation => "equivocation",
+        }
+    }
+
+    /// Parses a wire snake_case label into [`Self`], defaulting unknown labels to [`Self::None`].
+    #[must_use]
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw {
+            "single_host" => Self::SingleHost,
+            "verified_dual_host" => Self::VerifiedDualHost,
+            "equivocation" => Self::Equivocation,
+            _ => Self::None,
+        }
+    }
+
+    /// Operator-facing NASA-1975 badge label.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::VerifiedDualHost => "VERIFIED 2-HOST",
+            Self::SingleHost => "SINGLE HOST",
+            Self::Equivocation => "EQUIVOCATION",
+            Self::None => "NONE",
+        }
+    }
+
+    /// Semantic signal tone for cockpit badge rendering.
+    #[must_use]
+    pub const fn signal_tone(self) -> crate::core::SignalTone {
+        match self {
+            Self::VerifiedDualHost => crate::core::SignalTone::Success,
+            Self::SingleHost => crate::core::SignalTone::Info,
+            Self::Equivocation => crate::core::SignalTone::Danger,
+            Self::None => crate::core::SignalTone::Queued,
+        }
+    }
+}
+
+const fn default_reproducibility() -> MantleReproducibilityState {
+    MantleReproducibilityState::None
+}
+
+/// Bounded cache-miss diff summary comparing two consecutive Mantle build receipts.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MantleCacheDiffSummary {
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub previous_receipt: String,
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub current_receipt: String,
+    #[serde(default = "crate::core::schema::empty_vec")]
+    pub changed_inputs: Vec<String>,
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub summary: String,
+}
+
+impl MantleCacheDiffSummary {
+    /// Truncates `changed_inputs` in place to [`MAX_DIFF_REASONS`].
+    pub fn enforce_bounds(&mut self) {
+        self.changed_inputs.truncate(MAX_DIFF_REASONS);
+    }
+
+    /// Formats a single-line operator readout for the cache-miss diff panel row.
+    #[must_use]
+    pub fn format_readout(&self) -> String {
+        let summary_text = if self.summary.trim().is_empty() {
+            "no summary".to_owned()
+        } else {
+            self.summary.trim().to_owned()
+        };
+        if self.changed_inputs.is_empty() {
+            return summary_text;
+        }
+        let shown: Vec<&str> = self
+            .changed_inputs
+            .iter()
+            .take(MAX_DIFF_REASON_PREVIEW)
+            .map(String::as_str)
+            .collect();
+        let remaining = self.changed_inputs.len().saturating_sub(shown.len());
+        if remaining > 0 {
+            format!("{summary_text} [{} (+{remaining} more)]", shown.join(", "))
+        } else {
+            format!("{summary_text} [{}]", shown.join(", "))
+        }
+    }
+}
+
+/// Cryptographic provenance chain for the latest Mantle build (`commit -> aterm -> nar -> host`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MantleProvenanceChain {
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub commit_sha: String,
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub aterm_hash: String,
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub nar_sha256: String,
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub host_system_path: String,
+}
+
+impl MantleProvenanceChain {
+    /// Formats the provenance chain as `commit -> aterm -> nar -> host`.
+    #[must_use]
+    pub fn format_chain(&self) -> String {
+        let commit = abbreviate_or_dash(&self.commit_sha, PROVENANCE_COMMIT_PREVIEW_CHARS);
+        let aterm = abbreviate_or_dash(&self.aterm_hash, PROVENANCE_HASH_PREVIEW_CHARS);
+        let nar = abbreviate_or_dash(&self.nar_sha256, PROVENANCE_HASH_PREVIEW_CHARS);
+        let host = if self.host_system_path.trim().is_empty() {
+            "--".to_owned()
+        } else {
+            self.host_system_path.trim().to_owned()
+        };
+        format!("{commit} -> {aterm} -> {nar} -> {host}")
+    }
+}
+
+fn abbreviate_or_dash(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "--".to_owned()
+    } else {
+        crate::core::abbreviate_id(trimmed, max_chars)
+    }
+}
 
 /// One builder node in the Mantle builder pool.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -68,9 +260,25 @@ pub struct MantleStatusSnapshot {
     pub cache_misses: u64,
     #[serde(default = "crate::core::schema::none_option")]
     pub last_build: Option<MantleLastBuildSummary>,
+    #[serde(default = "crate::core::schema::empty_vec")]
+    pub recent_builds: Vec<MantleLastBuildSummary>,
+    #[serde(default = "crate::core::schema::none_option")]
+    pub last_cache_diff: Option<MantleCacheDiffSummary>,
+    #[serde(default = "default_reproducibility")]
+    pub reproducibility: MantleReproducibilityState,
+    #[serde(default = "crate::core::schema::none_option")]
+    pub provenance: Option<MantleProvenanceChain>,
 }
 
 impl MantleStatusSnapshot {
+    /// Enforces [`MAX_RECENT_BUILDS`] and [`MAX_DIFF_REASONS`] bounds in place.
+    pub fn enforce_bounds(&mut self) {
+        self.recent_builds.truncate(MAX_RECENT_BUILDS);
+        if let Some(diff) = &mut self.last_cache_diff {
+            diff.enforce_bounds();
+        }
+    }
+
     /// Returns `true` when Mantle is available and `mantle doctor` passes.
     #[must_use]
     pub const fn is_healthy(&self) -> bool {
@@ -122,6 +330,43 @@ impl MantleStatusSnapshot {
         };
         format!("{state} | {online}/{total_builders} BUILDERS | {cache}")
     }
+
+    /// Formats a compact summary of [`Self::recent_builds`] count and latest outcomes.
+    #[must_use]
+    pub fn format_recent_builds_summary(&self) -> String {
+        if self.recent_builds.is_empty() {
+            return "RECENT BUILDS (0): none recorded".to_owned();
+        }
+        let items: Vec<String> = self
+            .recent_builds
+            .iter()
+            .rev()
+            .take(MAX_RECENT_BUILD_PREVIEW)
+            .map(|entry| {
+                let outcome = if entry.outcome.trim().is_empty() {
+                    "unknown"
+                } else {
+                    entry.outcome.trim()
+                };
+                let cache = if entry.cache.trim().is_empty() {
+                    "--"
+                } else {
+                    entry.cache.trim()
+                };
+                format!("{outcome}/{cache}")
+            })
+            .collect();
+        let total = self.recent_builds.len();
+        let omitted = total.saturating_sub(items.len());
+        if omitted > 0 {
+            format!(
+                "RECENT BUILDS ({total}): {} (+{omitted} older)",
+                items.join(", ")
+            )
+        } else {
+            format!("RECENT BUILDS ({total}): {}", items.join(", "))
+        }
+    }
 }
 
 /// Parses a `GET /api/mantle/status` JSON object into [`MantleStatusSnapshot`].
@@ -132,7 +377,9 @@ pub fn parse_mantle_status_json(val: &serde_json::Value) -> Option<MantleStatusS
     if !val.is_object() {
         return None;
     }
-    serde_json::from_value::<MantleStatusSnapshot>(val.clone()).ok()
+    let mut snap = serde_json::from_value::<MantleStatusSnapshot>(val.clone()).ok()?;
+    snap.enforce_bounds();
+    Some(snap)
 }
 
 #[cfg(test)]
@@ -179,6 +426,77 @@ mod tests {
             "MANTLE OK | 1/2 BUILDERS | HIT 75% (3/4)"
         );
         assert_eq!(snap.last_build.as_ref().map(|b| b.nar_size), Some(136));
+        // Legacy v1 payloads default new Phase 2 fields cleanly.
+        assert!(snap.recent_builds.is_empty());
+        assert_eq!(snap.last_cache_diff, None);
+        assert_eq!(snap.reproducibility, MantleReproducibilityState::None);
+        assert_eq!(snap.provenance, None);
+    }
+
+    #[test]
+    fn parses_v2_telemetry_fields_and_enforces_bounds() {
+        let mut builds = Vec::new();
+        for idx in 0..(MAX_RECENT_BUILDS + 4) {
+            builds.push(serde_json::json!({
+                "plan": format!("plan-{idx}"),
+                "outcome": if idx % 2 == 0 { "success" } else { "failed" },
+                "cache": if idx % 2 == 0 { "local_hit" } else { "miss" },
+                "receipt_identity": format!("b3:{idx:016x}"),
+                "nar_sha256": format!("nar{idx:012x}"),
+                "nar_size": idx as u64,
+                "observed_at_ms": 1_700_000_000_000u64 + idx as u64,
+            }));
+        }
+        let reasons: Vec<String> = (0..(MAX_DIFF_REASONS + 5))
+            .map(|idx| format!("input-{idx}"))
+            .collect();
+        let raw = serde_json::json!({
+            "schema": "kiln.mantle-status.v1",
+            "available": true,
+            "doctor_ok": true,
+            "recent_builds": builds,
+            "last_cache_diff": {
+                "previous_receipt": "b3:prev",
+                "current_receipt": "b3:curr",
+                "changed_inputs": reasons,
+                "summary": "2 derivation inputs drifted"
+            },
+            "reproducibility": "verified_dual_host",
+            "provenance": {
+                "commit_sha": "abcdef1234567890",
+                "aterm_hash": "b3:11223344556677889900",
+                "nar_sha256": "dc1e7234567890abcdef",
+                "host_system_path": "x86_64-linux"
+            }
+        });
+        let snap = parse_mantle_status_json(&raw).unwrap_or_default();
+        assert_eq!(snap.recent_builds.len(), MAX_RECENT_BUILDS);
+        assert_eq!(
+            snap.last_cache_diff
+                .as_ref()
+                .map(|d| d.changed_inputs.len()),
+            Some(MAX_DIFF_REASONS)
+        );
+        assert_eq!(
+            snap.reproducibility,
+            MantleReproducibilityState::VerifiedDualHost
+        );
+        assert_eq!(snap.reproducibility.badge_label(), "VERIFIED 2-HOST");
+        assert!(snap.format_recent_builds_summary().starts_with("RECENT BUILDS (16):"));
+        let diff_text = snap
+            .last_cache_diff
+            .as_ref()
+            .map(MantleCacheDiffSummary::format_readout)
+            .unwrap_or_default();
+        assert!(diff_text.contains("2 derivation inputs drifted"));
+        assert!(diff_text.contains("+13 more"));
+        let prov_text = snap
+            .provenance
+            .as_ref()
+            .map(MantleProvenanceChain::format_chain)
+            .unwrap_or_default();
+        assert!(prov_text.contains(" -> "));
+        assert!(prov_text.ends_with(" -> x86_64-linux"));
     }
 
     #[test]
@@ -202,6 +520,42 @@ mod tests {
             ..MantleStatusSnapshot::default()
         };
         assert_eq!(max_snap.cache_hit_rate_pct(), Some(50));
-        assert!(max_snap.format_compact_status().starts_with("MANTLE DEGRADED"));
+        assert!(
+            max_snap
+                .format_compact_status()
+                .starts_with("MANTLE DEGRADED")
+        );
+
+        // Unknown reproducibility wire values fail closed during serde deserialization.
+        let bad_repro = serde_json::json!({
+            "schema": "kiln.mantle-status.v1",
+            "reproducibility": "bogus_state"
+        });
+        assert_eq!(parse_mantle_status_json(&bad_repro), None);
+    }
+
+    #[test]
+    fn reproducibility_badge_labels_and_tones_cover_all_variants() {
+        assert_eq!(
+            MantleReproducibilityState::VerifiedDualHost.badge_label(),
+            "VERIFIED 2-HOST"
+        );
+        assert_eq!(
+            MantleReproducibilityState::SingleHost.badge_label(),
+            "SINGLE HOST"
+        );
+        assert_eq!(
+            MantleReproducibilityState::Equivocation.badge_label(),
+            "EQUIVOCATION"
+        );
+        assert_eq!(MantleReproducibilityState::None.badge_label(), "NONE");
+        assert_eq!(
+            MantleReproducibilityState::from_wire_str("equivocation"),
+            MantleReproducibilityState::Equivocation
+        );
+        assert_eq!(
+            MantleReproducibilityState::from_wire_str("unexpected"),
+            MantleReproducibilityState::None
+        );
     }
 }
