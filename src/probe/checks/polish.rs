@@ -133,8 +133,17 @@ fn phase6_mission_control_host_truth_panels_and_mobile_390x844_pass_invariants()
         .into_iter()
         .filter(|v| {
             // Factory must have zero violations across the entire screen; on Machines, verify
-            // our Mission Control + Host Ledger + Swarm/Deploy/Lattice + Mantle region (y < 3000).
-            tab == crate::core::CockpitTab::Factory || !v.detail.contains(", 3") && !v.detail.contains(", 4") && !v.detail.contains(", 5")
+            // our Host Ledger + Mission Control + Swarm/Deploy/Lattice + Mantle region (y < 3000).
+            if tab == crate::core::CockpitTab::Factory {
+                return true;
+            }
+            let parsed_y = v
+                .detail
+                .split_once("at (")
+                .and_then(|(_, rest)| rest.split_once(", "))
+                .and_then(|(_, after_x)| after_x.split_once(')'))
+                .and_then(|(y_str, _)| y_str.trim().parse::<f32>().ok());
+            parsed_y.is_none_or(|y| y < 3000.0)
         })
         .collect();
         if !mobile_violations.is_empty() {
