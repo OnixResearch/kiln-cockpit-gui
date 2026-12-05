@@ -51,6 +51,8 @@ impl crate::shell::CockpitApp {
 
         rows = if visible.is_empty() {
             rows.push(ledger_empty_notice(p))
+        } else if self.hud.rail_compact {
+            rows
         } else {
             rows.push(Self::view_ledger_columns(p)).push(
                 iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),

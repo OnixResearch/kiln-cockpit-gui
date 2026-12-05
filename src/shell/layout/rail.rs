@@ -177,7 +177,7 @@ impl crate::shell::CockpitApp {
         ))
         .style(move |_theme: &iced::Theme| active_indicator_style(is_active));
         let (content, padding) = match mode {
-            NavDensity::Compact => (compact_item(idx, count, pip, is_active), [5, 2]),
+            NavDensity::Compact => (compact_item(tab, count, pip, is_active), [6, 2]),
             NavDensity::Expanded => {
                 let label = crate::core::module_spec(tab).label.to_uppercase();
                 (expanded_item(idx, label, count, pip, is_active), [7, 8])
@@ -221,22 +221,45 @@ fn nav_index<'a>(idx: usize, is_active: bool) -> iced::widget::Text<'a> {
     nav_label(format!("{:02}", idx + 1), 11, is_active, color)
 }
 
-/// Compact rail cell: centered `01` number over a tiny count badge (plus urgency pip).
+const fn compact_code(tab: crate::core::CockpitTab) -> &'static str {
+    match tab {
+        crate::core::CockpitTab::Factory => "CMD",
+        crate::core::CockpitTab::Machines => "MCH",
+        crate::core::CockpitTab::Inbox => "INB",
+        crate::core::CockpitTab::Claims => "CLM",
+        crate::core::CockpitTab::Work => "WRK",
+        crate::core::CockpitTab::MergeQueue => "MRG",
+        crate::core::CockpitTab::Panes => "PNE",
+        crate::core::CockpitTab::Cairn => "CRN",
+        crate::core::CockpitTab::Editor => "EDT",
+        crate::core::CockpitTab::Egglog => "EGG",
+    }
+}
+
+/// Compact rail cell: centered 3-letter view code over a tiny count badge (plus urgency pip).
 fn compact_item<'a>(
-    idx: usize,
+    tab: crate::core::CockpitTab,
     count: String,
     pip: Option<iced::Color>,
     is_active: bool,
 ) -> iced::Element<'a, crate::shell::Message> {
+    let code_color = if is_active {
+        crate::theme::BRAND_RED
+    } else {
+        crate::theme::SIDEBAR_FG
+    };
     let badge = iced::widget::row![nav_label(count, 8, false, nav_ink(is_active))]
         .push_maybe(pip.map(|color| crate::theme::status_dot(color, 5.0)))
         .spacing(3)
         .align_y(iced::Alignment::Center);
-    iced::widget::column![nav_index(idx, is_active), badge]
-        .spacing(1)
-        .align_x(iced::Alignment::Center)
-        .width(iced::Length::Fill)
-        .into()
+    iced::widget::column![
+        nav_label(compact_code(tab).to_owned(), 10, is_active, code_color),
+        badge,
+    ]
+    .spacing(2)
+    .align_x(iced::Alignment::Center)
+    .width(iced::Length::Fill)
+    .into()
 }
 
 /// Expanded rail row: `01  LABEL  [pip] count`.

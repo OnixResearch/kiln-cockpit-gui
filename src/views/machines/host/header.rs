@@ -73,6 +73,7 @@ impl crate::shell::CockpitApp {
         p: crate::theme::KilnPalette,
         machine: &'a crate::core::MachineRow,
         is_expanded: bool,
+        width: iced::Length,
     ) -> iced::Element<'a, crate::shell::Message> {
         let chevron = if is_expanded { "▼" } else { "►" };
         iced::widget::button(
@@ -92,7 +93,7 @@ impl crate::shell::CockpitApp {
         )
         .style(crate::theme::row_select_button_style(p, is_expanded))
         .padding([4, 6])
-        .width(iced::Length::Fill)
+        .width(width)
         .clip(true)
         .on_press(crate::shell::Message::Ui(
             crate::shell::UiMsg::ToggleExpandHost(machine.name.clone()),

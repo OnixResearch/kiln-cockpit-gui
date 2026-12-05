@@ -250,11 +250,7 @@ impl crate::views::ClippedCanvasProgram<crate::shell::Message> for CanvasProgram
         bounds: iced::Rectangle,
         _cursor: iced::mouse::Cursor,
     ) {
-        let canvas_bg = if self.palette.dark {
-            crate::theme::hex(0x090A0C)
-        } else {
-            crate::theme::hex(0xF5F5F2)
-        };
+        let canvas_bg = self.palette.muted;
         frame.fill_rectangle(iced::Point::ORIGIN, bounds.size(), canvas_bg);
         super::paint::draw_blueprint_grid(frame, bounds.size(), self.state, self.palette);
         super::paint::draw_edges(frame, self.state, self.palette);

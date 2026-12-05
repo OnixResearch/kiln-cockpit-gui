@@ -66,6 +66,30 @@ fn initial_browser_viewport_size() -> iced::Size {
     iced::Size::new(w, h)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn initial_browser_prefers_dark() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let Ok(match_media) = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("matchMedia"))
+    else {
+        return false;
+    };
+    let Ok(func) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(match_media) else {
+        return false;
+    };
+    let Ok(mql) = func.call1(
+        &win,
+        &wasm_bindgen::JsValue::from_str("(prefers-color-scheme: dark)"),
+    ) else {
+        return false;
+    };
+    js_sys::Reflect::get(&mql, &wasm_bindgen::JsValue::from_str("matches"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// WebAssembly browser entry point launching the unified `iced` Steering Cockpit.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
@@ -84,6 +108,7 @@ pub fn wasm_main() {
     let initial_url = shell::browser_origin_url();
     let initial_viewport = initial_browser_viewport_size();
     let compact_mobile_rail = initial_viewport.width < 760.0;
+    let prefers_dark = initial_browser_prefers_dark();
     let mut modules = shell::load_persisted_modules().unwrap_or_default();
     if !modules.is_enabled(core::CockpitTab::Factory) {
         let _ = modules.toggle(core::CockpitTab::Factory);
@@ -106,6 +131,7 @@ pub fn wasm_main() {
     .window_size(initial_viewport)
     .run_with(move || {
         let (mut app, task) = shell::CockpitApp::new(initial_url, modules, initial_tab);
+        app.dark_mode = prefers_dark;
         if compact_mobile_rail {
             app.hud.rail_compact = true;
         }

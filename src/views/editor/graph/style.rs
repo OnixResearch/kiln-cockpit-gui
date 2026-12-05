@@ -12,13 +12,7 @@ pub(super) fn port_type_color(type_tag: &str, p: crate::theme::KilnPalette) -> i
         "event" | "rationale" => p.warning,
         "artifact" | "spec" => p.info,
         "gate" | "evidence" => p.success,
-        "dep" | "task" => {
-            if p.dark {
-                crate::theme::hex(0x9BA3B0)
-            } else {
-                crate::theme::hex(0x525866)
-            }
-        }
+        "dep" | "task" => p.muted_foreground,
         _ => p.primary,
     }
 }
@@ -35,7 +29,7 @@ pub fn contrasting_ink(bg: iced::Color) -> iced::Color {
     };
     let lum = 0.2126 * lin(bg.r) + 0.7152 * lin(bg.g) + 0.0722 * lin(bg.b);
     if lum > 0.179 {
-        crate::theme::hex(0x0B0B0B)
+        crate::theme::KilnPalette::light().foreground
     } else {
         iced::Color::WHITE
     }
@@ -63,15 +57,11 @@ pub(super) fn kind_accent_color(
             crate::blueprint::CairnNodeKind::VerifyGate | crate::blueprint::CairnNodeKind::Evidence,
         ) => p.success,
         crate::blueprint::EditorNodeKind::Lattice(crate::blueprint::LatticeNodeKind::Deploy) => {
-            crate::theme::BRAND_RED
+            p.danger
         }
         crate::blueprint::EditorNodeKind::Lattice(crate::blueprint::LatticeNodeKind::Hook)
         | crate::blueprint::EditorNodeKind::Cairn(crate::blueprint::CairnNodeKind::Task) => {
-            if p.dark {
-                crate::theme::hex(0x5A6372)
-            } else {
-                crate::theme::hex(0x2F3540)
-            }
+            if p.dark { p.border_emphasis } else { p.frame }
         }
     }
 }

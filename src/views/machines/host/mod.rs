@@ -60,22 +60,49 @@ impl crate::shell::CockpitApp {
         now_ms: u64,
     ) -> iced::Element<'a, crate::shell::Message> {
         let actions = Self::ledger_action_msgs(machine, auth, unavailable_hosts);
-        let line = crate::views::width_switch(
-            [
-                self.ledger_cells(p, machine, now_ms, actions.clone(), Tier::Narrow),
-                self.ledger_cells(p, machine, now_ms, actions.clone(), Tier::Medium),
-                self.ledger_cells(p, machine, now_ms, actions, Tier::Wide),
-            ],
-            (MEDIUM_MIN_WIDTH, WIDE_MIN_WIDTH),
-        );
-        let row = iced::widget::container(line)
-            .padding([0, 12])
+        let row: iced::Element<'a, crate::shell::Message> = if self.hud.rail_compact {
+            let is_expanded = self.hud.expanded_host.as_deref() == Some(machine.name.as_str());
+            let top = crate::views::wrap_row(vec![
+                Self::ledger_name_toggle(p, machine, is_expanded, iced::Length::Shrink),
+                Self::ledger_status_chip(p, machine),
+            ])
+            .spacing(8.0)
+            .line_spacing(4.0)
+            .justify_between(true);
+            let bottom = crate::views::wrap_row(vec![
+                self.ledger_usage_cell(p, machine, Usage::Cpu),
+                Self::ledger_pause_drain(p, machine, actions),
+            ])
+            .spacing(8.0)
+            .line_spacing(4.0)
+            .justify_between(true);
+            iced::widget::container(
+                iced::widget::column![top, bottom]
+                    .spacing(6)
+                    .width(iced::Length::Fill),
+            )
+            .padding([8, 10])
             .width(iced::Length::Fill)
-            .height(iced::Length::Fixed(ROW_HEIGHT));
+            .into()
+        } else {
+            let line = crate::views::width_switch(
+                [
+                    self.ledger_cells(p, machine, now_ms, actions.clone(), Tier::Narrow),
+                    self.ledger_cells(p, machine, now_ms, actions.clone(), Tier::Medium),
+                    self.ledger_cells(p, machine, now_ms, actions, Tier::Wide),
+                ],
+                (MEDIUM_MIN_WIDTH, WIDE_MIN_WIDTH),
+            );
+            iced::widget::container(line)
+                .padding([0, 12])
+                .width(iced::Length::Fill)
+                .height(iced::Length::Fixed(ROW_HEIGHT))
+                .into()
+        };
         if self.hud.expanded_host.as_deref() == Some(machine.name.as_str()) {
             iced::widget::column![row, self.view_ledger_detail(p, machine, auth)].into()
         } else {
-            row.into()
+            row
         }
     }
 
@@ -90,7 +117,7 @@ impl crate::shell::CockpitApp {
         let is_expanded = self.hud.expanded_host.as_deref() == Some(machine.name.as_str());
         let is_medium = tier >= Tier::Medium;
         let mut line = iced::widget::row![
-            Self::ledger_name_toggle(p, machine, is_expanded),
+            Self::ledger_name_toggle(p, machine, is_expanded, iced::Length::Fill),
             cell(Self::ledger_status_chip(p, machine), COL_STATUS),
         ];
         if is_medium {

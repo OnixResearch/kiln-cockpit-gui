@@ -92,22 +92,27 @@ impl crate::shell::CockpitApp {
                 })
         };
 
-        let header = iced::widget::row![
-            crate::theme::status_dot(dot_color, 7.0),
-            iced::widget::button(
-                iced::widget::text(&machine.name)
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(11)
-                    .color(if is_selected { crate::theme::BRAND_RED } else { p.foreground })
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .padding([0, 2])
-            .style(crate::theme::ghost_button_style(p))
-            .on_press(crate::shell::Message::Ui(
-                crate::shell::UiMsg::DeckSelect(crate::core::factory::DeckFocus::Machine(
-                    machine.name.clone(),
+        let header = crate::views::wrap_row(vec![
+            iced::widget::row![
+                crate::theme::status_dot(dot_color, 7.0),
+                iced::widget::button(
+                    iced::widget::text(&machine.name)
+                        .font(crate::views::FONT_MONO_BOLD)
+                        .size(11)
+                        .color(if is_selected { crate::theme::BRAND_RED } else { p.foreground })
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .padding([0, 2])
+                .style(crate::theme::ghost_button_style(p))
+                .on_press(crate::shell::Message::Ui(
+                    crate::shell::UiMsg::DeckSelect(crate::core::factory::DeckFocus::Machine(
+                        machine.name.clone(),
+                    )),
                 )),
-            )),
+            ]
+            .spacing(5)
+            .align_y(iced::Alignment::Center)
+            .into(),
             iced::widget::text(format!(
                 "{}/{} SLOTS · {}P",
                 machine.free_slots, machine.cap_slots, panes_on_host
@@ -115,7 +120,8 @@ impl crate::shell::CockpitApp {
             .font(crate::views::FONT_MONO)
             .size(9)
             .color(p.muted_foreground)
-            .wrapping(iced::widget::text::Wrapping::None),
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into(),
             iced::widget::text(drift_label)
                 .font(crate::views::FONT_MONO_BOLD)
                 .size(9)
@@ -124,7 +130,8 @@ impl crate::shell::CockpitApp {
                 } else {
                     p.success
                 })
-                .wrapping(iced::widget::text::Wrapping::None),
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
             iced::widget::button(
                 iced::widget::text(if is_paused { "RES" } else { "PAUSE" })
                     .font(crate::views::FONT_MONO_BOLD)
@@ -139,10 +146,11 @@ impl crate::shell::CockpitApp {
                 }
             })
             .padding([4, 7])
-            .on_press_maybe(pause_msg),
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center);
+            .on_press_maybe(pause_msg)
+            .into(),
+        ])
+        .spacing(6.0)
+        .line_spacing(4.0);
 
         let sparks = iced::widget::row![
             iced::widget::text("CPU")

@@ -15,7 +15,10 @@ fn hidpi_visual_editor_and_merge_queue_canvas_clipping_under_real_tiny_skia() ->
             save_bgra_pixmap_png(&pixmap, &out_path)?;
         }
         if tab == crate::core::CockpitTab::Editor {
-            verify_editor_canvas_clipping(&pixmap)?;
+            app.graph_editor.pan_x += 40.0;
+            app.graph_editor.pan_y -= 280.0;
+            let shifted_pixmap = render_hidpi_pixmap(&app, (1532.0, 966.0), 1.25)?;
+            verify_editor_canvas_clipping(&pixmap, &shifted_pixmap)?;
         }
     }
     Ok(())
@@ -101,10 +104,15 @@ pub(super) fn save_bgra_pixmap_png(
         .map_err(|e| format!("failed to save {}: {e}", out_path.display()))
 }
 
-fn verify_editor_canvas_clipping(pixmap: &tiny_skia::Pixmap) -> Result<(), String> {
+fn verify_editor_canvas_clipping(
+    pixmap: &tiny_skia::Pixmap,
+    shifted_pixmap: &tiny_skia::Pixmap,
+) -> Result<(), String> {
     let phys_w = pixmap.width();
     let phys_h = pixmap.height();
     let data = pixmap.data();
+    let shifted = shifted_pixmap.data();
+    let expected = kiln_ui_core::identity::LIGHT_PALETTE.muted;
     let mut leaked_toolbar = 0usize;
     let mut leaked_inspector = 0usize;
     let mut bottom_right_canvas_hits = 0usize;
@@ -116,29 +124,32 @@ fn verify_editor_canvas_clipping(pixmap: &tiny_skia::Pixmap) -> Result<(), Strin
             let c0 = data.get(idx).copied().unwrap_or(0);
             let c1 = data.get(idx + 1).copied().unwrap_or(0);
             let c2 = data.get(idx + 2).copied().unwrap_or(0);
-            let is_canvas_bg =
-                (c0 == 245 && c1 == 245 && c2 == 242) || (c0 == 242 && c1 == 245 && c2 == 245);
-            if is_canvas_bg {
+            let s0 = shifted.get(idx).copied().unwrap_or(0);
+            let s1 = shifted.get(idx + 1).copied().unwrap_or(0);
+            let s2 = shifted.get(idx + 2).copied().unwrap_or(0);
+            if c0 != s0 || c1 != s1 || c2 != s2 {
                 if y < 340 {
                     leaked_toolbar += 1;
                 }
                 if x >= 1520 {
                     leaked_inspector += 1;
                 }
-                if (1160..1420).contains(&x) && (800..960).contains(&y) {
-                    bottom_right_canvas_hits += 1;
-                }
+            }
+            let is_canvas_bg = (c0 == expected.r && c1 == expected.g && c2 == expected.b)
+                || (c0 == expected.b && c1 == expected.g && c2 == expected.r);
+            if is_canvas_bg && (1160..1420).contains(&x) && (800..960).contains(&y) {
+                bottom_right_canvas_hits += 1;
             }
         }
     }
     if leaked_toolbar > 0 {
         return Err(format!(
-            "Editor canvas_bg leaked {leaked_toolbar} pixels up into toolbar at 1.25x HiDPI"
+            "Editor canvas leaked {leaked_toolbar} pixels up into toolbar when panned at 1.25x HiDPI"
         ));
     }
     if leaked_inspector > 0 {
         return Err(format!(
-            "Editor canvas_bg leaked {leaked_inspector} pixels right into inspector at 1.25x HiDPI"
+            "Editor canvas leaked {leaked_inspector} pixels right into inspector when panned at 1.25x HiDPI"
         ));
     }
     if bottom_right_canvas_hits < 1000 {

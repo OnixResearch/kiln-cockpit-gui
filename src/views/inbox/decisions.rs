@@ -4,14 +4,14 @@
 const ALL_CLEAR: &str =
     "ALL CLEAR — 0 OPEN DECISIONS, 0 STUCK FINALIZERS, 0 PENDING APPROVALS";
 
-/// Urgency pip color and badge tone; `BRAND_RED` marks critical items only.
+/// Urgency pip color and badge tone; semantic `danger`/`warning`/`muted_foreground` keep NASA Red reserved for identity.
 fn urgency_marks(
     p: crate::theme::KilnPalette,
     urgency: crate::core::upgrade::InboxUrgency,
 ) -> (iced::Color, crate::theme::SignalTone) {
     match urgency {
         crate::core::upgrade::InboxUrgency::Critical => {
-            (crate::theme::BRAND_RED, crate::theme::SignalTone::Danger)
+            (p.danger, crate::theme::SignalTone::Danger)
         }
         crate::core::upgrade::InboxUrgency::ActionNeeded => {
             (p.warning, crate::theme::SignalTone::Warning)

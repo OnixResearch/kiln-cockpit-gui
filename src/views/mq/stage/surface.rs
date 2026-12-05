@@ -72,23 +72,11 @@ impl crate::views::ClippedCanvasProgram<crate::shell::Message> for MergeTrainStr
     ) {
         let p = self.palette;
         let w = bounds.width;
-        let canvas_bg = if p.dark {
-            crate::theme::hex(0x0C0D10)
-        } else {
-            p.muted
-        };
+        let canvas_bg = p.muted;
         let style = super::primary::BoxStyle {
             palette: p,
-            box_bg: if p.dark {
-                crate::theme::hex(0x16181D)
-            } else {
-                p.secondary
-            },
-            box_muted_fg: if p.dark {
-                crate::theme::hex(0xB8BEC9)
-            } else {
-                p.muted_foreground
-            },
+            box_bg: p.secondary,
+            box_muted_fg: p.muted_foreground,
         };
         frame.fill_rectangle(iced::Point::ORIGIN, bounds.size(), canvas_bg);
 

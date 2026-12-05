@@ -50,11 +50,7 @@ fn draw_single_node(
         badge_w,
     };
 
-    let card_bg = if p.dark {
-        crate::theme::hex(0x16181D)
-    } else {
-        p.secondary
-    };
+    let card_bg = p.secondary;
     let kind_accent = meta.map_or(p.primary, |m| super::style::kind_accent_color(m.kind, p));
     draw_card_frame(
         frame,
@@ -64,11 +60,7 @@ fn draw_single_node(
         (is_selected, is_hovered, diag_sev),
     );
 
-    let card_muted_fg = if p.dark {
-        crate::theme::hex(0xC2C8D4)
-    } else {
-        p.muted_foreground
-    };
+    let card_muted_fg = p.muted_foreground;
 
     if ctx.state.zoom >= 0.30 {
         draw_node_header_text(frame, ctx, node, &rect, kind_accent);
@@ -99,11 +91,7 @@ fn draw_card_frame(
         iced::Size::new(rect.w, rect.h),
         card_bg,
     );
-    let header_bg = if p.dark {
-        crate::theme::hex(0x20232B)
-    } else {
-        p.muted
-    };
+    let header_bg = p.muted;
     frame.fill_rectangle(
         iced::Point::new(rect.x, rect.y),
         iced::Size::new(rect.w, rect.header_h),

@@ -5,18 +5,21 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
-        let mut content =
-            iced::widget::column![self.render_page_header(p), crate::theme::title_rule(p),]
-                .spacing(12)
-                .width(iced::Length::Fill);
+        let mut scroll_body = iced::widget::column![]
+            .spacing(12)
+            .width(iced::Length::Fill);
 
-        if let Some(tray) = self.render_banner_tray(p) {
-            content = content.push(tray);
+        if self.hud.rail_compact {
+            // On compact/mobile viewports, scroll the masthead with the page so
+            // wrapped controls never starve the content viewport vertically.
+            scroll_body = scroll_body
+                .push(self.render_page_header(p))
+                .push(crate::theme::title_rule(p));
+            if let Some(tray) = self.render_banner_tray(p) {
+                scroll_body = scroll_body.push(tray);
+            }
         }
 
-        let mut scroll_body = iced::widget::column![]
-            .spacing(14)
-            .width(iced::Length::Fill);
         if self.modules_drawer_open {
             scroll_body = scroll_body.push(crate::views::render_modules_drawer(self, p));
         }
@@ -31,20 +34,39 @@ impl crate::shell::CockpitApp {
 
         scroll_body = scroll_body.push(crate::views::render_active_view(self, p));
 
-        content = content.push(
-            iced::widget::scrollable(scroll_body)
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    iced::widget::scrollable::Scrollbar::new()
-                        .width(6)
-                        .scroller_width(6)
-                        .spacing(4),
-                ))
-                .style(crate::theme::scrollable_style(p))
-                .width(iced::Length::Fill)
-                .height(iced::Length::Fill),
-        );
+        let scrollable = iced::widget::scrollable(scroll_body)
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                iced::widget::scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .spacing(4),
+            ))
+            .style(crate::theme::scrollable_style(p))
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill);
 
-        iced::widget::container(content.padding([18, 20]))
+        let content: iced::Element<'_, crate::shell::Message> = if self.hud.rail_compact {
+            iced::widget::container(scrollable)
+                .padding([12, 12])
+                .width(iced::Length::Fill)
+                .height(iced::Length::Fill)
+                .into()
+        } else {
+            let mut col =
+                iced::widget::column![self.render_page_header(p), crate::theme::title_rule(p)]
+                    .spacing(12)
+                    .width(iced::Length::Fill);
+            if let Some(tray) = self.render_banner_tray(p) {
+                col = col.push(tray);
+            }
+            col = col.push(scrollable);
+            iced::widget::container(col.padding([18, 20]))
+                .width(iced::Length::Fill)
+                .height(iced::Length::Fill)
+                .into()
+        };
+
+        iced::widget::container(content)
             .width(iced::Length::Fill)
             .height(iced::Length::Fill)
             .style(crate::theme::canvas_style(p))
