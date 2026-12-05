@@ -237,19 +237,38 @@ impl crate::shell::CockpitApp {
             return iced::Task::none();
         }
         self.sse_listening = false;
-        let Err(err) = res else {
-            return self.on_sse_event_ok(ep_gen);
+        let payload = match res {
+            Ok(raw) => raw,
+            Err(err) => {
+                self.sse_state = self.sse_state.on_disconnect();
+                self.sse_live = self.sse_state.is_live();
+                self.sse_buffer.clear();
+                self.note_stream_failure();
+                if err.contains("TLS certificate") && self.snapshot.error.is_none() {
+                    self.notice = Some(err);
+                }
+                return iced::Task::none();
+            }
         };
-        self.sse_live = false;
-        self.note_stream_failure();
-        if err.contains("TLS certificate") && self.snapshot.error.is_none() {
-            self.notice = Some(err);
+        if payload.contains("data:") {
+            let mut framed = payload.into_bytes();
+            if !framed.ends_with(b"\n\n") {
+                framed.extend_from_slice(b"\n\n");
+            }
+            for event in self.sse_buffer.push_chunk(&framed).into_iter().flatten() {
+                crate::sse::apply_cockpit_sse_event(&mut self.snapshot, event);
+            }
         }
-        iced::Task::none()
+        self.on_sse_event_ok(ep_gen)
     }
 
     fn on_sse_event_ok(&mut self, ep_gen: u64) -> iced::Task<crate::shell::Message> {
-        self.sse_live = true;
+        let observed_ms = self
+            .snapshot
+            .last_heartbeat_ms
+            .max(crate::client::unix_now_ms());
+        self.sse_state = self.sse_state.on_event(observed_ms);
+        self.sse_live = self.sse_state.is_live();
         let mut tasks = Vec::with_capacity(2);
         if !self.loading {
             self.loading = true;

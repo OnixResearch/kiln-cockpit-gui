@@ -105,6 +105,12 @@ pub struct CockpitSnapshot {
     pub workload_identity: Option<crate::core::WorkloadIdentityView>,
     #[serde(default = "crate::core::schema::none_option")]
     pub mantle_status: Option<crate::core::MantleStatusSnapshot>,
+    #[serde(default = "crate::core::schema::zero_usize")]
+    pub builders_online: usize,
+    #[serde(default = "crate::core::schema::zero_usize")]
+    pub builders_total: usize,
+    #[serde(default = "crate::core::schema::zero_u64")]
+    pub last_heartbeat_ms: u64,
     #[serde(default = "crate::core::schema::empty_vec")]
     pub projects: Vec<super::nexus::ProjectRecordView>,
     #[serde(default = "crate::core::schema::empty_vec")]

@@ -60,6 +60,13 @@ impl crate::shell::CockpitApp {
             last_watch_rv: 0,
             sse_live: false,
             sse_listening: should_start_sse,
+            sse_state: if should_start_sse {
+                crate::sse::SseConnectionState::Connecting
+            } else {
+                crate::sse::SseConnectionState::Disconnected
+            },
+            sse_buffer: crate::sse::SseStreamBuffer::new(),
+            mantle_trigger_inflight: false,
             snapshot: crate::core::CockpitSnapshot {
                 dispatch_state: "connecting".to_owned(),
                 ..crate::core::CockpitSnapshot::default()

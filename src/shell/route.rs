@@ -14,6 +14,10 @@ impl crate::shell::CockpitApp {
             super::Message::SnapshotChecked(g, o) => self.on_snapshot_checked(g, o),
             super::Message::WatchChecked(g, o) => self.on_watch_checked(g, o),
             super::Message::SseEventArrived(g, r) => self.on_sse_event_arrived(g, r),
+            super::Message::CockpitSseChunkArrived(g, r) => self.on_cockpit_sse_chunk_arrived(g, r),
+            super::Message::TriggerMantleCanary => self.on_trigger_mantle_canary(),
+            super::Message::TriggerMantleProjectBuild(p) => self.on_trigger_mantle_project_build(p),
+            super::Message::MantleTriggerFinished(g, r) => self.on_mantle_trigger_finished(g, r),
             super::Message::KeyPressed(k, m) => self.on_key_pressed(k, m),
             super::Message::SelectTab(tab) => self.select_tab(tab),
             super::Message::ToggleModulesDrawer => {

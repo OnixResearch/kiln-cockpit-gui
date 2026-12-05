@@ -72,6 +72,9 @@ impl crate::shell::CockpitApp {
         self.last_watch_rv = 0;
         self.sse_live = false;
         self.sse_listening = false;
+        self.sse_state = self.sse_state.on_reset();
+        self.sse_buffer.clear();
+        self.mantle_trigger_inflight = false;
         self.loading = true;
         self.snapshot = crate::core::CockpitSnapshot {
             dispatch_state: "connecting".to_owned(),

@@ -10,6 +10,9 @@ pub const COCKPIT_EVENTS_ROUTE: &str = "/api/cockpit/events";
 /// Live Mantle on-demand build dispatch endpoint.
 pub const MANTLE_BUILD_ROUTE: &str = "/api/mantle/build";
 
+/// Live Mantle canary build dispatch endpoint.
+pub const MANTLE_CANARY_ROUTE: &str = "/api/mantle/canary";
+
 /// Live Mantle cache-miss causal diff endpoint.
 pub const MANTLE_DIFF_ROUTE: &str = "/api/mantle/diff";
 
@@ -39,6 +42,15 @@ pub const MAX_SSE_STREAM_BYTES: usize = 524_288;
 
 /// Maximum decoded events returned from one multi-frame SSE stream batch.
 pub const MAX_SSE_BATCH_FRAMES: usize = 64;
+
+/// Initial reconnect backoff delay for the live SSE stream (1 second).
+pub const INITIAL_SSE_BACKOFF_MS: u64 = 1_000;
+
+/// Maximum capped reconnect backoff delay for the live SSE stream (30 seconds).
+pub const MAX_SSE_BACKOFF_MS: u64 = 30_000;
+
+/// Maximum exponent shift used when computing deterministic exponential backoff.
+const MAX_SSE_BACKOFF_SHIFT: u32 = 30;
 
 /// Typed payload for `event: fleet_summary` frames on `GET /api/cockpit/events`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -90,6 +102,7 @@ pub enum SseParseError {
     MissingEventType,
     EmptyData,
     UnknownEvent(String),
+    InvalidUtf8,
     InvalidJson { event: &'static str, detail: String },
 }
 
@@ -111,6 +124,7 @@ impl std::fmt::Display for SseParseError {
             Self::MissingEventType => f.write_str("SSE frame missing event type"),
             Self::EmptyData => f.write_str("SSE frame missing data payload"),
             Self::UnknownEvent(name) => write!(f, "unknown SSE event type: {name}"),
+            Self::InvalidUtf8 => f.write_str("SSE frame contains invalid UTF-8"),
             Self::InvalidJson { event, detail } => {
                 write!(f, "invalid JSON for SSE event `{event}`: {detail}")
             }
@@ -293,6 +307,308 @@ pub fn parse_cockpit_sse_stream(raw_stream: &str) -> Result<Vec<CockpitSseEvent>
     Ok(events)
 }
 
+/// Deterministic exponential backoff delay (in milliseconds) for SSE reconnect `attempt`.
+///
+/// Attempt 1 starts at [`INITIAL_SSE_BACKOFF_MS`] (`1_000` ms) and doubles each
+/// attempt up to [`MAX_SSE_BACKOFF_MS`] (`30_000` ms) without arithmetic overflow.
+#[must_use]
+pub const fn compute_sse_backoff_ms(attempt: u32) -> u64 {
+    let shift = if attempt <= 1 {
+        0
+    } else {
+        let raw = attempt - 1;
+        if raw > MAX_SSE_BACKOFF_SHIFT {
+            MAX_SSE_BACKOFF_SHIFT
+        } else {
+            raw
+        }
+    };
+    let factor = 1u64 << shift;
+    let delay = INITIAL_SSE_BACKOFF_MS.saturating_mul(factor);
+    if delay > MAX_SSE_BACKOFF_MS {
+        MAX_SSE_BACKOFF_MS
+    } else {
+        delay
+    }
+}
+
+/// Pure connection lifecycle state for the cockpit live SSE stream.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SseConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Live {
+        last_heartbeat_ms: u64,
+        events_received: u64,
+    },
+    Reconnecting {
+        attempt: u32,
+        backoff_ms: u64,
+    },
+}
+
+impl SseConnectionState {
+    /// Transitions into [`Self::Connecting`] when opening a stream attempt.
+    #[must_use]
+    pub const fn on_connecting(self) -> Self {
+        match self {
+            Self::Live { .. } => self,
+            Self::Disconnected | Self::Connecting | Self::Reconnecting { .. } => Self::Connecting,
+        }
+    }
+
+    /// Records a successfully received SSE event or heartbeat at `observed_at_ms`.
+    #[must_use]
+    pub const fn on_event(self, observed_at_ms: u64) -> Self {
+        match self {
+            Self::Live {
+                last_heartbeat_ms,
+                events_received,
+            } => Self::Live {
+                last_heartbeat_ms: if observed_at_ms > last_heartbeat_ms {
+                    observed_at_ms
+                } else {
+                    last_heartbeat_ms
+                },
+                events_received: events_received.saturating_add(1),
+            },
+            Self::Disconnected | Self::Connecting | Self::Reconnecting { .. } => Self::Live {
+                last_heartbeat_ms: observed_at_ms,
+                events_received: 1,
+            },
+        }
+    }
+
+    /// Transitions to [`Self::Reconnecting`] with deterministic capped exponential backoff.
+    #[must_use]
+    pub const fn on_disconnect(self) -> Self {
+        let next_attempt = match self {
+            Self::Reconnecting { attempt, .. } => attempt.saturating_add(1),
+            Self::Disconnected | Self::Connecting | Self::Live { .. } => 1,
+        };
+        Self::Reconnecting {
+            attempt: next_attempt,
+            backoff_ms: compute_sse_backoff_ms(next_attempt),
+        }
+    }
+
+    /// Resets connection state to [`Self::Disconnected`] (e.g. on endpoint switch).
+    #[must_use]
+    pub const fn on_reset(self) -> Self {
+        Self::Disconnected
+    }
+
+    /// Returns `true` iff the stream is currently [`Self::Live`].
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Live { .. })
+    }
+
+    /// Formats the compact NASA-1975 badge label for the `MANTLE EXECUTOR` panel.
+    #[must_use]
+    pub fn badge_label(self) -> String {
+        match self {
+            Self::Live { .. } => "SSE: LIVE".to_owned(),
+            Self::Connecting => "SSE: CONNECTING".to_owned(),
+            Self::Reconnecting {
+                attempt,
+                backoff_ms,
+            } => format!("SSE: RECONNECTING (#{attempt} · {}s)", backoff_ms.div_ceil(1_000)),
+            Self::Disconnected => "SSE: DISCONNECTED".to_owned(),
+        }
+    }
+
+    /// Maps connection state to the cockpit signal palette tone.
+    #[must_use]
+    pub const fn signal_tone(self) -> crate::theme::SignalTone {
+        match self {
+            Self::Live { .. } => crate::theme::SignalTone::Success,
+            Self::Connecting => crate::theme::SignalTone::Info,
+            Self::Reconnecting { .. } => crate::theme::SignalTone::Warning,
+            Self::Disconnected => crate::theme::SignalTone::Queued,
+        }
+    }
+}
+
+/// Pure, bounded incremental byte buffer for chunked SSE streams.
+///
+/// Accepts arbitrary TCP/HTTP/EventSource byte slices (including mid-line,
+/// mid-CRLF, and mid-UTF-8 multi-byte character splits), yielding complete
+/// decoded frames without panicking. Oversize frames reset the buffer fail-closed
+/// so subsequent valid frames continue decoding cleanly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SseStreamBuffer {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    line_has_content: bool,
+}
+
+impl Default for SseStreamBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SseStreamBuffer {
+    /// Creates an empty incremental SSE buffer capped at [`MAX_SSE_FRAME_BYTES`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_bytes(MAX_SSE_FRAME_BYTES)
+    }
+
+    /// Creates an empty incremental SSE buffer with an explicit byte cap
+    /// clamped to `[1, MAX_SSE_FRAME_BYTES]`.
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        let clamped = max_bytes.clamp(1, MAX_SSE_FRAME_BYTES);
+        Self {
+            buf: Vec::new(),
+            max_bytes: clamped,
+            line_has_content: false,
+        }
+    }
+
+    /// Returns the number of buffered partial-frame bytes currently retained.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Returns `true` when no partial-frame bytes are buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Clears any buffered partial-frame bytes and line state.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.line_has_content = false;
+    }
+
+    /// Feeds one arbitrary byte chunk into the stream buffer and returns all
+    /// completed events (or fail-closed parse errors) delimited in this chunk.
+    #[must_use]
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<Result<CockpitSseEvent, SseParseError>> {
+        if chunk.len() > MAX_SSE_STREAM_BYTES {
+            self.clear();
+            return vec![Err(SseParseError::StreamTooLarge {
+                len: chunk.len(),
+                max: MAX_SSE_STREAM_BYTES,
+            })];
+        }
+
+        let mut out = Vec::new();
+        for &byte in chunk {
+            if byte == b'\r' {
+                continue;
+            }
+            if byte == b'\n' {
+                if !self.line_has_content {
+                    if !self.buf.is_empty() {
+                        if out.len() >= MAX_SSE_BATCH_FRAMES {
+                            self.clear();
+                            out.push(Err(SseParseError::TooManyFrames {
+                                count: out.len().saturating_add(1),
+                                max: MAX_SSE_BATCH_FRAMES,
+                            }));
+                            return out;
+                        }
+                        if let Some(res) = self.flush_buffered_frame() {
+                            out.push(res);
+                        }
+                    }
+                } else {
+                    if self.buf.len() >= self.max_bytes {
+                        let len = self.buf.len().saturating_add(1);
+                        let max = self.max_bytes;
+                        self.clear();
+                        out.push(Err(SseParseError::FrameTooLarge { len, max }));
+                        return out;
+                    }
+                    self.buf.push(b'\n');
+                    self.line_has_content = false;
+                }
+                continue;
+            }
+
+            if self.buf.len() >= self.max_bytes {
+                let len = self.buf.len().saturating_add(1);
+                let max = self.max_bytes;
+                self.clear();
+                out.push(Err(SseParseError::FrameTooLarge { len, max }));
+                return out;
+            }
+            self.buf.push(byte);
+            self.line_has_content = true;
+        }
+        out
+    }
+
+    fn flush_buffered_frame(&mut self) -> Option<Result<CockpitSseEvent, SseParseError>> {
+        let result = match std::str::from_utf8(&self.buf) {
+            Ok(frame_str) => match parse_cockpit_sse_frame(frame_str) {
+                Ok(Some(event)) => Some(Ok(event)),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            },
+            Err(_) => Some(Err(SseParseError::InvalidUtf8)),
+        };
+        self.clear();
+        result
+    }
+}
+
+/// Applies one decoded [`CockpitSseEvent`] into a [`crate::core::CockpitSnapshot`] in-place.
+///
+/// Updates live `mantle_status`, `builders_online`/`builders_total`, and
+/// monotonic `last_heartbeat_ms` / `observed_at_ms` without mutating unrelated fields.
+pub fn apply_cockpit_sse_event(
+    state_snapshot: &mut crate::core::CockpitSnapshot,
+    event: CockpitSseEvent,
+) {
+    match event {
+        CockpitSseEvent::MantleStatus(mut mantle) => {
+            mantle.enforce_bounds();
+            state_snapshot.builders_online = mantle.online_builder_count();
+            state_snapshot.builders_total = mantle.builder_pool.len();
+            if let Some(last) = &mantle.last_build
+                && last.observed_at_ms > state_snapshot.observed_at_ms
+            {
+                state_snapshot.observed_at_ms = last.observed_at_ms;
+            }
+            state_snapshot.mantle_status = Some(*mantle);
+        }
+        CockpitSseEvent::FleetSummary(summary) => {
+            state_snapshot.builders_online = summary.builders_online;
+            state_snapshot.builders_total = summary.builders_total;
+            if summary.observed_at_ms > state_snapshot.observed_at_ms {
+                state_snapshot.observed_at_ms = summary.observed_at_ms;
+            }
+            if summary.observed_at_ms > state_snapshot.last_heartbeat_ms {
+                state_snapshot.last_heartbeat_ms = summary.observed_at_ms;
+            }
+        }
+        CockpitSseEvent::Heartbeat(beat) => {
+            if beat.observed_at_ms > state_snapshot.last_heartbeat_ms {
+                state_snapshot.last_heartbeat_ms = beat.observed_at_ms;
+            }
+            if beat.observed_at_ms > state_snapshot.observed_at_ms {
+                state_snapshot.observed_at_ms = beat.observed_at_ms;
+            }
+            if let Some(mantle) = state_snapshot.mantle_status.as_mut() {
+                if beat.mantle_healthy {
+                    mantle.available = true;
+                    mantle.doctor_ok = true;
+                } else {
+                    mantle.doctor_ok = false;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +617,7 @@ mod tests {
     fn route_constants_match_server_contract() {
         assert_eq!(COCKPIT_EVENTS_ROUTE, "/api/cockpit/events");
         assert_eq!(MANTLE_BUILD_ROUTE, "/api/mantle/build");
+        assert_eq!(MANTLE_CANARY_ROUTE, "/api/mantle/canary");
         assert_eq!(MANTLE_DIFF_ROUTE, "/api/mantle/diff");
     }
 
@@ -429,5 +746,208 @@ mod tests {
             parse_cockpit_sse_stream(&too_many_frames),
             Err(SseParseError::TooManyFrames { .. })
         ));
+    }
+
+    #[test]
+    fn stream_buffer_handles_chunked_line_crlf_and_multibyte_utf8_splits() {
+        let mut buf = SseStreamBuffer::new();
+        let full = concat!(
+            ": keepalive\r\n\r\n",
+            "event: mantle_status\r\n",
+            "data: {\"schema\":\"kiln.mantle-status.v1\",\"available\":true,\"doctor_ok\":true,\"enrolled_projects\":[\"kiln-🔥\"]}\r\n\r\n",
+            "event: heartbeat\n",
+            "data: {\"schema\":\"kiln.cockpit-heartbeat.v1\",\"observed_at_ms\":9001,\"mantle_healthy\":true}\n\n"
+        );
+        let bytes = full.as_bytes();
+        // Feed in 3-byte chunks so multi-byte UTF-8 ("🔥" = 4 bytes) and "\r\n\r\n" are split mid-sequence.
+        let mut collected = Vec::new();
+        for piece in bytes.chunks(3) {
+            collected.extend(buf.push_chunk(piece));
+        }
+        assert!(buf.is_empty());
+        assert_eq!(collected.len(), 2);
+        assert!(matches!(
+            collected.first(),
+            Some(Ok(CockpitSseEvent::MantleStatus(snap)))
+                if snap.is_healthy()
+                    && snap.enrolled_projects.first().map(String::as_str) == Some("kiln-🔥")
+        ));
+        assert!(matches!(
+            collected.get(1),
+            Some(Ok(CockpitSseEvent::Heartbeat(beat)))
+                if beat.observed_at_ms == 9_001 && beat.mantle_healthy
+        ));
+    }
+
+    #[test]
+    fn stream_buffer_resets_fail_closed_on_oversize_and_invalid_utf8() {
+        let mut buf = SseStreamBuffer::with_max_bytes(64);
+        let oversize = vec![b'a'; 80];
+        let errs = buf.push_chunk(&oversize);
+        assert_eq!(
+            errs,
+            vec![Err(SseParseError::FrameTooLarge { len: 65, max: 64 })]
+        );
+        assert!(buf.is_empty());
+
+        // Subsequent valid frame decodes cleanly after oversize reset.
+        let valid = b"event: heartbeat\ndata: {\"observed_at_ms\":77,\"mantle_healthy\":true}\n\n";
+        // Use a larger buffer for the valid frame since it is ~70 bytes.
+        let mut fresh = SseStreamBuffer::new();
+        let _ = fresh.push_chunk(&vec![b'x'; MAX_SSE_FRAME_BYTES + 10]);
+        assert!(fresh.is_empty());
+        let recovered = fresh.push_chunk(valid);
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(
+            recovered.first(),
+            Some(Ok(CockpitSseEvent::Heartbeat(beat))) if beat.observed_at_ms == 77
+        ));
+
+        // Invalid UTF-8 inside a delimited frame fails closed and clears the buffer.
+        let bad_utf8 = b"event: heartbeat\ndata: \xff\xfe\n\n";
+        let utf8_res = fresh.push_chunk(bad_utf8);
+        assert_eq!(utf8_res, vec![Err(SseParseError::InvalidUtf8)]);
+        assert!(fresh.is_empty());
+
+        // Oversize stream chunk fails closed immediately.
+        let huge = vec![b'z'; MAX_SSE_STREAM_BYTES + 1];
+        let stream_err = fresh.push_chunk(&huge);
+        assert!(matches!(
+            stream_err.first(),
+            Some(Err(SseParseError::StreamTooLarge { .. }))
+        ));
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn connection_state_backoff_is_deterministic_and_capped() {
+        assert_eq!(compute_sse_backoff_ms(0), 1_000);
+        assert_eq!(compute_sse_backoff_ms(1), 1_000);
+        assert_eq!(compute_sse_backoff_ms(2), 2_000);
+        assert_eq!(compute_sse_backoff_ms(3), 4_000);
+        assert_eq!(compute_sse_backoff_ms(4), 8_000);
+        assert_eq!(compute_sse_backoff_ms(5), 16_000);
+        assert_eq!(compute_sse_backoff_ms(6), MAX_SSE_BACKOFF_MS);
+        assert_eq!(compute_sse_backoff_ms(100), MAX_SSE_BACKOFF_MS);
+        assert_eq!(compute_sse_backoff_ms(u32::MAX), MAX_SSE_BACKOFF_MS);
+
+        let s0 = SseConnectionState::Disconnected;
+        assert_eq!(s0.badge_label(), "SSE: DISCONNECTED");
+        let s1 = s0.on_connecting();
+        assert_eq!(s1, SseConnectionState::Connecting);
+        assert_eq!(s1.badge_label(), "SSE: CONNECTING");
+
+        let s2 = s1.on_event(1_000);
+        assert_eq!(
+            s2,
+            SseConnectionState::Live {
+                last_heartbeat_ms: 1_000,
+                events_received: 1,
+            }
+        );
+        assert!(s2.is_live());
+        assert_eq!(s2.badge_label(), "SSE: LIVE");
+
+        let s3 = s2.on_event(500);
+        assert_eq!(
+            s3,
+            SseConnectionState::Live {
+                last_heartbeat_ms: 1_000,
+                events_received: 2,
+            }
+        );
+
+        let r1 = s3.on_disconnect();
+        assert_eq!(
+            r1,
+            SseConnectionState::Reconnecting {
+                attempt: 1,
+                backoff_ms: 1_000,
+            }
+        );
+        assert!(r1.badge_label().starts_with("SSE: RECONNECTING"));
+
+        let mut cur = r1;
+        for _ in 0..10 {
+            cur = cur.on_disconnect();
+        }
+        assert!(matches!(
+            cur,
+            SseConnectionState::Reconnecting {
+                attempt: 11,
+                backoff_ms: MAX_SSE_BACKOFF_MS,
+            }
+        ));
+        assert_eq!(cur.on_reset(), SseConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn apply_cockpit_sse_event_updates_snapshot_in_place() {
+        let mut snap = crate::core::CockpitSnapshot::default();
+
+        let mantle = crate::core::MantleStatusSnapshot {
+            schema: crate::core::MANTLE_STATUS_SCHEMA_V1.to_owned(),
+            available: true,
+            doctor_ok: true,
+            builder_pool: vec![
+                crate::core::MantleBuilderNode {
+                    host: "britton-desktop".to_owned(),
+                    role: "primary".to_owned(),
+                    online: true,
+                    ..crate::core::MantleBuilderNode::default()
+                },
+                crate::core::MantleBuilderNode {
+                    host: "aspen3".to_owned(),
+                    role: "worker".to_owned(),
+                    online: false,
+                    ..crate::core::MantleBuilderNode::default()
+                },
+            ],
+            ..crate::core::MantleStatusSnapshot::default()
+        };
+        apply_cockpit_sse_event(&mut snap, CockpitSseEvent::MantleStatus(Box::new(mantle)));
+        assert_eq!(snap.builders_online, 1);
+        assert_eq!(snap.builders_total, 2);
+        assert!(snap.mantle_status.as_ref().is_some_and(|m| m.is_healthy()));
+
+        apply_cockpit_sse_event(
+            &mut snap,
+            CockpitSseEvent::FleetSummary(CockpitFleetSummaryEvent {
+                schema: COCKPIT_FLEET_SUMMARY_SCHEMA_V1.to_owned(),
+                fleet_configured: true,
+                builders_online: 2,
+                builders_total: 3,
+                observed_at_ms: 10_000,
+                ..CockpitFleetSummaryEvent::default()
+            }),
+        );
+        assert_eq!(snap.builders_online, 2);
+        assert_eq!(snap.builders_total, 3);
+        assert_eq!(snap.last_heartbeat_ms, 10_000);
+        assert_eq!(snap.observed_at_ms, 10_000);
+
+        // Unhealthy heartbeat degrades mantle doctor_ok and advances timestamp.
+        apply_cockpit_sse_event(
+            &mut snap,
+            CockpitSseEvent::Heartbeat(CockpitHeartbeatEvent {
+                schema: COCKPIT_HEARTBEAT_SCHEMA_V1.to_owned(),
+                observed_at_ms: 15_000,
+                mantle_healthy: false,
+            }),
+        );
+        assert_eq!(snap.last_heartbeat_ms, 15_000);
+        assert!(snap.mantle_status.as_ref().is_some_and(|m| !m.is_healthy()));
+
+        // Stale heartbeat does not regress last_heartbeat_ms, while healthy flag restores doctor_ok.
+        apply_cockpit_sse_event(
+            &mut snap,
+            CockpitSseEvent::Heartbeat(CockpitHeartbeatEvent {
+                schema: COCKPIT_HEARTBEAT_SCHEMA_V1.to_owned(),
+                observed_at_ms: 12_000,
+                mantle_healthy: true,
+            }),
+        );
+        assert_eq!(snap.last_heartbeat_ms, 15_000);
+        assert!(snap.mantle_status.as_ref().is_some_and(|m| m.is_healthy()));
     }
 }

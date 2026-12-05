@@ -19,7 +19,8 @@ pub use act::{
     enqueue_merge_train, execute_mutation_for_connection, flush_merge_train, force_clear_finalizer,
     launch_slurm_cairn_dag, pause_machine, plan_slurm_cairn_dag, register_hc_connection,
     release_pane_control, remove_hc_connection, renew_session_claims, reorder_merge_train,
-    resume_machine, send_presence_heartbeat, submit_slurm_job, sync_project_cairns, verify_egglog,
+    resume_machine, send_presence_heartbeat, submit_slurm_job, sync_project_cairns,
+    trigger_mantle_canary, trigger_mantle_project_build, verify_egglog,
 };
 pub use base::{
     MutationError, auth_header_value, clear_etag_cache, has_bearer_token, resolve_default_url,

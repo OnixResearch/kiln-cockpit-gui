@@ -236,3 +236,47 @@ pub async fn launch_slurm_cairn_dag(
         ))
     })
 }
+
+/// Trigger an on-demand Mantle canary build via `POST /api/mantle/canary`.
+pub async fn trigger_mantle_canary(base_url: &str) -> Result<String, String> {
+    let base = crate::core::normalize_base_url(base_url);
+    let url = format!("{base}{}", crate::sse::MANTLE_CANARY_ROUTE);
+    let payload = serde_json::json!({});
+    let val = crate::client::wire::post_json_value(base_url, &url, &payload)
+        .await
+        .map_err(crate::client::base::MutationError::into_message)?;
+    Ok(format_mantle_trigger_notice("canary", &val))
+}
+
+/// Trigger an on-demand Mantle project build via `POST /api/mantle/build` (`{"project":"..."}`).
+pub async fn trigger_mantle_project_build(base_url: &str, project: &str) -> Result<String, String> {
+    let trimmed = project.trim();
+    if trimmed.is_empty() {
+        return Err("Mantle project name must not be empty.".to_owned());
+    }
+    let base = crate::core::normalize_base_url(base_url);
+    let url = format!("{base}{}", crate::sse::MANTLE_BUILD_ROUTE);
+    let payload = serde_json::json!({ "project": trimmed });
+    let val = crate::client::wire::post_json_value(base_url, &url, &payload)
+        .await
+        .map_err(crate::client::base::MutationError::into_message)?;
+    Ok(format_mantle_trigger_notice(trimmed, &val))
+}
+
+fn format_mantle_trigger_notice(target: &str, val: &serde_json::Value) -> String {
+    if let Some(msg) = val
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return msg.trim().to_owned();
+    }
+    if let Some(outcome) = val
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return format!("Mantle build `{target}`: {}", outcome.trim());
+    }
+    format!("Mantle build triggered for `{target}`.")
+}

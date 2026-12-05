@@ -10,7 +10,8 @@ pub(crate) mod track;
 pub use direct::{
     acquire_pane_control, cancel_slurm_job, launch_slurm_cairn_dag, plan_slurm_cairn_dag,
     register_hc_connection, release_pane_control, remove_hc_connection, renew_session_claims,
-    send_presence_heartbeat, submit_slurm_job, sync_project_cairns,
+    send_presence_heartbeat, submit_slurm_job, sync_project_cairns, trigger_mantle_canary,
+    trigger_mantle_project_build,
 };
 pub use ops::{
     EnqueueMergeTrainMeta, MutationOutcome, enqueue_merge_train, flush_merge_train,

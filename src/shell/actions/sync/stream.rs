@@ -10,7 +10,11 @@ impl crate::shell::CockpitApp {
         if self.sse_listening {
             return None;
         }
-        self.stream_task(ep_gen)
+        let task = self.stream_task(ep_gen);
+        if task.is_some() {
+            self.sse_state = self.sse_state.on_connecting();
+        }
+        task
     }
 
     #[cfg(not(target_arch = "wasm32"))]

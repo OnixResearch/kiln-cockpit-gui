@@ -2,6 +2,7 @@
 
 mod apply;
 mod forecast;
+mod mantle;
 mod nav;
 mod poll;
 mod stream;
