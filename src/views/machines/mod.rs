@@ -3,6 +3,7 @@
 mod cleanup;
 mod cluster;
 mod host;
+mod mantle;
 mod oidc;
 mod plan;
 mod policy;
@@ -15,6 +16,7 @@ impl crate::shell::CockpitApp {
     ) -> iced::Element<'_, crate::shell::Message> {
         iced::widget::column![
             self.view_machine_ledger_panel(p),
+            self.view_mantle_executor_panel(p),
             self.view_live_sdlc_panel(p),
             self.view_slurm_cluster_panel(p),
             self.view_workload_identity_panel(p),

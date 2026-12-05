@@ -42,7 +42,9 @@ pub use beta::parse_compute_provider_kind;
 pub use beta::{
     AdmitWorkSpec, ApiTokenView, AttemptRow, AutoscaleDecisionView, COMPUTE_SCALE_PROVIDERS,
     ComputeScaleInput, GreenFreshnessView, HerdrPaneMeta, HerdrScrollMetrics, LivePolicyView,
-    MachineConditionSummary, MachineRow, MergeQueueFilter, MergeQueueRowKind, MergeQueueUnifiedRow,
+    MANTLE_STATUS_SCHEMA_V1, MachineConditionSummary, MachineRow, MantleBuilderNode,
+    MantleLastBuildSummary, MantleStatusSnapshot, MergeQueueFilter, MergeQueueRowKind,
+    MergeQueueUnifiedRow,
     MergeTrainActiveBatchView, MergeTrainAllowlistRuleView, MergeTrainBisectPhaseView,
     MergeTrainBisectView, MergeTrainConflictLocationView, MergeTrainEnqueueForm,
     MergeTrainEnqueueSpec, MergeTrainEntryView, MergeTrainEventView, MergeTrainMetricsView,
@@ -52,7 +54,7 @@ pub use beta::{
     WorkItemMeta, WorkQueueCounts, WorkQueueSummary, WorkSortMode, WorkStatusFilter,
     WorkloadIdentityView, build_compute_scale_payload, compute_provider_label,
     compute_provider_wire_str, default_compute_scale_provider, pane_meta_key,
-    validate_compute_scale_input, work_meta_key,
+    parse_mantle_status_json, validate_compute_scale_input, work_meta_key,
 };
 pub use gamma::{
     CairnArtifactTab, CairnChangeDetailView, CairnChangeSummaryView, CairnCreateForm,

@@ -217,6 +217,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<crate::core
         approvals: Vec::new(),
         merge_train: None,
         workload_identity: None,
+        mantle_status: None,
         projects: Vec::new(),
         cairn_changes: Vec::new(),
         whoami: None,

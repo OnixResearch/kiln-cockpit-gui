@@ -103,6 +103,8 @@ pub struct CockpitSnapshot {
     pub merge_train: Option<crate::core::MergeTrainStatusView>,
     #[serde(default = "crate::core::schema::none_option")]
     pub workload_identity: Option<crate::core::WorkloadIdentityView>,
+    #[serde(default = "crate::core::schema::none_option")]
+    pub mantle_status: Option<crate::core::MantleStatusSnapshot>,
     #[serde(default = "crate::core::schema::empty_vec")]
     pub projects: Vec<super::nexus::ProjectRecordView>,
     #[serde(default = "crate::core::schema::empty_vec")]

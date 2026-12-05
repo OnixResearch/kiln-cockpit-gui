@@ -9,6 +9,7 @@ struct LegacyAuxData {
     approvals: Vec<crate::core::PrApprovalView>,
     merge_train: Option<crate::core::MergeTrainStatusView>,
     workload_identity: Option<crate::core::WorkloadIdentityView>,
+    mantle_status: Option<crate::core::MantleStatusSnapshot>,
     projects: Vec<crate::core::ProjectRecordView>,
     cairn_changes: Vec<crate::core::CairnChangeSummaryView>,
     whoami: Option<kiln_fleet_core::wire_types::CallerWhoamiDto>,
@@ -46,6 +47,9 @@ async fn fetch_legacy_aux(
         None => None,
     };
     let workload_identity = crate::client::query::aux::fetch_workload_identity(ctx.base_url).await;
+    let mantle_status = crate::client::query::aux::fetch_mantle_status(ctx.base_url)
+        .await
+        .or_else(|| prev.and_then(|s| s.mantle_status.clone()));
     let projects =
         match crate::client::query::aux::fetch_projects_conditional(ctx.base_url, ctx.prefix).await
         {
@@ -76,6 +80,7 @@ async fn fetch_legacy_aux(
             approvals,
             merge_train,
             workload_identity,
+            mantle_status,
             projects,
             cairn_changes,
             ..LegacyAuxData::default()
@@ -240,6 +245,7 @@ fn assemble_legacy_snapshot(
         approvals: aux.approvals,
         merge_train: aux.merge_train,
         workload_identity: aux.workload_identity,
+        mantle_status: aux.mantle_status,
         projects: aux.projects,
         cairn_changes: aux.cairn_changes,
         whoami: aux.whoami,

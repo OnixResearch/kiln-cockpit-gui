@@ -92,6 +92,15 @@ pub(crate) async fn fetch_workload_identity(
     crate::core::parse_workload_identity_json(&discovery, &jwks)
 }
 
+pub(crate) async fn fetch_mantle_status(
+    base_url: &str,
+) -> Option<crate::core::MantleStatusSnapshot> {
+    crate::client::wire::fetch_json(&format!("{base_url}/api/mantle/status"))
+        .await
+        .ok()
+        .and_then(|val| crate::core::parse_mantle_status_json(&val))
+}
+
 pub(crate) async fn fetch_projects_conditional(
     base_url: &str,
     prefix: &str,
