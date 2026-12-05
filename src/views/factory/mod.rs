@@ -56,11 +56,12 @@ impl crate::shell::CockpitApp {
     ) -> iced::Element<'_, crate::shell::Message> {
         let narrow = iced::widget::scrollable(
             iced::widget::column![
+                fixed_pane(self.render_active_agents_pane(p), 250.0),
                 fixed_pane(self.render_inbox_pane(p), 210.0),
                 fixed_pane(self.render_action_deck(p), 260.0),
                 fixed_pane(self.render_panes_pane(p), 250.0),
                 fixed_pane(self.render_work_merge_pane(p), 260.0),
-                fixed_pane(self.render_claims_feed_pane(p), 250.0),
+                fixed_pane(self.render_claims_feed_pane(p), 290.0),
             ]
             .spacing(6)
             .width(iced::Length::Fill),
@@ -72,9 +73,10 @@ impl crate::shell::CockpitApp {
         let medium = iced::widget::row![
             iced::widget::scrollable(
                 iced::widget::column![
-                    fixed_pane(self.render_inbox_pane(p), 210.0),
-                    fixed_pane(self.render_panes_pane(p), 260.0),
-                    fixed_pane(self.render_work_merge_pane(p), 280.0),
+                    fixed_pane(self.render_active_agents_pane(p), 240.0),
+                    fixed_pane(self.render_inbox_pane(p), 200.0),
+                    fixed_pane(self.render_panes_pane(p), 250.0),
+                    fixed_pane(self.render_work_merge_pane(p), 270.0),
                 ]
                 .spacing(6)
                 .width(iced::Length::Fill),
@@ -84,8 +86,8 @@ impl crate::shell::CockpitApp {
             .style(crate::theme::scrollable_style(p)),
             iced::widget::scrollable(
                 iced::widget::column![
-                    fixed_pane(self.render_action_deck(p), 320.0),
-                    fixed_pane(self.render_claims_feed_pane(p), 300.0),
+                    fixed_pane(self.render_action_deck(p), 310.0),
+                    fixed_pane(self.render_claims_feed_pane(p), 340.0),
                 ]
                 .spacing(6)
                 .width(iced::Length::Fill),
@@ -119,12 +121,15 @@ impl crate::shell::CockpitApp {
             .width(iced::Length::FillPortion(4))
             .height(iced::Length::Fill),
             iced::widget::column![
+                iced::widget::container(self.render_active_agents_pane(p))
+                    .width(iced::Length::Fill)
+                    .height(iced::Length::FillPortion(4)),
                 iced::widget::container(self.render_panes_pane(p))
                     .width(iced::Length::Fill)
-                    .height(iced::Length::FillPortion(5)),
+                    .height(iced::Length::FillPortion(3)),
                 iced::widget::container(self.render_claims_feed_pane(p))
                     .width(iced::Length::Fill)
-                    .height(iced::Length::FillPortion(5)),
+                    .height(iced::Length::FillPortion(4)),
             ]
             .spacing(6)
             .width(iced::Length::FillPortion(4))
@@ -188,23 +193,27 @@ pub(super) fn pane_header<'a>(
     right: iced::Element<'a, crate::shell::Message>,
 ) -> iced::Element<'a, crate::shell::Message> {
     iced::widget::container(
-        iced::widget::row![
-            iced::widget::text(title)
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(10)
-                .color(p.foreground)
-                .wrapping(iced::widget::text::Wrapping::None),
-            iced::widget::text(count_label)
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(10)
-                .color(p.muted_foreground)
-                .wrapping(iced::widget::text::Wrapping::None),
-            iced::widget::horizontal_space(),
+        crate::views::wrap_row(vec![
+            iced::widget::row![
+                iced::widget::text(title)
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.foreground)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                iced::widget::text(count_label)
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10)
+                    .color(p.muted_foreground)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into(),
             right,
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .width(iced::Length::Fill),
+        ])
+        .spacing(6.0)
+        .line_spacing(4.0)
+        .justify_between(true),
     )
     .padding([4, 10])
     .width(iced::Length::Fill)

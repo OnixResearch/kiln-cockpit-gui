@@ -109,4 +109,46 @@ fn native_watch_reads_report_browser_only_error() {
     let res =
         iced::futures::executor::block_on(crate::client::stream_watch_sse_line("http://x", 1));
     assert!(res.is_err_and(|e| e.contains("browser-only")));
+    let sse_res =
+        iced::futures::executor::block_on(crate::client::stream_cockpit_events_chunk("http://x"));
+    assert!(sse_res.is_err_and(|e| e.contains("browser-only")));
+}
+
+#[test]
+fn fetch_fleet_pulse_and_cockpit_sse_frame_extractor_work_end_to_end() -> Result<(), String> {
+    let body = r#"{"schema":"kiln.fleet-pulse.v1","observed_at_ms":1765000099000,"active_agents":[{"claim_id":"c1","host":"britton-desktop","tool":"antigravity","target":"onixresearch/kiln","primary_path":"crates/kiln-web-service/src/pulse","fence":4161,"expires_in_secs":2400,"touched_count":4,"purpose":"Phase 6 pulse API"}],"hosts":[{"host":"britton-desktop","ready":true,"smoke_passed":true,"config_synced":true,"active_agents":6,"gpu_util_pct":42,"vram_used_mib":18432,"vram_total_mib":24576,"active_vms":2,"cas_http_online":true}]}"#;
+    let (base, handle) = crate::client::suite::spawn_one_shot_http("200 OK", "", body)?;
+    let pulse = iced::futures::executor::block_on(crate::client::fetch_fleet_pulse(&base))
+        .ok_or("expected Some(FleetPulseSnapshot)")?;
+    let req_raw = handle.join().unwrap_or_default();
+    assert!(
+        req_raw.starts_with("GET /api/cockpit/pulse HTTP/1.1"),
+        "unexpected request line: {req_raw}"
+    );
+    assert_eq!(pulse.active_agents.len(), 1);
+    assert_eq!(
+        pulse
+            .host_pulse("britton-desktop")
+            .map(crate::core::HostPulseSummary::format_agents_badge)
+            .as_deref(),
+        Some("6 ACTIVE AGENTS")
+    );
+
+    let stream = b": keepalive\r\n\r\nevent: fleet_pulse\r\ndata: {\"schema\":\"kiln.fleet-pulse.v1\",\"observed_at_ms\":42}\r\n\r\n";
+    let partial = &stream[..38];
+    assert_eq!(
+        crate::client::extract_cockpit_sse_frame_bytes(partial, crate::client::StreamPhase::Open),
+        None
+    );
+    let extracted =
+        crate::client::extract_cockpit_sse_frame_bytes(stream, crate::client::StreamPhase::Open)
+            .ok_or("expected complete SSE frame")?;
+    let mut buf = crate::sse::SseStreamBuffer::new();
+    let decoded = buf.push_chunk(&extracted);
+    assert_eq!(decoded.len(), 1);
+    assert!(matches!(
+        decoded.first(),
+        Some(Ok(crate::sse::CockpitSseEvent::FleetPulse(p))) if p.observed_at_ms == 42
+    ));
+    Ok(())
 }

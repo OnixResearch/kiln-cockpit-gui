@@ -101,6 +101,15 @@ pub(crate) async fn fetch_mantle_status(
         .and_then(|val| crate::core::parse_mantle_status_json(&val))
 }
 
+/// Fetches live `kiln.fleet-pulse.v1` telemetry from `GET /api/cockpit/pulse`.
+pub async fn fetch_fleet_pulse(base_url: &str) -> Option<crate::core::FleetPulseSnapshot> {
+    let base = crate::core::normalize_base_url(base_url);
+    crate::client::wire::fetch_json(&format!("{base}{}", crate::sse::COCKPIT_PULSE_ROUTE))
+        .await
+        .ok()
+        .and_then(|val| crate::core::parse_fleet_pulse_json(&val))
+}
+
 pub(crate) async fn fetch_projects_conditional(
     base_url: &str,
     prefix: &str,
@@ -232,6 +241,18 @@ pub(crate) async fn refresh_unchanged_meta(
         && next.merge_train.as_ref() != Some(&merge_train)
     {
         next.merge_train = Some(merge_train);
+        has_changed = true;
+    }
+    if let Some(mantle_status) = fetch_mantle_status(ctx.base_url).await
+        && next.mantle_status.as_ref() != Some(&mantle_status)
+    {
+        next.mantle_status = Some(mantle_status);
+        has_changed = true;
+    }
+    if let Some(fleet_pulse) = fetch_fleet_pulse(ctx.base_url).await
+        && next.fleet_pulse.as_ref() != Some(&fleet_pulse)
+    {
+        next.fleet_pulse = Some(fleet_pulse);
         has_changed = true;
     }
     has_changed

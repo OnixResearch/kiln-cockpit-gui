@@ -15,6 +15,7 @@ impl crate::shell::CockpitApp {
             super::Message::WatchChecked(g, o) => self.on_watch_checked(g, o),
             super::Message::SseEventArrived(g, r) => self.on_sse_event_arrived(g, r),
             super::Message::CockpitSseChunkArrived(g, r) => self.on_cockpit_sse_chunk_arrived(g, r),
+            super::Message::FleetPulseLoaded(g, p) => self.on_fleet_pulse_loaded(g, p),
             super::Message::TriggerMantleCanary => self.on_trigger_mantle_canary(),
             super::Message::TriggerMantleProjectBuild(p) => self.on_trigger_mantle_project_build(p),
             super::Message::MantleTriggerFinished(g, r) => self.on_mantle_trigger_finished(g, r),

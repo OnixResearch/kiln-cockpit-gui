@@ -265,6 +265,15 @@ pub(crate) async fn wait_next_sse_event(url: &str) -> Result<String, String> {
             if let Some(ev) = trimmed.strip_prefix("event:") {
                 event_name = ev.trim().to_owned();
             } else if trimmed.starts_with("data:") {
+                if matches!(
+                    event_name.as_str(),
+                    crate::sse::SSE_EVENT_MANTLE_STATUS
+                        | crate::sse::SSE_EVENT_FLEET_PULSE
+                        | crate::sse::SSE_EVENT_FLEET_SUMMARY
+                        | crate::sse::SSE_EVENT_HEARTBEAT
+                ) {
+                    return Ok(format!("event: {event_name}\n{trimmed}\n\n"));
+                }
                 return Ok(event_name);
             }
         }

@@ -103,12 +103,19 @@ pub async fn poll_watch_or_resync_for_connection(
     }
 }
 
-/// Probe the live `/api/events` SSE stream on `base_url` and return `Ok(event_name)`
-/// once one live SSE event frame arrives (used by the SSE push listener).
+/// Probe the live `/api/cockpit/events` SSE stream on `base_url` (falling back to
+/// legacy `/api/events` on HTTP 404) and return the first SSE event frame.
 pub async fn wait_next_sse_event(base_url: &str) -> Result<String, String> {
     let base = crate::core::normalize_base_url(base_url);
-    let url = format!("{base}/api/events");
-    crate::client::wire::wait_next_sse_event(&url).await
+    let cockpit_url = format!("{base}{}", crate::sse::COCKPIT_EVENTS_ROUTE);
+    match crate::client::wire::wait_next_sse_event(&cockpit_url).await {
+        Ok(frame) => Ok(frame),
+        Err(err) if err.contains("404") => {
+            let legacy_url = format!("{base}/api/events");
+            crate::client::wire::wait_next_sse_event(&legacy_url).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Clone, Debug)]

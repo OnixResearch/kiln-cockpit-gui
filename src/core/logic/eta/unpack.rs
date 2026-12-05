@@ -178,6 +178,9 @@ fn attach_optional_snapshot_views(
         .get("decisions")
         .map(crate::core::upgrade::parse_decisions_json)
         .unwrap_or_default();
+    snap.fleet_pulse = value
+        .get("fleet_pulse")
+        .and_then(crate::core::parse_fleet_pulse_json);
 }
 
 /// Parse a unified `/v1/snapshot` (or `/api/fleet/snapshot`) JSON response via
@@ -218,6 +221,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<crate::core
         merge_train: None,
         workload_identity: None,
         mantle_status: None,
+        fleet_pulse: None,
         builders_online: 0,
         builders_total: 0,
         last_heartbeat_ms: 0,

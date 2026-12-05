@@ -105,6 +105,8 @@ pub struct CockpitSnapshot {
     pub workload_identity: Option<crate::core::WorkloadIdentityView>,
     #[serde(default = "crate::core::schema::none_option")]
     pub mantle_status: Option<crate::core::MantleStatusSnapshot>,
+    #[serde(default = "crate::core::schema::none_option")]
+    pub fleet_pulse: Option<crate::core::FleetPulseSnapshot>,
     #[serde(default = "crate::core::schema::zero_usize")]
     pub builders_online: usize,
     #[serde(default = "crate::core::schema::zero_usize")]
@@ -129,6 +131,17 @@ pub struct CockpitSnapshot {
     pub hc_connections_rv: u64,
     #[serde(default = "crate::core::schema::empty_vec")]
     pub decisions: Vec<crate::core::upgrade::FleetDecisionRow>,
+}
+
+impl CockpitSnapshot {
+    /// Looks up live [`crate::core::HostPulseSummary`] for `machine_name` when
+    /// [`Self::fleet_pulse`] is present.
+    #[must_use]
+    pub fn host_pulse(&self, machine_name: &str) -> Option<&crate::core::HostPulseSummary> {
+        self.fleet_pulse
+            .as_ref()
+            .and_then(|pulse| pulse.host_pulse(machine_name))
+    }
 }
 
 /// One typed watch delta frame parsed from `GET /v1/watch?since=<rv>`.

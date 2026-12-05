@@ -30,13 +30,24 @@ impl crate::shell::CockpitApp {
         ))
     }
 
-    /// Browser stream read from the current watch cursor. Waits for the first snapshot,
-    /// for any in-flight watch poll to land (so a stale cursor never spins), and for the
-    /// retry back-off after a failed stream.
+    /// Browser stream read: opens `GET /api/cockpit/events` (`fleet_pulse` + `mantle_status` SSE)
+    /// when served behind the web console proxy (`/api/fleet`), or `/v1/watch?since=<rv>` when
+    /// connected directly to a local `/v1` coordinator.
     #[cfg(target_arch = "wasm32")]
     fn stream_task(&mut self, ep_gen: u64) -> Option<iced::Task<crate::shell::Message>> {
+        if self.loading || self.tick_count < self.hud.stream_retry_tick {
+            return None;
+        }
+        if crate::core::api_prefix(&self.url) != "/v1" {
+            self.sse_listening = true;
+            let url = self.url.clone();
+            return Some(crate::shell::entry::async_task(
+                async move { crate::client::stream_cockpit_events_chunk(&url).await },
+                move |res| crate::shell::Message::CockpitSseChunkArrived(ep_gen, res),
+            ));
+        }
         let since_rv = self.last_watch_rv.max(self.snapshot.head_rv);
-        if since_rv == 0 || self.loading || self.tick_count < self.hud.stream_retry_tick {
+        if since_rv == 0 {
             return None;
         }
         self.sse_listening = true;

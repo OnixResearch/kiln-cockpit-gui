@@ -23,13 +23,25 @@ impl crate::shell::CockpitApp {
         crate::views::signal_badge(p, tone, label.to_owned())
     }
 
-    /// Drift chip with the age of the current drift episode (`DRIFTED 4m`).
+    /// Drift chip with the age of the current drift episode (`DRIFTED 4m`),
+    /// resolving to `SYNCED` whenever `fleet_pulse` confirms `config_synced == true`.
     pub(super) fn ledger_drift_chip<'a>(
         &self,
         p: crate::theme::KilnPalette,
         machine: &crate::core::MachineRow,
         now_ms: u64,
     ) -> iced::Element<'a, crate::shell::Message> {
+        if self
+            .snapshot
+            .host_pulse(&machine.name)
+            .is_some_and(crate::core::HostPulseSummary::is_synced)
+        {
+            return crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Success,
+                "SYNCED".to_owned(),
+            );
+        }
         let state = machine
             .drift_state
             .as_deref()
@@ -39,7 +51,7 @@ impl crate::shell::CockpitApp {
             None => base.to_owned(),
         };
         let (label, tone) = match state.as_deref() {
-            Some("in_sync") => ("IN_SYNC".to_owned(), crate::theme::SignalTone::Success),
+            Some("in_sync") => ("SYNCED".to_owned(), crate::theme::SignalTone::Success),
             Some("drifted") => (aged("DRIFTED"), crate::theme::SignalTone::Warning),
             Some("degraded") => (aged("DEGRADED"), crate::theme::SignalTone::Danger),
             _ => ("DRIFT: UNKNOWN".to_owned(), crate::theme::SignalTone::Queued),
@@ -47,11 +59,28 @@ impl crate::shell::CockpitApp {
         crate::views::signal_badge(p, tone, label)
     }
 
-    /// Explicit `free/cap FREE` slot label; amber when every configured slot is busy.
+    /// Real active agent count from `fleet_pulse.hosts` when available, falling back to
+    /// explicit slot occupancy (`0/0 NO SLOTS` for unconfigured offline hosts).
     pub(super) fn ledger_slots_text<'a>(
+        &self,
         p: crate::theme::KilnPalette,
         machine: &crate::core::MachineRow,
     ) -> iced::Element<'a, crate::shell::Message> {
+        if let Some(hp) = self.snapshot.host_pulse(&machine.name)
+            && !(machine.cap_slots == 0 && !hp.ready && hp.active_agents == 0)
+        {
+            let color = if hp.active_agents > 0 {
+                p.info
+            } else {
+                p.muted_foreground
+            };
+            return iced::widget::text(format!("{} ACTIVE", hp.active_agents))
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(10)
+                .color(color)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into();
+        }
         let is_saturated = machine.cap_slots > 0 && machine.free_slots == 0;
         iced::widget::text(crate::core::upgrade::format_slots_label(machine))
             .font(crate::views::FONT_MONO)

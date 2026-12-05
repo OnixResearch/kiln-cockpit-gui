@@ -75,9 +75,21 @@ impl crate::shell::CockpitApp {
             crate::views::meter_block(p, "RAM", smooth_mem),
         ]
         .spacing(18);
-        if let Some(gpu) = machine.gpu_pct {
+        let gpu_sample = machine.gpu_pct.or_else(|| {
+            self.snapshot
+                .host_pulse(&machine.name)
+                .and_then(|hp| hp.gpu_util_pct.map(u64::from))
+        });
+        if let Some(gpu) = gpu_sample {
             let smooth_gpu = self.gauges.display(&machine.name, "gpu", gpu);
             meters = meters.push(crate::views::meter_block(p, "GPU", smooth_gpu));
+        }
+        if let Some(vram_pct) = self
+            .snapshot
+            .host_pulse(&machine.name)
+            .and_then(crate::core::HostPulseSummary::vram_util_pct)
+        {
+            meters = meters.push(crate::views::meter_block(p, "VRAM", f32::from(vram_pct)));
         }
         meters.into()
     }

@@ -7,6 +7,9 @@
 /// Live cockpit SSE stream endpoint.
 pub const COCKPIT_EVENTS_ROUTE: &str = "/api/cockpit/events";
 
+/// Live Fleet Pulse HTTP snapshot endpoint (`kiln.fleet-pulse.v1`).
+pub const COCKPIT_PULSE_ROUTE: &str = "/api/cockpit/pulse";
+
 /// Live Mantle on-demand build dispatch endpoint.
 pub const MANTLE_BUILD_ROUTE: &str = "/api/mantle/build";
 
@@ -27,6 +30,9 @@ pub const SSE_EVENT_MANTLE_STATUS: &str = "mantle_status";
 
 /// SSE event name carrying [`CockpitFleetSummaryEvent`].
 pub const SSE_EVENT_FLEET_SUMMARY: &str = "fleet_summary";
+
+/// SSE event name carrying [`crate::core::FleetPulseSnapshot`] (`kiln.fleet-pulse.v1`).
+pub const SSE_EVENT_FLEET_PULSE: &str = "fleet_pulse";
 
 /// SSE event name carrying [`CockpitHeartbeatEvent`].
 pub const SSE_EVENT_HEARTBEAT: &str = "heartbeat";
@@ -88,6 +94,7 @@ pub struct CockpitHeartbeatEvent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CockpitSseEvent {
     MantleStatus(Box<crate::core::MantleStatusSnapshot>),
+    FleetPulse(crate::core::FleetPulseSnapshot),
     FleetSummary(CockpitFleetSummaryEvent),
     Heartbeat(CockpitHeartbeatEvent),
 }
@@ -231,6 +238,18 @@ pub fn parse_cockpit_sse_frame(raw_frame: &str) -> Result<Option<CockpitSseEvent
             snap.enforce_bounds();
             Ok(Some(CockpitSseEvent::MantleStatus(Box::new(snap))))
         }
+        SSE_EVENT_FLEET_PULSE => {
+            let mut pulse: crate::core::FleetPulseSnapshot =
+                parse_json_object(SSE_EVENT_FLEET_PULSE, &payload)?;
+            if !pulse.schema.is_empty() && pulse.schema != crate::core::FLEET_PULSE_SCHEMA_V1 {
+                return Err(SseParseError::InvalidJson {
+                    event: SSE_EVENT_FLEET_PULSE,
+                    detail: format!("unexpected fleet_pulse schema `{}`", pulse.schema),
+                });
+            }
+            pulse.enforce_bounds();
+            Ok(Some(CockpitSseEvent::FleetPulse(pulse)))
+        }
         SSE_EVENT_FLEET_SUMMARY => {
             let summary: CockpitFleetSummaryEvent =
                 parse_json_object(SSE_EVENT_FLEET_SUMMARY, &payload)?;
@@ -242,6 +261,11 @@ pub fn parse_cockpit_sse_frame(raw_frame: &str) -> Result<Option<CockpitSseEvent
         }
         other => Err(SseParseError::UnknownEvent(other.to_owned())),
     }
+}
+
+/// Alias for [`parse_cockpit_sse_frame`] decoding a single cockpit SSE event frame.
+pub fn parse_cockpit_sse_event(raw_frame: &str) -> Result<Option<CockpitSseEvent>, SseParseError> {
+    parse_cockpit_sse_frame(raw_frame)
 }
 
 /// Parses a batch of blank-line-delimited SSE frames from `GET /api/cockpit/events`.
@@ -580,6 +604,16 @@ pub fn apply_cockpit_sse_event(
             }
             state_snapshot.mantle_status = Some(*mantle);
         }
+        CockpitSseEvent::FleetPulse(mut pulse) => {
+            pulse.enforce_bounds();
+            if pulse.observed_at_ms > state_snapshot.observed_at_ms {
+                state_snapshot.observed_at_ms = pulse.observed_at_ms;
+            }
+            if pulse.observed_at_ms > state_snapshot.last_heartbeat_ms {
+                state_snapshot.last_heartbeat_ms = pulse.observed_at_ms;
+            }
+            state_snapshot.fleet_pulse = Some(pulse);
+        }
         CockpitSseEvent::FleetSummary(summary) => {
             state_snapshot.builders_online = summary.builders_online;
             state_snapshot.builders_total = summary.builders_total;
@@ -616,9 +650,46 @@ mod tests {
     #[test]
     fn route_constants_match_server_contract() {
         assert_eq!(COCKPIT_EVENTS_ROUTE, "/api/cockpit/events");
+        assert_eq!(COCKPIT_PULSE_ROUTE, "/api/cockpit/pulse");
         assert_eq!(MANTLE_BUILD_ROUTE, "/api/mantle/build");
         assert_eq!(MANTLE_CANARY_ROUTE, "/api/mantle/canary");
         assert_eq!(MANTLE_DIFF_ROUTE, "/api/mantle/diff");
+    }
+
+    #[test]
+    fn parses_and_applies_fleet_pulse_sse_event() {
+        let frame = concat!(
+            "event: fleet_pulse\n",
+            "data: {\"schema\":\"kiln.fleet-pulse.v1\",\"observed_at_ms\":1765000001000,",
+            "\"active_agents\":[{\"claim_id\":\"c1\",\"host\":\"britton-desktop\",\"tool\":\"antigravity\",\"fence\":4162,\"expires_in_secs\":1800,\"touched_count\":3}],",
+            "\"hosts\":[{\"host\":\"britton-desktop\",\"ready\":true,\"smoke_passed\":true,\"config_synced\":true,\"active_agents\":6,\"gpu_util_pct\":42,\"vram_used_mib\":18432,\"vram_total_mib\":24576,\"active_vms\":2,\"cas_http_online\":true}]}\n"
+        );
+        let parsed = parse_cockpit_sse_event(frame);
+        assert!(parsed.is_ok());
+        let Some(CockpitSseEvent::FleetPulse(pulse)) = parsed.ok().flatten() else {
+            return;
+        };
+        assert_eq!(pulse.active_agents.len(), 1);
+        assert_eq!(pulse.hosts.len(), 1);
+
+        let mut snap = crate::core::CockpitSnapshot::default();
+        apply_cockpit_sse_event(&mut snap, CockpitSseEvent::FleetPulse(pulse));
+        assert_eq!(snap.observed_at_ms, 1_765_000_001_000);
+        assert_eq!(snap.last_heartbeat_ms, 1_765_000_001_000);
+        assert_eq!(
+            snap.host_pulse("britton-desktop")
+                .map(|h| h.active_agents),
+            Some(6)
+        );
+
+        let bad_schema = "event: fleet_pulse\ndata: {\"schema\":\"kiln.fleet-pulse.v99\"}";
+        assert!(matches!(
+            parse_cockpit_sse_event(bad_schema),
+            Err(SseParseError::InvalidJson {
+                event: SSE_EVENT_FLEET_PULSE,
+                ..
+            })
+        ));
     }
 
     #[test]

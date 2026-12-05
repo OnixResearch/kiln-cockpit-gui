@@ -9,6 +9,56 @@ struct PaneDisplay<'a> {
 }
 
 impl crate::shell::CockpitApp {
+    pub(super) fn render_active_agents_pane(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let agents: Vec<&crate::core::ActiveAgentSummary> = self
+            .snapshot
+            .fleet_pulse
+            .as_ref()
+            .map(|pulse| {
+                pulse
+                    .active_agents
+                    .iter()
+                    .filter(|a| {
+                        crate::views::machines::mission::agent_matches_query(a, &self.filter)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let right = super::nav_link_btn(p, "MACHINES ->", crate::core::CockpitTab::Machines);
+        let header = super::pane_header(
+            p,
+            "HAPPENING RIGHT NOW — ACTIVE AGENTS",
+            format!("{}", agents.len()),
+            right,
+        );
+
+        let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
+        if agents.is_empty() {
+            let msg = if self.snapshot.fleet_pulse.is_none() {
+                "Awaiting live GET /api/cockpit/pulse telemetry."
+            } else {
+                "No active coding agents holding claims match the filter."
+            };
+            list = list.push(super::empty_label(p, msg));
+        } else {
+            for (idx, agent) in agents.into_iter().enumerate() {
+                if idx > 0 {
+                    list = list.push(
+                        iced::widget::horizontal_rule(1)
+                            .style(crate::theme::hairline_rule_style(p)),
+                    );
+                }
+                list = list.push(
+                    crate::views::machines::mission::render_active_agent_mission_row(p, agent),
+                );
+            }
+        }
+        super::pane_shell(p, header, list.into())
+    }
+
     pub(super) fn render_panes_pane(
         &self,
         p: crate::theme::KilnPalette,
@@ -127,6 +177,60 @@ impl crate::shell::CockpitApp {
                 Some(crate::core::factory::DeckFocus::Claim(id)) if id == &claim.identity
             );
             list = list.push(render_claim_row(p, claim, meta, now_ms, is_selected));
+        }
+
+        if let Some(pulse) = &self.snapshot.fleet_pulse {
+            if !pulse.swarm_news.is_empty() {
+                list = list
+                    .push(
+                        iced::widget::horizontal_rule(1)
+                            .style(crate::theme::hairline_rule_style(p)),
+                    )
+                    .push(
+                        iced::widget::container(
+                            iced::widget::text("LIVE SWARM FEED (bots.announce)")
+                                .font(crate::views::FONT_MONO_BOLD)
+                                .size(9)
+                                .color(p.muted_foreground)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        )
+                        .padding([4, 10])
+                        .width(iced::Length::Fill)
+                        .style(crate::theme::table_head_style(p)),
+                    );
+                for news in &pulse.swarm_news {
+                    list = list
+                        .push(crate::views::machines::mission::render_swarm_news_row(p, news));
+                }
+            }
+            if !pulse.deploy_receipts.is_empty() || !pulse.lattice_runs.is_empty() {
+                list = list
+                    .push(
+                        iced::widget::horizontal_rule(1)
+                            .style(crate::theme::hairline_rule_style(p)),
+                    )
+                    .push(
+                        iced::widget::container(
+                            iced::widget::text("RECENT DEPLOYS & LATTICE RUNS")
+                                .font(crate::views::FONT_MONO_BOLD)
+                                .size(9)
+                                .color(p.muted_foreground)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        )
+                        .padding([4, 10])
+                        .width(iced::Length::Fill)
+                        .style(crate::theme::table_head_style(p)),
+                    );
+                for receipt in &pulse.deploy_receipts {
+                    list = list.push(
+                        crate::views::machines::mission::render_deploy_receipt_row(p, receipt),
+                    );
+                }
+                for run in &pulse.lattice_runs {
+                    list = list
+                        .push(crate::views::machines::mission::render_lattice_run_row(p, run));
+                }
+            }
         }
 
         let feed = crate::core::factory::build_event_feed(&self.snapshot, &self.hud.audit);

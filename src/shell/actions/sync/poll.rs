@@ -198,6 +198,13 @@ impl crate::shell::CockpitApp {
                         if deltas_applied > 0 {
                             self.gauges.set_targets(&self.snapshot.machines);
                         }
+                        if deltas_applied > 0 || self.tick_count.is_multiple_of(3) {
+                            let url = self.url.clone();
+                            return crate::shell::entry::async_task(
+                                async move { crate::client::fetch_fleet_pulse(&url).await },
+                                move |pulse| crate::shell::Message::FleetPulseLoaded(ep_gen, pulse),
+                            );
+                        }
                         iced::Task::none()
                     }
                     crate::core::DeltaApplyOutcome::FullResyncRequired { .. } => {
@@ -226,6 +233,24 @@ impl crate::shell::CockpitApp {
                 self.reconcile_active_hc_connection()
             }
         }
+    }
+
+    pub(crate) fn on_fleet_pulse_loaded(
+        &mut self,
+        ep_gen: u64,
+        pulse: Option<crate::core::FleetPulseSnapshot>,
+    ) -> iced::Task<crate::shell::Message> {
+        if ep_gen != self.endpoint_gen {
+            return iced::Task::none();
+        }
+        if let Some(mut next_pulse) = pulse {
+            next_pulse.enforce_bounds();
+            if next_pulse.observed_at_ms > self.snapshot.observed_at_ms {
+                self.snapshot.observed_at_ms = next_pulse.observed_at_ms;
+            }
+            self.snapshot.fleet_pulse = Some(next_pulse);
+        }
+        iced::Task::none()
     }
 
     pub(crate) fn on_sse_event_arrived(

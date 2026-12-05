@@ -52,8 +52,20 @@ impl crate::shell::CockpitApp {
             .iter()
             .filter(|pane| pane.machine.eq_ignore_ascii_case(&machine.name))
             .count();
+        let pulse_host = self.snapshot.host_pulse(&machine.name);
         let dot_color = host_status_color(p, machine);
-        let drift_label = format_drift_badge(machine, &self.hud.telemetry, now_ms);
+        let is_pulse_synced = pulse_host.is_some_and(crate::core::HostPulseSummary::is_synced);
+        let (drift_label, is_drifted) = if is_pulse_synced {
+            ("SYNCED".to_owned(), false)
+        } else {
+            (
+                format_drift_badge(machine, &self.hud.telemetry, now_ms),
+                machine
+                    .drift_state
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("drifted")),
+            )
+        };
         let cpu_pts = self.hud.telemetry.cpu_series(&machine.name);
         let mem_pts = self.hud.telemetry.mem_series(&machine.name);
         let cpu_val = machine.cpu_pct.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
@@ -92,7 +104,8 @@ impl crate::shell::CockpitApp {
                 })
         };
 
-        let header = crate::views::wrap_row(vec![
+        let mut header_items: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(7);
+        header_items.push(
             iced::widget::row![
                 crate::theme::status_dot(dot_color, 7.0),
                 iced::widget::button(
@@ -113,25 +126,45 @@ impl crate::shell::CockpitApp {
             .spacing(5)
             .align_y(iced::Alignment::Center)
             .into(),
-            iced::widget::text(format!(
-                "{}/{} SLOTS · {}P",
-                machine.free_slots, machine.cap_slots, panes_on_host
-            ))
-            .font(crate::views::FONT_MONO)
-            .size(9)
-            .color(p.muted_foreground)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
+        );
+        if let Some(hp) = pulse_host {
+            header_items.push(crate::views::signal_badge(
+                p,
+                hp.agents_tone(),
+                hp.format_agents_badge(),
+            ));
+            header_items.push(
+                iced::widget::text(format!("{} · {panes_on_host}P", hp.format_vms_badge()))
+                    .font(crate::views::FONT_MONO)
+                    .size(9)
+                    .color(p.muted_foreground)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+            let (cas_label, cas_tone) = hp.cas_badge();
+            header_items.push(crate::views::signal_badge(p, cas_tone, cas_label.to_owned()));
+        } else {
+            header_items.push(
+                iced::widget::text(format!(
+                    "{}/{} SLOTS · {}P",
+                    machine.free_slots, machine.cap_slots, panes_on_host
+                ))
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            );
+        }
+        header_items.push(
             iced::widget::text(drift_label)
                 .font(crate::views::FONT_MONO_BOLD)
                 .size(9)
-                .color(if machine.drift_state.as_deref() == Some("drifted") {
-                    p.warning
-                } else {
-                    p.success
-                })
+                .color(if is_drifted { p.warning } else { p.success })
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
+        );
+        header_items.push(
             iced::widget::button(
                 iced::widget::text(if is_paused { "RES" } else { "PAUSE" })
                     .font(crate::views::FONT_MONO_BOLD)
@@ -148,11 +181,12 @@ impl crate::shell::CockpitApp {
             .padding([4, 7])
             .on_press_maybe(pause_msg)
             .into(),
-        ])
-        .spacing(6.0)
-        .line_spacing(4.0);
+        );
+        let header = crate::views::wrap_row(header_items)
+            .spacing(6.0)
+            .line_spacing(4.0);
 
-        let sparks = iced::widget::row![
+        let cpu_ram = iced::widget::row![
             iced::widget::text("CPU")
                 .font(crate::views::FONT_MONO)
                 .size(9)
@@ -178,6 +212,38 @@ impl crate::shell::CockpitApp {
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center);
+
+        let mut spark_groups: Vec<iced::Element<'a, crate::shell::Message>> =
+            vec![cpu_ram.into()];
+        if let Some(hp) = pulse_host
+            && let Some(gpu_readout) = hp.format_gpu_vram_readout()
+        {
+            let bar_pct = f32::from(
+                hp.gpu_util_pct
+                    .or_else(|| hp.vram_util_pct())
+                    .unwrap_or(0)
+                    .min(100),
+            );
+            spark_groups.push(
+                iced::widget::row![
+                    iced::widget::text(gpu_readout)
+                        .font(crate::views::FONT_MONO_BOLD)
+                        .size(9)
+                        .color(p.info)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                    iced::widget::progress_bar(0.0..=100.0, bar_pct)
+                        .style(crate::theme::meter_bar_style(p, bar_pct))
+                        .width(iced::Length::Fixed(40.0))
+                        .height(iced::Length::Fixed(7.0)),
+                ]
+                .spacing(5)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        let sparks = crate::views::wrap_row(spark_groups)
+            .spacing(8.0)
+            .line_spacing(4.0);
 
         iced::widget::container(iced::widget::column![header, sparks].spacing(3))
             .padding([4, 8])
@@ -270,5 +336,5 @@ fn format_drift_badge(
             None => "DRIFT".to_owned(),
         };
     }
-    "SYNC".to_owned()
+    "SYNCED".to_owned()
 }

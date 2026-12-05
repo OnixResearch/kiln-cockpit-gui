@@ -40,9 +40,12 @@ pub use alpha::{CLAIM_WHOLE_MACHINE_RENEW_MINUTES, LaunchArgs};
 #[cfg(test)]
 pub use beta::parse_compute_provider_kind;
 pub use beta::{
-    AdmitWorkSpec, ApiTokenView, AttemptRow, AutoscaleDecisionView, COMPUTE_SCALE_PROVIDERS,
-    ComputeScaleInput, GreenFreshnessView, HerdrPaneMeta, HerdrScrollMetrics, LivePolicyView,
-    MANTLE_STATUS_SCHEMA_V1, MAX_DIFF_REASONS, MAX_RECENT_BUILDS, MachineConditionSummary,
+    ActiveAgentSummary, AdmitWorkSpec, ApiTokenView, AttemptRow, AutoscaleDecisionView,
+    COMPUTE_SCALE_PROVIDERS, ComputeScaleInput, DeployReceiptSummary, FLEET_PULSE_SCHEMA_V1,
+    FleetPulseSnapshot, GreenFreshnessView, HerdrPaneMeta, HerdrScrollMetrics, HostPulseSummary,
+    LatticeRunSummary, LivePolicyView, MANTLE_STATUS_SCHEMA_V1, MAX_DIFF_REASONS,
+    MAX_PULSE_ACTIVE_AGENTS, MAX_PULSE_DEPLOY_RECEIPTS, MAX_PULSE_HOSTS, MAX_PULSE_LATTICE_RUNS,
+    MAX_PULSE_SWARM_NEWS, MAX_PULSE_TOUCHED_SAMPLE, MAX_RECENT_BUILDS, MachineConditionSummary,
     MachineRow, MantleBuilderNode, MantleCacheDiffSummary, MantleLastBuildSummary,
     MantleProvenanceChain, MantleReproducibilityState, MantleStatusSnapshot, MergeQueueFilter,
     MergeQueueRowKind,
@@ -52,11 +55,11 @@ pub use beta::{
     MergeTrainEnqueueSpec, MergeTrainEntryView, MergeTrainEventView, MergeTrainMetricsView,
     MergeTrainNextBatchPreviewView, MergeTrainPathMatchRuleView, MergeTrainPolicySummaryView,
     MergeTrainSkippedPrPreviewView, MergeTrainStatusView, PathOverlapInfo, PrApprovalView,
-    ReconcilePlanSummary, RemediateApplySpec, RemediationPreview, WorkAdmitForm, WorkFilterQuery,
-    WorkItemMeta, WorkQueueCounts, WorkQueueSummary, WorkSortMode, WorkStatusFilter,
-    WorkloadIdentityView, build_compute_scale_payload, compute_provider_label,
+    ReconcilePlanSummary, RemediateApplySpec, RemediationPreview, SwarmNewsSummary, WorkAdmitForm,
+    WorkFilterQuery, WorkItemMeta, WorkQueueCounts, WorkQueueSummary, WorkSortMode,
+    WorkStatusFilter, WorkloadIdentityView, build_compute_scale_payload, compute_provider_label,
     compute_provider_wire_str, default_compute_scale_provider, pane_meta_key,
-    parse_mantle_status_json, validate_compute_scale_input, work_meta_key,
+    parse_fleet_pulse_json, parse_mantle_status_json, validate_compute_scale_input, work_meta_key,
 };
 pub use gamma::{
     CairnArtifactTab, CairnChangeDetailView, CairnChangeSummaryView, CairnCreateForm,

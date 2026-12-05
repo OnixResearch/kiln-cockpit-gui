@@ -36,6 +36,49 @@ pub fn extract_stream_payload(buf: &str, phase: StreamPhase) -> Option<String> {
     })
 }
 
+/// Extracts the first complete blank-line-delimited cockpit SSE frame (`event:` + `data:`)
+/// from `buf`, skipping comment/keepalive-only frames. Returns `None` while waiting for
+/// the trailing blank line when `phase == StreamPhase::Open`.
+#[must_use]
+pub fn extract_cockpit_sse_frame_bytes(buf: &[u8], phase: StreamPhase) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(buf).ok()?;
+    let mut current = String::new();
+    let mut has_event = false;
+    let mut has_data = false;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if has_event && has_data {
+                current.push_str("\n\n");
+                return Some(current.into_bytes());
+            }
+            current.clear();
+            has_event = false;
+            has_data = false;
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if line.starts_with("event:") {
+            has_event = true;
+        } else if line.starts_with("data:") {
+            has_data = true;
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+
+    if phase == StreamPhase::Ended && has_event && has_data {
+        current.push_str("\n\n");
+        return Some(current.into_bytes());
+    }
+    None
+}
+
 /// Derive the `ws://` / `wss://` form of the pane stream endpoint for
 /// upgrade-capable proxies. `None` for non-HTTP bases or invalid pane addresses.
 #[must_use]
@@ -137,4 +180,51 @@ pub async fn stream_watch_sse_line(base_url: &str, since_rv: u64) -> Result<Stri
 pub async fn stream_watch_sse_line(base_url: &str, since_rv: u64) -> Result<String, String> {
     let _unused = (base_url, since_rv);
     Err("streaming watch reads are browser-only; native uses /v1/watch polling".to_owned())
+}
+
+/// Reads the next complete typed SSE frame (`mantle_status`, `fleet_pulse`, `fleet_summary`,
+/// or `heartbeat`) from `GET {base_url}/api/cockpit/events` via browser `fetch` +
+/// `ReadableStreamDefaultReader`.
+#[cfg(target_arch = "wasm32")]
+pub async fn stream_cockpit_events_chunk(base_url: &str) -> Result<Vec<u8>, String> {
+    use wasm_bindgen::JsCast;
+    let base = crate::core::normalize_base_url(base_url);
+    let url = format!("{base}{}", crate::sse::COCKPIT_EVENTS_ROUTE);
+    let reader = open_watch_reader(&url).await?;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut outcome = Err(format!("GET {url}: stream ended without a cockpit SSE frame"));
+    for _ in 0..MAX_STREAM_CHUNKS {
+        let chunk = wasm_bindgen_futures::JsFuture::from(reader.read())
+            .await
+            .map_err(|e| js_error(&e))?;
+        let field =
+            |name: &str| js_sys::Reflect::get(&chunk, &wasm_bindgen::JsValue::from_str(name));
+        let is_done = field("done").ok().and_then(|v| v.as_bool()).unwrap_or(true);
+        let phase = if is_done {
+            StreamPhase::Ended
+        } else {
+            StreamPhase::Open
+        };
+        if let Ok(value) = field("value")
+            && let Some(array) = value.dyn_ref::<js_sys::Uint8Array>()
+        {
+            bytes.extend(array.to_vec());
+        }
+        if let Some(frame) = extract_cockpit_sse_frame_bytes(&bytes, phase) {
+            outcome = Ok(frame);
+            break;
+        }
+        if is_done || bytes.len() > MAX_STREAM_BYTES {
+            break;
+        }
+    }
+    let _cancel = reader.cancel();
+    outcome
+}
+
+/// Native builds use `wait_next_sse_event` (`ureq`); `ReadableStream` SSE reads are browser-only.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn stream_cockpit_events_chunk(base_url: &str) -> Result<Vec<u8>, String> {
+    let _unused = base_url;
+    Err("streaming cockpit SSE fetch reads are browser-only; native uses ureq SSE".to_owned())
 }

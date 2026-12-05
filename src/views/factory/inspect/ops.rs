@@ -15,40 +15,57 @@ pub(super) fn render_machine_action<'a>(
     let cpu_f = u16::try_from(m.cpu_pct.unwrap_or(0).min(100)).map_or(0.0, f32::from);
     let mem_f = u16::try_from(m.mem_pct.unwrap_or(0).min(100)).map_or(0.0, f32::from);
 
+    let pulse_host = app.snapshot.host_pulse(&m.name);
+    let slot_or_agents = pulse_host.map_or_else(
+        || format!("SLOTS {}", crate::core::upgrade::format_slots_label(m)),
+        crate::core::HostPulseSummary::format_agents_badge,
+    );
+
     let mut col = iced::widget::column![
         iced::widget::text(&m.name)
             .font(crate::views::FONT_MONO_BOLD)
             .size(13)
-            .color(p.foreground),
+            .color(p.foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
         iced::widget::text(format!(
-            "HEALTH {} · SLOTS {} · TAINTS {}",
+            "HEALTH {} · {slot_or_agents} · TAINTS {}",
             m.health.to_uppercase(),
-            crate::core::upgrade::format_slots_label(m),
             m.taint_count
         ))
         .font(crate::views::FONT_MONO)
         .size(10)
-        .color(p.muted_foreground),
-        iced::widget::row![
-            iced::widget::text(format!("CPU {}%", m.cpu_pct.unwrap_or(0)))
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(10),
-            crate::views::chrome::render_sparkline(p, cpu_pts, cpu_f, 110.0, 22.0),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
-        iced::widget::row![
-            iced::widget::text(format!("RAM {}%", m.mem_pct.unwrap_or(0)))
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(10),
-            crate::views::chrome::render_sparkline(p, mem_pts, mem_f, 110.0, 22.0),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
-        host_control_buttons(p, is_paused, m.draining, pause_msg, drain_msg),
+        .color(p.muted_foreground)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
     ]
     .spacing(8)
     .width(iced::Length::Fill);
+
+    if let Some(hp) = pulse_host {
+        col = col.push(crate::views::machines::mission::render_host_pulse_strip(p, hp));
+    }
+
+    col = col
+        .push(
+            iced::widget::row![
+                iced::widget::text(format!("CPU {}%", m.cpu_pct.unwrap_or(0)))
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10),
+                crate::views::chrome::render_sparkline(p, cpu_pts, cpu_f, 110.0, 22.0),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        )
+        .push(
+            iced::widget::row![
+                iced::widget::text(format!("RAM {}%", m.mem_pct.unwrap_or(0)))
+                    .font(crate::views::FONT_MONO_BOLD)
+                    .size(10),
+                crate::views::chrome::render_sparkline(p, mem_pts, mem_f, 110.0, 22.0),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        )
+        .push(host_control_buttons(p, is_paused, m.draining, pause_msg, drain_msg));
 
     if let Some(detail) = &m.drift_detail {
         col = col.push(crate::views::chrome::copy_chip(

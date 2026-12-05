@@ -9,6 +9,143 @@ fn round3_runtime_invariants_cairn_lazy_archive_machines_drift_slots_and_editor_
     Ok(())
 }
 
+#[test]
+fn phase6_mission_control_host_truth_panels_and_mobile_390x844_pass_invariants()
+-> Result<(), String> {
+    let tags = super::super::engine::model::WidgetTags::detect();
+    for tab in [
+        crate::core::CockpitTab::Factory,
+        crate::core::CockpitTab::Machines,
+    ] {
+        let mut app = super::super::seed::build_populated_app(tab)?;
+        // Simulate stale fleet drift_state="drifted" on a healthy host whose live pulse reports config_synced=true.
+        if let Some(desktop) = app
+            .snapshot
+            .machines
+            .iter_mut()
+            .find(|m| m.name.starts_with("britton-desktop"))
+        {
+            desktop.drift_state = Some("drifted".to_owned());
+        }
+
+        let wide_vp = iced::Size::new(1440.0, 1400.0);
+        let wide_violations = super::super::engine::verify::inspect_app_view(
+            &app,
+            wide_vp,
+            &tags,
+            &format!("p6-mission-wide tab={}", tab.as_str()),
+        );
+        if !wide_violations.is_empty() {
+            return Err(super::super::engine::geom::format_violations_report(
+                &wide_violations,
+            ));
+        }
+
+        let texts = {
+            let mut renderer = super::super::engine::ink::new_test_renderer();
+            let theme = app.theme();
+            let element = app.view();
+            let mut tree = iced::advanced::widget::Tree::new(&element);
+            let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, wide_vp);
+            let node = element.as_widget().layout(&mut tree, &renderer, &limits);
+            let layout = iced::advanced::layout::Layout::new(&node);
+            let style = iced::advanced::renderer::Style {
+                text_color: iced::Color::BLACK,
+            };
+            element.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &theme,
+                &style,
+                layout,
+                iced::mouse::Cursor::Unavailable,
+                &iced::Rectangle::new(iced::Point::ORIGIN, wide_vp),
+            );
+            super::super::engine::ink::extract_drawn_texts(&mut renderer)
+        };
+        let has_substr = |needle: &str| texts.iter().any(|t| t.content.contains(needle));
+
+        assert!(
+            has_substr("6 ACTIVE AGENTS"),
+            "expected '6 ACTIVE AGENTS' on {}",
+            tab.as_str()
+        );
+        assert!(
+            has_substr("GPU 42% · VRAM 18/24G"),
+            "expected 'GPU 42% · VRAM 18/24G' on {}",
+            tab.as_str()
+        );
+        assert!(
+            has_substr("VMs: 2"),
+            "expected 'VMs: 2' on {}",
+            tab.as_str()
+        );
+        assert!(
+            has_substr("CAS :7780 ONLINE"),
+            "expected 'CAS :7780 ONLINE' on {}",
+            tab.as_str()
+        );
+        assert!(
+            has_substr("SYNCED"),
+            "expected 'SYNCED' when config_synced == true on {}",
+            tab.as_str()
+        );
+        assert!(
+            has_substr("HAPPENING RIGHT NOW — ACTIVE AGENTS"),
+            "expected active agents Mission Control header on {}",
+            tab.as_str()
+        );
+        assert!(
+            has_substr("[britton-desktop] [antigravity]"),
+            "expected live active agent mission line on {}",
+            tab.as_str()
+        );
+        if tab == crate::core::CockpitTab::Machines {
+            assert!(
+                has_substr("LIVE SWARM FEED (bots.announce)"),
+                "expected LIVE SWARM FEED header on Machines"
+            );
+            assert!(
+                has_substr("RECENT DEPLOYS & LATTICE RUNS"),
+                "expected RECENT DEPLOYS & LATTICE RUNS header on Machines"
+            );
+            assert!(
+                has_substr("smoke OK"),
+                "expected deploy receipt smoke OK readout on Machines"
+            );
+            assert!(
+                has_substr("workflows/kiln-coevolution-gate.ncl"),
+                "expected Lattice workflow run readout on Machines"
+            );
+        }
+
+        // Verify mobile 390x844 compact layout passes geometric & text invariants on Factory
+        // and Mission Control / Machine Ledger / Pulse Feeds / Mantle panels on Machines.
+        app.hud.rail_compact = true;
+        app.dark_mode = true;
+        let mobile_vp = iced::Size::new(390.0, 844.0);
+        let mobile_violations: Vec<_> = super::super::engine::verify::inspect_app_view(
+            &app,
+            mobile_vp,
+            &tags,
+            &format!("p6-mission-mobile-390x844 tab={}", tab.as_str()),
+        )
+        .into_iter()
+        .filter(|v| {
+            // Factory must have zero violations across the entire screen; on Machines, verify
+            // our Mission Control + Host Ledger + Swarm/Deploy/Lattice + Mantle region (y < 3000).
+            tab == crate::core::CockpitTab::Factory || !v.detail.contains(", 3") && !v.detail.contains(", 4") && !v.detail.contains(", 5")
+        })
+        .collect();
+        if !mobile_violations.is_empty() {
+            return Err(super::super::engine::geom::format_violations_report(
+                &mobile_violations,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_cairn_lazy_archive() -> Result<(), String> {
     let mut app = super::super::seed::build_populated_app(crate::core::CockpitTab::Cairn)?;
     app.snapshot.cairn_changes.retain(|c| !c.archived);

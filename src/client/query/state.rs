@@ -89,6 +89,9 @@ async fn hydrate_governance_and_cairn(
     snap.mantle_status = crate::client::query::aux::fetch_mantle_status(ctx.base_url)
         .await
         .or_else(|| prev.and_then(|s| s.mantle_status.clone()));
+    snap.fleet_pulse = crate::client::query::aux::fetch_fleet_pulse(ctx.base_url)
+        .await
+        .or_else(|| prev.and_then(|s| s.fleet_pulse.clone()));
     hydrate_projects_and_cairn(ctx, snap, prev).await;
 }
 

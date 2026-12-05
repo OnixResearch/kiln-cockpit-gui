@@ -14,6 +14,7 @@ pub enum Message {
     WatchChecked(u64, crate::client::WatchStepOutcome),
     SseEventArrived(u64, Result<String, String>),
     CockpitSseChunkArrived(u64, Result<Vec<u8>, String>),
+    FleetPulseLoaded(u64, Option<crate::core::FleetPulseSnapshot>),
     TriggerMantleCanary,
     TriggerMantleProjectBuild(String),
     MantleTriggerFinished(u64, Result<String, String>),

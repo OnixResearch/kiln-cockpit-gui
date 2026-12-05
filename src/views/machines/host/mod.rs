@@ -99,11 +99,36 @@ impl crate::shell::CockpitApp {
                 .height(iced::Length::Fixed(ROW_HEIGHT))
                 .into()
         };
-        if self.hud.expanded_host.as_deref() == Some(machine.name.as_str()) {
-            iced::widget::column![row, self.view_ledger_detail(p, machine, auth)].into()
-        } else {
-            row
+        let pulse_strip: Option<iced::Element<'a, crate::shell::Message>> = self
+            .snapshot
+            .host_pulse(&machine.name)
+            .filter(|hp| {
+                hp.ready
+                    || hp.active_agents > 0
+                    || hp.gpu_util_pct.is_some()
+                    || hp.active_vms > 0
+                    || hp.cas_http_online
+            })
+            .map(|hp| {
+                iced::widget::container(super::mission::render_host_pulse_strip(p, hp))
+                    .padding(iced::Padding {
+                        top: 2.0,
+                        right: 12.0,
+                        bottom: 6.0,
+                        left: if self.hud.rail_compact { 10.0 } else { 28.0 },
+                    })
+                    .width(iced::Length::Fill)
+                    .into()
+            });
+
+        let mut entry = iced::widget::column![row];
+        if let Some(strip) = pulse_strip {
+            entry = entry.push(strip);
         }
+        if self.hud.expanded_host.as_deref() == Some(machine.name.as_str()) {
+            entry = entry.push(self.view_ledger_detail(p, machine, auth));
+        }
+        entry.into()
     }
 
     fn ledger_cells<'a>(
@@ -123,7 +148,7 @@ impl crate::shell::CockpitApp {
         if is_medium {
             line = line
                 .push(cell(self.ledger_drift_chip(p, machine, now_ms), COL_DRIFT))
-                .push(cell(Self::ledger_slots_text(p, machine), COL_SLOTS));
+                .push(cell(self.ledger_slots_text(p, machine), COL_SLOTS));
         }
         if tier == Tier::Wide {
             line = line.push(cell(Self::ledger_rev_chip(p, machine), COL_REV));

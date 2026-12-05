@@ -12,6 +12,7 @@ impl crate::shell::CockpitApp {
         if ep_gen != self.endpoint_gen {
             return iced::Task::none();
         }
+        self.sse_listening = false;
         let chunk = match res {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -47,7 +48,8 @@ impl crate::shell::CockpitApp {
         if applied_any {
             self.sse_live = self.sse_state.is_live();
         }
-        iced::Task::none()
+        self.arm_event_stream(ep_gen)
+            .unwrap_or_else(iced::Task::none)
     }
 
     /// Triggers an on-demand Mantle canary build via `POST /api/mantle/canary`.

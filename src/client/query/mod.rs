@@ -7,7 +7,7 @@ pub(crate) mod queue;
 pub(crate) mod state;
 pub(crate) mod view;
 
-pub use aux::{fetch_archived_cairn_changes, fetch_cairn_detail};
+pub use aux::{fetch_archived_cairn_changes, fetch_cairn_detail, fetch_fleet_pulse};
 pub use nodes::{
     WindowsBatch, fetch_hc_connections, fetch_panes_for_connection_fresh,
     fetch_windows_for_connection,

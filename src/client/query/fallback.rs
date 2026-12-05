@@ -10,6 +10,7 @@ struct LegacyAuxData {
     merge_train: Option<crate::core::MergeTrainStatusView>,
     workload_identity: Option<crate::core::WorkloadIdentityView>,
     mantle_status: Option<crate::core::MantleStatusSnapshot>,
+    fleet_pulse: Option<crate::core::FleetPulseSnapshot>,
     projects: Vec<crate::core::ProjectRecordView>,
     cairn_changes: Vec<crate::core::CairnChangeSummaryView>,
     whoami: Option<kiln_fleet_core::wire_types::CallerWhoamiDto>,
@@ -50,6 +51,9 @@ async fn fetch_legacy_aux(
     let mantle_status = crate::client::query::aux::fetch_mantle_status(ctx.base_url)
         .await
         .or_else(|| prev.and_then(|s| s.mantle_status.clone()));
+    let fleet_pulse = crate::client::query::aux::fetch_fleet_pulse(ctx.base_url)
+        .await
+        .or_else(|| prev.and_then(|s| s.fleet_pulse.clone()));
     let projects =
         match crate::client::query::aux::fetch_projects_conditional(ctx.base_url, ctx.prefix).await
         {
@@ -81,6 +85,7 @@ async fn fetch_legacy_aux(
             merge_train,
             workload_identity,
             mantle_status,
+            fleet_pulse,
             projects,
             cairn_changes,
             ..LegacyAuxData::default()
@@ -246,6 +251,7 @@ fn assemble_legacy_snapshot(
         merge_train: aux.merge_train,
         workload_identity: aux.workload_identity,
         mantle_status: aux.mantle_status,
+        fleet_pulse: aux.fleet_pulse,
         projects: aux.projects,
         cairn_changes: aux.cairn_changes,
         whoami: aux.whoami,

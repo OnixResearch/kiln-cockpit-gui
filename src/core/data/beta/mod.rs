@@ -4,6 +4,7 @@ mod anvil;
 mod forge;
 mod mantle;
 mod prism;
+mod pulse;
 mod ridge;
 mod vault;
 
@@ -25,6 +26,12 @@ pub use mantle::{
 pub use prism::{
     ApiTokenView, AttemptRow, HerdrPaneMeta, HerdrScrollMetrics, MachineConditionSummary,
     MachineRow, PrApprovalView, ReconcilePlanSummary, pane_meta_key,
+};
+pub use pulse::{
+    ActiveAgentSummary, DeployReceiptSummary, FLEET_PULSE_SCHEMA_V1, FleetPulseSnapshot,
+    HostPulseSummary, LatticeRunSummary, MAX_PULSE_ACTIVE_AGENTS, MAX_PULSE_DEPLOY_RECEIPTS,
+    MAX_PULSE_HOSTS, MAX_PULSE_LATTICE_RUNS, MAX_PULSE_SWARM_NEWS, MAX_PULSE_TOUCHED_SAMPLE,
+    SwarmNewsSummary, parse_fleet_pulse_json,
 };
 pub use ridge::{
     MergeTrainConflictLocationView, MergeTrainEventView, MergeTrainNextBatchPreviewView,
