@@ -45,7 +45,25 @@ fn identity_palettes_meet_wcag_aa_contrast_and_square_geometry() {
             assert_ne!(bg, super::tokens::BRAND_RED);
         }
     }
-    // Square geometry: border radius is strictly 0.
+    // Square geometry helper stays strictly 0; rounded helper applies the requested radius.
     let border = super::tokens::square_border(super::tokens::BRAND_RED, 1.0);
     assert_eq!(border.radius, iced::border::Radius::from(0.0));
+    let panel_border = super::tokens::rounded_border(
+        super::tokens::KilnPalette::dark().border,
+        1.0,
+        super::tokens::PANEL_RADIUS,
+    );
+    assert_eq!(
+        panel_border.radius,
+        iced::border::Radius::from(super::tokens::PANEL_RADIUS)
+    );
+    assert_eq!(
+        super::tokens::KilnPalette::dark().background,
+        super::tokens::hex(0x0B0E14)
+    );
+    assert_eq!(
+        super::tokens::KilnPalette::light().background,
+        super::tokens::hex(0xF6F8FB)
+    );
+    assert_eq!(super::tokens::BRAND_ORANGE, super::tokens::hex(0xF97316));
 }

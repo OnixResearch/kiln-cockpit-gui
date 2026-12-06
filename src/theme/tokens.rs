@@ -25,26 +25,33 @@ pub const fn hex_alpha(rgb: u32, alpha: f32) -> iced::Color {
     color
 }
 
-/// NASA Red (PMS 179) — strictly reserved for brand mark, title rule, and active rail mark.
-pub const BRAND_RED: iced::Color = hex(kiln_ui_core::identity::BRAND_RED);
+/// Kiln Brand Orange (`#F97316`) — reserved for brand mark, title accent, and active rail pill.
+pub const BRAND_ORANGE: iced::Color = hex(0xF97316);
+/// Legacy alias kept for view compatibility; unified on Kiln Brand Orange (`#F97316`).
+pub const BRAND_RED: iced::Color = BRAND_ORANGE;
 /// Brand mark kiln door (idle).
-pub const BRAND_DOOR_IDLE: iced::Color = hex(kiln_ui_core::identity::BRAND_DOOR_IDLE);
+pub const BRAND_DOOR_IDLE: iced::Color = hex(0x0B0E14);
 /// Brand mark kiln door (live firing work).
-pub const BRAND_DOOR_LIVE: iced::Color = hex(kiln_ui_core::identity::BRAND_DOOR_LIVE);
+pub const BRAND_DOOR_LIVE: iced::Color = hex(0xFDE047);
 
-/// Always-dark navigation rail tokens (`--sidebar`).
-pub const SIDEBAR_BG: iced::Color = hex(kiln_ui_core::identity::SIDEBAR_BG);
-pub const SIDEBAR_SURFACE: iced::Color = hex(0x141414);
-pub const SIDEBAR_HOVER: iced::Color = hex(0x1D1D1D);
-pub const SIDEBAR_BORDER: iced::Color = hex(0x262626);
-pub const SIDEBAR_FG: iced::Color = from_kiln_rgb(kiln_ui_core::identity::DARK_PALETTE.foreground);
-pub const SIDEBAR_MUTED: iced::Color = hex(0x9A9A9A);
+/// Always-dark Carbon-Obsidian navigation rail tokens.
+pub const SIDEBAR_BG: iced::Color = hex(0x080B10);
+pub const SIDEBAR_SURFACE: iced::Color = hex(0x171E2C);
+pub const SIDEBAR_HOVER: iced::Color = hex(0x121722);
+pub const SIDEBAR_BORDER: iced::Color = hex(0x232D40);
+pub const SIDEBAR_FG: iced::Color = hex(0xF1F5F9);
+pub const SIDEBAR_MUTED: iced::Color = hex(0x94A3B8);
 
-/// Always-dark log/terminal/code editor tokens (`--editor-*`).
-pub const EDITOR_BG: iced::Color = hex(kiln_ui_core::identity::EDITOR_BG);
-pub const EDITOR_FG: iced::Color = hex(kiln_ui_core::identity::EDITOR_FG);
-pub const EDITOR_MUTED: iced::Color = hex(kiln_ui_core::identity::EDITOR_MUTED_FG);
-pub const EDITOR_BORDER: iced::Color = from_kiln_rgb(kiln_ui_core::identity::DARK_PALETTE.border);
+/// Always-dark log/terminal/code editor tokens.
+pub const EDITOR_BG: iced::Color = hex(0x090C12);
+pub const EDITOR_FG: iced::Color = hex(0xF1F5F9);
+pub const EDITOR_MUTED: iced::Color = hex(0x94A3B8);
+pub const EDITOR_BORDER: iced::Color = hex(0x232D40);
+
+/// Soft corner radii for Swiss-Industrial Mission Control surfaces.
+pub const PANEL_RADIUS: f32 = 6.0;
+pub const CONTROL_RADIUS: f32 = 4.0;
+pub const INPUT_RADIUS: f32 = 6.0;
 
 /// Complete semantic palette sourced from `kiln_ui_core::identity`.
 #[derive(Clone, Copy, Debug)]
@@ -75,49 +82,66 @@ pub struct KilnPalette {
 }
 
 impl KilnPalette {
+    /// Light mode: refined warm alabaster (`#F6F8FB`) canvas, crisp `#FFFFFF` cards,
+    /// soft slate `#D4DCE8` hairlines, and high-contrast slate ink.
     #[must_use]
-    const fn from_identity(
-        dark: bool,
-        pal: &'static kiln_ui_core::identity::KilnIdentityPalette,
-        shadow_alpha: f32,
-    ) -> Self {
+    pub const fn light() -> Self {
         Self {
-            dark,
-            identity: pal,
-            background: from_kiln_rgb(pal.background),
-            foreground: from_kiln_rgb(pal.foreground),
-            muted: from_kiln_rgb(pal.muted),
-            muted_foreground: from_kiln_rgb(pal.muted_foreground),
-            secondary: from_kiln_rgb(pal.secondary),
-            accent: from_kiln_rgb(pal.accent),
-            list_hover: from_kiln_rgb(pal.list_hover),
-            border: from_kiln_rgb(pal.border),
-            border_emphasis: from_kiln_rgb(pal.border_emphasis),
-            frame: from_kiln_rgb(pal.frame),
-            primary: from_kiln_rgb(pal.primary),
-            primary_hover: from_kiln_rgb(pal.primary_hover),
-            primary_foreground: from_kiln_rgb(pal.primary_foreground),
-            success: from_kiln_rgb(pal.success),
-            danger: from_kiln_rgb(pal.danger),
-            danger_bg: from_kiln_rgb(pal.danger_background),
-            info: from_kiln_rgb(pal.info),
-            info_bg: from_kiln_rgb(pal.info_background),
-            warning: from_kiln_rgb(pal.warning),
-            warning_bg: from_kiln_rgb(pal.warning_background),
-            shadow_color: hex_alpha(0x000000, shadow_alpha),
+            dark: false,
+            identity: &kiln_ui_core::identity::LIGHT_PALETTE,
+            background: hex(0xF6F8FB),
+            foreground: hex(0x0F172A),
+            muted: from_kiln_rgb(kiln_ui_core::identity::LIGHT_PALETTE.muted),
+            muted_foreground: hex(0x475569),
+            secondary: hex(0xFFFFFF),
+            accent: hex(0xE2E8F0),
+            list_hover: hex(0xF1F5F9),
+            border: hex(0xD4DCE8),
+            border_emphasis: hex(0x94A3B8),
+            frame: hex(0xD4DCE8),
+            primary: hex(0x0F172A),
+            primary_hover: hex(0x1E293B),
+            primary_foreground: hex(0xFFFFFF),
+            success: hex(0x166534),
+            danger: hex(0xBE123C),
+            danger_bg: hex(0xFFF1F2),
+            info: hex(0x0369A1),
+            info_bg: hex(0xF0F9FF),
+            warning: hex(0xB45309),
+            warning_bg: hex(0xFFFBEB),
+            shadow_color: hex_alpha(0x0F172A, 0.12),
         }
     }
 
-    /// Light mode: crisp ink on white paper panels over `#ececec` canvas.
-    #[must_use]
-    pub const fn light() -> Self {
-        Self::from_identity(false, &kiln_ui_core::identity::LIGHT_PALETTE, 0.16)
-    }
-
-    /// Dark mode: exact `identity.css` dark inversion (`#0a0a0a` canvas / `#121212` panels).
+    /// Dark mode: Carbon-Obsidian Mission Control (`#0B0E14` canvas, `#121722` elevated panels,
+    /// `#171E2C` recessed strips, `#232D40` subtle hairlines, luminous semantic accents).
     #[must_use]
     pub const fn dark() -> Self {
-        Self::from_identity(true, &kiln_ui_core::identity::DARK_PALETTE, 0.72)
+        Self {
+            dark: true,
+            identity: &kiln_ui_core::identity::DARK_PALETTE,
+            background: hex(0x0B0E14),
+            foreground: hex(0xF1F5F9),
+            muted: hex(0x171E2C),
+            muted_foreground: hex(0x94A3B8),
+            secondary: hex(0x121722),
+            accent: hex(0x1E2738),
+            list_hover: hex(0x1A2233),
+            border: hex(0x232D40),
+            border_emphasis: hex(0x64748B),
+            frame: hex(0x232D40),
+            primary: hex(0xF1F5F9),
+            primary_hover: hex(0xFFFFFF),
+            primary_foreground: hex(0x0B0E14),
+            success: hex(0x22C55E),
+            danger: hex(0xF43F5E),
+            danger_bg: hex(0x240D15),
+            info: hex(0x38BDF8),
+            info_bg: hex(0x0B2030),
+            warning: hex(0xF59E0B),
+            warning_bg: hex(0x261A09),
+            shadow_color: hex_alpha(0x000000, 0.55),
+        }
     }
 
     #[must_use]
@@ -134,8 +158,31 @@ impl KilnPalette {
         self,
         tone: kiln_ui_core::identity::SignalTone,
     ) -> (iced::Color, iced::Color) {
-        let (fg, bg) = self.identity.signal_pair(tone);
-        (from_kiln_rgb(fg), from_kiln_rgb(bg))
+        if self.dark {
+            match tone {
+                kiln_ui_core::identity::SignalTone::Success => (self.success, hex(0x0D2618)),
+                kiln_ui_core::identity::SignalTone::Danger => (self.danger, self.danger_bg),
+                kiln_ui_core::identity::SignalTone::Info => (self.info, self.info_bg),
+                kiln_ui_core::identity::SignalTone::Warning => (self.warning, self.warning_bg),
+                kiln_ui_core::identity::SignalTone::Queued
+                | kiln_ui_core::identity::SignalTone::Cancelled
+                | kiln_ui_core::identity::SignalTone::Unknown => {
+                    (self.muted_foreground, self.muted)
+                }
+            }
+        } else {
+            match tone {
+                kiln_ui_core::identity::SignalTone::Success => (self.success, hex(0xECFDF5)),
+                kiln_ui_core::identity::SignalTone::Danger => (self.danger, self.danger_bg),
+                kiln_ui_core::identity::SignalTone::Info => (self.info, self.info_bg),
+                kiln_ui_core::identity::SignalTone::Warning => (self.warning, self.warning_bg),
+                kiln_ui_core::identity::SignalTone::Queued
+                | kiln_ui_core::identity::SignalTone::Cancelled
+                | kiln_ui_core::identity::SignalTone::Unknown => {
+                    (self.muted_foreground, self.muted)
+                }
+            }
+        }
     }
 
     /// Build the root `iced::Theme` so default text/background inherit exact tokens.
@@ -143,9 +190,9 @@ impl KilnPalette {
     pub fn iced_theme(self) -> iced::Theme {
         iced::Theme::custom(
             if self.dark {
-                "Kiln Dark".to_owned()
+                "Kiln Carbon Obsidian".to_owned()
             } else {
-                "Kiln Paper".to_owned()
+                "Kiln Alabaster".to_owned()
             },
             iced::theme::Palette {
                 background: self.background,
@@ -158,13 +205,23 @@ impl KilnPalette {
     }
 }
 
-/// Square zero-radius border helper (`identity.css`: every radius tier is 0).
+/// Square zero-radius border helper.
 #[must_use]
 pub fn square_border(color: iced::Color, width: f32) -> iced::Border {
     iced::Border {
         color,
         width,
         radius: iced::border::Radius::from(0.0),
+    }
+}
+
+/// Rounded border helper for Mission Control panels, controls, and inputs.
+#[must_use]
+pub fn rounded_border(color: iced::Color, width: f32, radius: f32) -> iced::Border {
+    iced::Border {
+        color,
+        width,
+        radius: iced::border::Radius::from(radius),
     }
 }
 

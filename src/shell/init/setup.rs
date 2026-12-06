@@ -53,7 +53,7 @@ impl crate::shell::CockpitApp {
             modules,
             modules_drawer_open: false,
             tab,
-            dark_mode: false,
+            dark_mode: true,
             filter: String::new(),
             nudge_text: crate::core::DEFAULT_NUDGE_TEMPLATE.to_owned(),
             finalizer_reason: crate::core::DEFAULT_FORCE_CLEAR_REASON.to_owned(),

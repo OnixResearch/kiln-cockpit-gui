@@ -15,7 +15,7 @@ pub const fn button_style(
     }
 }
 
-/// Solid ink primary action (`--primary` / `--primary-foreground`, square 0 radius).
+/// Solid high-contrast primary action with crisp 4px rounded corners.
 pub fn primary_button_style(
     p: super::tokens::KilnPalette,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
@@ -23,19 +23,22 @@ pub fn primary_button_style(
         iced::widget::button::Status::Disabled => button_style(
             Some(iced::Background::Color(p.muted)),
             p.muted_foreground,
-            super::tokens::square_border(p.border, 1.0),
+            super::tokens::rounded_border(p.border, 1.0, super::tokens::CONTROL_RADIUS),
         ),
-        iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
-            button_style(
-                Some(iced::Background::Color(p.primary_hover)),
-                p.primary_foreground,
-                super::tokens::square_border(p.primary, 1.0),
-            )
-        }
+        iced::widget::button::Status::Hovered => button_style(
+            Some(iced::Background::Color(p.primary_hover)),
+            p.primary_foreground,
+            super::tokens::rounded_border(p.info, 1.0, super::tokens::CONTROL_RADIUS),
+        ),
+        iced::widget::button::Status::Pressed => button_style(
+            Some(iced::Background::Color(p.primary_hover)),
+            p.primary_foreground,
+            super::tokens::rounded_border(p.info, 1.0, super::tokens::CONTROL_RADIUS),
+        ),
         iced::widget::button::Status::Active => button_style(
             Some(iced::Background::Color(p.primary)),
             p.primary_foreground,
-            super::tokens::square_border(p.primary, 1.0),
+            super::tokens::rounded_border(p.primary, 1.0, super::tokens::CONTROL_RADIUS),
         ),
     }
 }
@@ -50,40 +53,41 @@ pub fn action_button_style(
             return button_style(
                 Some(iced::Background::Color(p.muted)),
                 p.muted_foreground,
-                super::tokens::square_border(p.border, 1.0),
+                super::tokens::rounded_border(p.border, 1.0, super::tokens::CONTROL_RADIUS),
             );
         }
         if primary {
-            let bg =
-                match status {
-                    iced::widget::button::Status::Hovered
-                    | iced::widget::button::Status::Pressed => p.primary_hover,
-                    iced::widget::button::Status::Active
-                    | iced::widget::button::Status::Disabled => p.primary,
-                };
+            let (bg, border_color) = match status {
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
+                    (p.primary_hover, p.info)
+                }
+                iced::widget::button::Status::Active | iced::widget::button::Status::Disabled => {
+                    (p.primary, p.primary)
+                }
+            };
             button_style(
                 Some(iced::Background::Color(bg)),
                 p.primary_foreground,
-                super::tokens::square_border(p.primary, 1.0),
+                super::tokens::rounded_border(border_color, 1.0, super::tokens::CONTROL_RADIUS),
             )
         } else {
-            let bg = match status {
-                iced::widget::button::Status::Hovered => p.muted,
-                iced::widget::button::Status::Pressed => p.accent,
+            let (bg, border_color) = match status {
+                iced::widget::button::Status::Hovered => (p.muted, p.border_emphasis),
+                iced::widget::button::Status::Pressed => (p.accent, p.info),
                 iced::widget::button::Status::Active | iced::widget::button::Status::Disabled => {
-                    p.secondary
+                    (p.secondary, p.frame)
                 }
             };
             button_style(
                 Some(iced::Background::Color(bg)),
                 p.foreground,
-                super::tokens::square_border(p.frame, 1.0),
+                super::tokens::rounded_border(border_color, 1.0, super::tokens::CONTROL_RADIUS),
             )
         }
     }
 }
 
-/// Paper secondary action (`--secondary` with 1px `--frame` border).
+/// Elevated secondary action (`--secondary` with subtle hairline border and tactile hover).
 pub fn secondary_button_style(
     p: super::tokens::KilnPalette,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
@@ -91,27 +95,27 @@ pub fn secondary_button_style(
         iced::widget::button::Status::Disabled => button_style(
             Some(iced::Background::Color(p.muted)),
             p.muted_foreground,
-            super::tokens::square_border(p.border, 1.0),
+            super::tokens::rounded_border(p.border, 1.0, super::tokens::CONTROL_RADIUS),
         ),
         iced::widget::button::Status::Hovered => button_style(
             Some(iced::Background::Color(p.muted)),
             p.foreground,
-            super::tokens::square_border(p.frame, 1.0),
+            super::tokens::rounded_border(p.border_emphasis, 1.0, super::tokens::CONTROL_RADIUS),
         ),
         iced::widget::button::Status::Pressed => button_style(
             Some(iced::Background::Color(p.accent)),
             p.foreground,
-            super::tokens::square_border(p.frame, 1.0),
+            super::tokens::rounded_border(p.info, 1.0, super::tokens::CONTROL_RADIUS),
         ),
         iced::widget::button::Status::Active => button_style(
             Some(iced::Background::Color(p.secondary)),
             p.foreground,
-            super::tokens::square_border(p.frame, 1.0),
+            super::tokens::rounded_border(p.frame, 1.0, super::tokens::CONTROL_RADIUS),
         ),
     }
 }
 
-/// Signal-crimson destructive action (`--danger` on `--danger-background`).
+/// Signal-coral destructive action (`--danger` on `--danger-background`).
 pub fn danger_button_style(
     p: super::tokens::KilnPalette,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
@@ -119,19 +123,19 @@ pub fn danger_button_style(
         iced::widget::button::Status::Disabled => button_style(
             Some(iced::Background::Color(p.muted)),
             p.muted_foreground,
-            super::tokens::square_border(p.border, 1.0),
+            super::tokens::rounded_border(p.border, 1.0, super::tokens::CONTROL_RADIUS),
         ),
         iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
             button_style(
                 Some(iced::Background::Color(p.danger)),
                 p.primary_foreground,
-                super::tokens::square_border(p.danger, 1.0),
+                super::tokens::rounded_border(p.danger, 1.0, super::tokens::CONTROL_RADIUS),
             )
         }
         iced::widget::button::Status::Active => button_style(
             Some(iced::Background::Color(p.danger_bg)),
             p.danger,
-            super::tokens::square_border(p.danger, 1.0),
+            super::tokens::rounded_border(p.danger, 1.0, super::tokens::CONTROL_RADIUS),
         ),
     }
 }
@@ -144,66 +148,74 @@ pub fn ghost_button_style(
         iced::widget::button::Status::Disabled => button_style(
             None,
             p.border_emphasis,
-            super::tokens::square_border(p.border, 1.0),
+            super::tokens::rounded_border(p.border, 1.0, super::tokens::CONTROL_RADIUS),
         ),
         iced::widget::button::Status::Hovered => button_style(
             Some(iced::Background::Color(p.list_hover)),
             p.foreground,
-            super::tokens::square_border(p.border, 1.0),
+            super::tokens::rounded_border(p.border_emphasis, 1.0, super::tokens::CONTROL_RADIUS),
         ),
         iced::widget::button::Status::Pressed => button_style(
             Some(iced::Background::Color(p.accent)),
             p.foreground,
-            super::tokens::square_border(p.border, 1.0),
+            super::tokens::rounded_border(p.info, 1.0, super::tokens::CONTROL_RADIUS),
         ),
         iced::widget::button::Status::Active => button_style(
             None,
             p.muted_foreground,
-            super::tokens::square_border(p.border, 1.0),
+            super::tokens::rounded_border(p.border, 1.0, super::tokens::CONTROL_RADIUS),
         ),
     }
 }
 
-/// Flat square table-row selector (`selected` highlights `--accent` with 1px `--frame` border).
+/// Rounded table-row selector (`selected` highlights `--accent` with luminous focus border).
 pub fn row_select_button_style(
     p: super::tokens::KilnPalette,
     selected: bool,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
     move |_theme, status| {
-        let (bg, border_color) = if selected {
-            (Some(iced::Background::Color(p.accent)), p.frame)
+        let (bg, border_color, border_width) = if selected {
+            (Some(iced::Background::Color(p.accent)), p.info, 1.0)
         } else {
             match status {
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
-                    (Some(iced::Background::Color(p.list_hover)), p.border)
-                }
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => (
+                    Some(iced::Background::Color(p.list_hover)),
+                    p.border,
+                    1.0,
+                ),
                 iced::widget::button::Status::Active | iced::widget::button::Status::Disabled => {
-                    (None, iced::Color::TRANSPARENT)
+                    (None, iced::Color::TRANSPARENT, 0.0)
                 }
             }
         };
         button_style(
             bg,
             p.foreground,
-            super::tokens::square_border(border_color, if selected { 1.0 } else { 0.0 }),
+            super::tokens::rounded_border(border_color, border_width, super::tokens::CONTROL_RADIUS),
         )
     }
 }
 
-/// Pitch-black sidebar navigation item (`active` highlights `#141414` + `#f0f0f0`).
+/// Carbon-Obsidian sidebar navigation item (`active` elevates `#171E2C` + crisp border).
 pub fn sidebar_nav_button_style(
     active: bool,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
     move |_theme, status| {
-        let bg = if active {
-            Some(iced::Background::Color(super::tokens::SIDEBAR_SURFACE))
+        let (bg, border_color, border_width) = if active {
+            (
+                Some(iced::Background::Color(super::tokens::SIDEBAR_SURFACE)),
+                super::tokens::SIDEBAR_BORDER,
+                1.0,
+            )
         } else {
             match status {
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
-                    Some(iced::Background::Color(super::tokens::SIDEBAR_HOVER))
-                }
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => (
+                    Some(iced::Background::Color(super::tokens::SIDEBAR_HOVER)),
+                    super::tokens::SIDEBAR_BORDER,
+                    1.0,
+                ),
                 iced::widget::button::Status::Active | iced::widget::button::Status::Disabled => {
-                    None
+                    (None, iced::Color::TRANSPARENT, 0.0)
                 }
             }
         };
@@ -214,27 +226,29 @@ pub fn sidebar_nav_button_style(
             } else {
                 super::tokens::SIDEBAR_MUTED
             },
-            super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
+            super::tokens::rounded_border(border_color, border_width, super::tokens::CONTROL_RADIUS),
         )
     }
 }
 
-/// Pitch-black sidebar utility control (endpoint toggle, sync, paper/ink switch).
+/// Carbon-Obsidian sidebar utility control (endpoint toggle, sync, paper/dark switch).
 pub fn sidebar_control_button_style()
 -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
     |_theme, status| {
-        let bg = match status {
-            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
-                super::tokens::SIDEBAR_HOVER
-            }
-            iced::widget::button::Status::Active | iced::widget::button::Status::Disabled => {
-                super::tokens::SIDEBAR_SURFACE
-            }
+        let (bg, border_color) = match status {
+            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => (
+                super::tokens::SIDEBAR_HOVER,
+                super::tokens::SIDEBAR_MUTED,
+            ),
+            iced::widget::button::Status::Active | iced::widget::button::Status::Disabled => (
+                super::tokens::SIDEBAR_SURFACE,
+                super::tokens::SIDEBAR_BORDER,
+            ),
         };
         button_style(
             Some(iced::Background::Color(bg)),
             super::tokens::SIDEBAR_FG,
-            super::tokens::square_border(super::tokens::SIDEBAR_BORDER, 1.0),
+            super::tokens::rounded_border(border_color, 1.0, super::tokens::CONTROL_RADIUS),
         )
     }
 }

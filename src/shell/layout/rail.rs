@@ -21,14 +21,14 @@ impl NavDensity {
 
 fn active_indicator_style(is_active: bool) -> iced::widget::container::Style {
     let fill = if is_active {
-        crate::theme::BRAND_RED
+        crate::theme::BRAND_ORANGE
     } else {
         iced::Color::TRANSPARENT
     };
     crate::theme::container_style(
         Some(iced::Background::Color(fill)),
         None,
-        crate::theme::square_border(fill, 0.0),
+        crate::theme::rounded_border(fill, 0.0, 2.0),
         crate::theme::no_shadow(),
     )
 }
@@ -180,7 +180,7 @@ impl crate::shell::CockpitApp {
         let is_active = self.tab == tab;
         let indicator = iced::widget::container(iced::widget::Space::new(
             iced::Length::Fixed(3.0),
-            iced::Length::Fixed(24.0),
+            iced::Length::Fixed(22.0),
         ))
         .style(move |_theme: &iced::Theme| active_indicator_style(is_active));
         let (content, padding) = match mode {
@@ -197,6 +197,7 @@ impl crate::shell::CockpitApp {
             .on_press(crate::shell::Message::SelectTab(tab));
 
         iced::widget::row![indicator, item_btn]
+            .spacing(4)
             .align_y(iced::Alignment::Center)
             .into()
     }
@@ -221,7 +222,7 @@ fn nav_label<'a>(
 
 fn nav_index<'a>(idx: usize, is_active: bool) -> iced::widget::Text<'a> {
     let color = if is_active {
-        crate::theme::BRAND_RED
+        crate::theme::BRAND_ORANGE
     } else {
         crate::theme::SIDEBAR_MUTED
     };
@@ -252,7 +253,7 @@ fn compact_item<'a>(
     is_active: bool,
 ) -> iced::Element<'a, crate::shell::Message> {
     let code_color = if is_active {
-        crate::theme::BRAND_RED
+        crate::theme::BRAND_ORANGE
     } else {
         crate::theme::SIDEBAR_FG
     };

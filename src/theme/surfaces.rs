@@ -58,7 +58,7 @@ pub fn framed_panel_style(
         container_style(
             Some(iced::Background::Color(p.secondary)),
             Some(p.foreground),
-            super::tokens::square_border(p.frame, 1.0),
+            super::tokens::rounded_border(p.frame, 1.0, super::tokens::PANEL_RADIUS),
             super::tokens::no_shadow(),
         )
     }
@@ -71,7 +71,16 @@ pub fn table_head_style(
         container_style(
             Some(iced::Background::Color(p.muted)),
             Some(p.muted_foreground),
-            super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
+            iced::Border {
+                color: iced::Color::TRANSPARENT,
+                width: 0.0,
+                radius: iced::border::Radius {
+                    top_left: 5.0,
+                    top_right: 5.0,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                },
+            },
             super::tokens::no_shadow(),
         )
     }
@@ -82,11 +91,12 @@ pub fn signal_badge_style(
     tone: kiln_ui_core::identity::SignalTone,
 ) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
     let (fg, bg) = p.signal(tone);
+    let border_color = iced::Color { a: 0.45, ..fg };
     move |_theme| {
         container_style(
             Some(iced::Background::Color(bg)),
             Some(fg),
-            super::tokens::square_border(fg, 1.0),
+            super::tokens::rounded_border(border_color, 1.0, super::tokens::CONTROL_RADIUS),
             super::tokens::no_shadow(),
         )
     }
@@ -97,11 +107,12 @@ pub fn connection_pill_style(
     live: bool,
 ) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
     let fg = if live { p.success } else { p.danger };
+    let border_color = iced::Color { a: 0.5, ..fg };
     move |_theme| {
         container_style(
             Some(iced::Background::Color(p.secondary)),
             Some(fg),
-            super::tokens::square_border(p.border_emphasis, 1.0),
+            super::tokens::rounded_border(border_color, 1.0, super::tokens::CONTROL_RADIUS),
             super::tokens::no_shadow(),
         )
     }
@@ -114,11 +125,11 @@ pub fn confirm_banner_style(
         container_style(
             Some(iced::Background::Color(p.warning_bg)),
             Some(p.warning),
-            super::tokens::square_border(p.warning, 1.0),
+            super::tokens::rounded_border(p.warning, 1.0, super::tokens::PANEL_RADIUS),
             iced::Shadow {
                 color: p.shadow_color,
-                offset: iced::Vector::new(4.0, 4.0),
-                blur_radius: 0.0,
+                offset: iced::Vector::new(0.0, 4.0),
+                blur_radius: 10.0,
             },
         )
     }
@@ -131,7 +142,7 @@ pub fn error_banner_style(
         container_style(
             Some(iced::Background::Color(p.danger_bg)),
             Some(p.danger),
-            super::tokens::square_border(p.danger, 1.0),
+            super::tokens::rounded_border(p.danger, 1.0, super::tokens::PANEL_RADIUS),
             super::tokens::no_shadow(),
         )
     }
@@ -144,7 +155,7 @@ pub fn notice_banner_style(
         container_style(
             Some(iced::Background::Color(p.info_bg)),
             Some(p.info),
-            super::tokens::square_border(p.info, 1.0),
+            super::tokens::rounded_border(p.info, 1.0, super::tokens::PANEL_RADIUS),
             super::tokens::no_shadow(),
         )
     }
@@ -155,7 +166,11 @@ pub fn terminal_panel_style() -> impl Fn(&iced::Theme) -> iced::widget::containe
         container_style(
             Some(iced::Background::Color(super::tokens::EDITOR_BG)),
             Some(super::tokens::EDITOR_FG),
-            super::tokens::square_border(super::tokens::EDITOR_BORDER, 1.0),
+            super::tokens::rounded_border(
+                super::tokens::EDITOR_BORDER,
+                1.0,
+                super::tokens::PANEL_RADIUS,
+            ),
             super::tokens::no_shadow(),
         )
     }

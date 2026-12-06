@@ -35,7 +35,38 @@ impl crate::shell::CockpitApp {
         if is_cmd_chord && let iced::keyboard::Key::Character(ch) = &key {
             return self.handle_cmd_character_shortcut(ch.as_str(), modifiers.shift());
         }
+        let is_plain_key =
+            !modifiers.control() && !modifiers.alt() && !modifiers.logo() && !modifiers.shift();
+        if is_plain_key
+            && !self.hud.palette_open
+            && !self.hud.chord_armed(crate::client::unix_now_ms())
+            && !self.is_text_entry_active()
+            && let iced::keyboard::Key::Character(ch) = &key
+            && let Some(task) = self.handle_plain_digit_tab_shortcut(ch.as_str())
+        {
+            return task;
+        }
         iced::Task::none()
+    }
+
+    fn is_text_entry_active(&self) -> bool {
+        self.tab == crate::core::CockpitTab::Egglog || self.editor_import_open
+    }
+
+    fn handle_plain_digit_tab_shortcut(
+        &mut self,
+        ch: &str,
+    ) -> Option<iced::Task<crate::shell::Message>> {
+        if !matches!(ch, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
+            return None;
+        }
+        let idx = ch.parse::<usize>().ok()?;
+        let target = self
+            .modules
+            .enabled_tabs()
+            .get(idx.checked_sub(1)?)
+            .copied()?;
+        Some(self.select_tab(target))
     }
 
     fn handle_escape_shortcut(&mut self) -> iced::Task<crate::shell::Message> {

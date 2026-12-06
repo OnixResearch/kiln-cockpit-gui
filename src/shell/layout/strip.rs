@@ -171,7 +171,7 @@ impl crate::shell::CockpitApp {
         ]
     }
 
-    /// Rail urgency pip: crimson on INBOX while open decisions are critical, amber on
+    /// Rail urgency pip: coral on INBOX/FACTORY/PANES while critical, amber on
     /// MACHINES while any host is overloaded or drifted.
     pub(super) fn nav_pip(
         &self,
@@ -184,11 +184,11 @@ impl crate::shell::CockpitApp {
                 .machines
                 .iter()
                 .any(|m| m.overloaded || !m.health.eq_ignore_ascii_case("available"))
-                .then_some(crate::theme::BRAND_RED),
+                .then_some(p.danger),
             crate::core::CockpitTab::Inbox => crate::core::upgrade::build_inbox_items(&self.snapshot)
                 .iter()
                 .any(|item| item.urgency == crate::core::upgrade::InboxUrgency::Critical)
-                .then_some(crate::theme::BRAND_RED),
+                .then_some(p.danger),
             crate::core::CockpitTab::Machines => self
                 .snapshot
                 .machines
@@ -205,7 +205,7 @@ impl crate::shell::CockpitApp {
                         matches!(low.as_str(), "blocked" | "needs_attention" | "error" | "failed")
                     })
                 })
-                .then_some(crate::theme::BRAND_RED),
+                .then_some(p.danger),
             crate::core::CockpitTab::Claims
             | crate::core::CockpitTab::Work
             | crate::core::CockpitTab::MergeQueue

@@ -5,14 +5,14 @@ pub fn input_style(
 ) -> impl Fn(&iced::Theme, iced::widget::text_input::Status) -> iced::widget::text_input::Style {
     move |_theme, status| {
         let border_color = match status {
-            iced::widget::text_input::Status::Focused => p.foreground,
-            iced::widget::text_input::Status::Hovered => p.frame,
+            iced::widget::text_input::Status::Focused => p.info,
+            iced::widget::text_input::Status::Hovered => p.border_emphasis,
             iced::widget::text_input::Status::Active
-            | iced::widget::text_input::Status::Disabled => p.border_emphasis,
+            | iced::widget::text_input::Status::Disabled => p.border,
         };
         iced::widget::text_input::Style {
             background: iced::Background::Color(p.secondary),
-            border: super::tokens::square_border(border_color, 1.0),
+            border: super::tokens::rounded_border(border_color, 1.0, super::tokens::INPUT_RADIUS),
             icon: p.muted_foreground,
             placeholder: p.muted_foreground,
             value: p.foreground,
@@ -25,14 +25,14 @@ pub fn editor_style()
 -> impl Fn(&iced::Theme, iced::widget::text_editor::Status) -> iced::widget::text_editor::Style {
     |_theme, status| {
         let border_color = match status {
-            iced::widget::text_editor::Status::Focused => super::tokens::SIDEBAR_FG,
+            iced::widget::text_editor::Status::Focused => super::tokens::KilnPalette::dark().info,
+            iced::widget::text_editor::Status::Hovered => super::tokens::SIDEBAR_MUTED,
             iced::widget::text_editor::Status::Active
-            | iced::widget::text_editor::Status::Hovered
             | iced::widget::text_editor::Status::Disabled => super::tokens::EDITOR_BORDER,
         };
         iced::widget::text_editor::Style {
             background: iced::Background::Color(super::tokens::EDITOR_BG),
-            border: super::tokens::square_border(border_color, 1.0),
+            border: super::tokens::rounded_border(border_color, 1.0, super::tokens::INPUT_RADIUS),
             icon: super::tokens::EDITOR_MUTED,
             placeholder: super::tokens::EDITOR_MUTED,
             value: super::tokens::EDITOR_FG,
@@ -63,7 +63,7 @@ fn axis_activity(status: iced::widget::scrollable::Status) -> (bool, bool) {
     }
 }
 
-/// NASA-1975 0px square scrollable style for main viewports.
+/// Sleek rounded scrollable style for main viewports.
 pub fn scrollable_style(
     p: super::tokens::KilnPalette,
 ) -> impl Fn(&iced::Theme, iced::widget::scrollable::Status) -> iced::widget::scrollable::Style {
@@ -74,11 +74,11 @@ pub fn scrollable_style(
             border: super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
             scroller: iced::widget::scrollable::Scroller {
                 color: if is_engaged {
-                    p.foreground
+                    p.muted_foreground
                 } else {
                     p.border_emphasis
                 },
-                border: super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
+                border: super::tokens::rounded_border(iced::Color::TRANSPARENT, 0.0, 3.0),
             },
         };
         iced::widget::scrollable::Style {
@@ -90,8 +90,8 @@ pub fn scrollable_style(
     }
 }
 
-/// Dark-surface 0px square scrollable style for pitch-black sidebar & terminal panels
-/// so Paper mode never renders a bright white scrollbar rail inside dark chrome.
+/// Dark-surface rounded scrollable style for Carbon-Obsidian sidebar & terminal panels
+/// so Light mode never renders a bright scrollbar rail inside dark chrome.
 pub fn sidebar_scrollable_style()
 -> impl Fn(&iced::Theme, iced::widget::scrollable::Status) -> iced::widget::scrollable::Style {
     |_theme, status| {
@@ -105,7 +105,7 @@ pub fn sidebar_scrollable_style()
                 } else {
                     super::tokens::SIDEBAR_BORDER
                 },
-                border: super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
+                border: super::tokens::rounded_border(iced::Color::TRANSPARENT, 0.0, 3.0),
             },
         };
         iced::widget::scrollable::Style {

@@ -1,15 +1,14 @@
-//! Authoritative Kiln NASA-1975 (`identity.css`) design system for `iced 0.13`.
+//! Authoritative Kiln Carbon-Obsidian Swiss-Industrial design system for `iced 0.13`.
 //!
-//! Mirrors `crates/kiln-dashboard/src/render/identity.css` and
-//! `crates/kiln-web-service/src/fleet.css` 1-to-1:
-//! - Paper & ink surfaces (`#ececec` canvas / `#ffffff` panels in light;
-//!   `#0a0a0a` / `#121212` in dark).
-//! - Always-dark pitch-black navigation rail (`#000000`) and terminal/log
-//!   panels (`#050505`).
-//! - NASA Identity Red (`#fc3d21`, PMS 179) strictly reserved for the Kiln
-//!   brand mark, `.kiln-rule` title index block, and active rail indicator.
-//! - Zero border radius (`0.0`) on every surface, card, control, meter, and
-//!   badge; hard offset shadow (`4px 4px 0`) reserved for overlays/confirmations.
+//! - Carbon-Obsidian dark default (`#0B0E14` canvas, `#121722` elevated panels,
+//!   `#171E2C` recessed strips, `#232D40` subtle hairlines) and refined Alabaster
+//!   light mode (`#F6F8FB` canvas, `#FFFFFF` cards, `#D4DCE8` slate hairlines).
+//! - Always-dark Carbon-Obsidian navigation rail (`#080B10`) and terminal/log
+//!   panels (`#090C12`).
+//! - Kiln Brand Orange (`#F97316`) reserved for the brand mark, title accent
+//!   pill, and active rail indicator.
+//! - Subtle rounded corners (`6px` panels/inputs, `4px` buttons/badges) with
+//!   tactile hover and focus highlights.
 
 mod chrome;
 mod fields;
@@ -31,8 +30,9 @@ pub use surfaces::{
     signal_badge_style, table_head_style, terminal_panel_style,
 };
 pub use tokens::{
-    BRAND_RED, EDITOR_FG, EDITOR_MUTED, KilnPalette, SIDEBAR_BG, SIDEBAR_FG, SIDEBAR_MUTED,
-    aligned_canvas_text, canvas_text, hex, hex_alpha, no_shadow, solid_stroke, square_border,
+    BRAND_ORANGE, BRAND_RED, CONTROL_RADIUS, EDITOR_FG, EDITOR_MUTED, INPUT_RADIUS, KilnPalette,
+    PANEL_RADIUS, SIDEBAR_BG, SIDEBAR_FG, SIDEBAR_MUTED, aligned_canvas_text, canvas_text, hex,
+    hex_alpha, no_shadow, rounded_border, solid_stroke, square_border,
 };
 pub use triggers::{
     action_button_style, button_style, danger_button_style, ghost_button_style,

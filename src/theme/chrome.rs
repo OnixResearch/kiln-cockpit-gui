@@ -41,37 +41,41 @@ pub fn brand_mark<'a, M: 'a>(firing: bool, size: f32) -> iced::Element<'a, M> {
         .align_y(iced::alignment::Vertical::Bottom)
         .style(|_theme: &iced::Theme| {
             super::surfaces::container_style(
-                Some(iced::Background::Color(super::tokens::BRAND_RED)),
+                Some(iced::Background::Color(super::tokens::BRAND_ORANGE)),
                 None,
-                super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
+                super::tokens::rounded_border(
+                    iced::Color::TRANSPARENT,
+                    0.0,
+                    super::tokens::PANEL_RADIUS,
+                ),
                 super::tokens::no_shadow(),
             )
         })
         .into()
 }
 
-/// Draw Kiln's `.kiln-rule`: heavy 2px ink rule anchored left by a 40×6px NASA Red block.
+/// Draw Kiln's `.kiln-rule`: subtle 1px hairline anchored left by a 40×4px Kiln-orange pill.
 pub fn title_rule<'a, M: 'a>(p: super::tokens::KilnPalette) -> iced::Element<'a, M> {
-    let red_block = iced::widget::container(iced::widget::Space::new(
+    let accent_pill = iced::widget::container(iced::widget::Space::new(
         iced::Length::Fixed(40.0),
-        iced::Length::Fixed(6.0),
+        iced::Length::Fixed(4.0),
     ))
     .style(|_theme: &iced::Theme| {
         super::surfaces::container_style(
-            Some(iced::Background::Color(super::tokens::BRAND_RED)),
+            Some(iced::Background::Color(super::tokens::BRAND_ORANGE)),
             None,
-            super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
+            super::tokens::rounded_border(iced::Color::TRANSPARENT, 0.0, 2.0),
             super::tokens::no_shadow(),
         )
     });
 
-    let ink_bar = iced::widget::container(iced::widget::Space::new(
+    let hairline_bar = iced::widget::container(iced::widget::Space::new(
         iced::Length::Fill,
-        iced::Length::Fixed(2.0),
+        iced::Length::Fixed(1.0),
     ))
     .style(move |_theme: &iced::Theme| {
         super::surfaces::container_style(
-            Some(iced::Background::Color(p.foreground)),
+            Some(iced::Background::Color(p.border)),
             None,
             super::tokens::square_border(iced::Color::TRANSPARENT, 0.0),
             super::tokens::no_shadow(),
@@ -79,8 +83,8 @@ pub fn title_rule<'a, M: 'a>(p: super::tokens::KilnPalette) -> iced::Element<'a,
     });
 
     iced::widget::row![
-        red_block,
-        iced::widget::column![iced::widget::Space::with_height(4.0), ink_bar]
+        accent_pill,
+        iced::widget::column![iced::widget::Space::with_height(3.0), hairline_bar]
             .width(iced::Length::Fill),
     ]
     .align_y(iced::Alignment::End)
@@ -129,7 +133,7 @@ pub fn sidebar_rule_style() -> impl Fn(&iced::Theme) -> iced::widget::rule::Styl
     }
 }
 
-/// Flat square `.fleet-mix-bar` style: `--foreground` ink normally, `--warning` >= 75%, `--danger` >= 90%.
+/// Rounded `.fleet-mix-bar` style: `--info` normally, `--warning` >= 75%, `--danger` >= 90%.
 pub fn meter_bar_style(
     p: super::tokens::KilnPalette,
     pct: f32,
@@ -139,11 +143,11 @@ pub fn meter_bar_style(
     } else if pct >= 75.0 {
         p.warning
     } else {
-        p.foreground
+        p.info
     };
     move |_theme| iced::widget::progress_bar::Style {
         background: iced::Background::Color(p.muted),
         bar: iced::Background::Color(fill),
-        border: super::tokens::square_border(p.border_emphasis, 1.0),
+        border: super::tokens::rounded_border(p.border, 1.0, 3.0),
     }
 }

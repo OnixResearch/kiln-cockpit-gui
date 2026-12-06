@@ -263,11 +263,7 @@ fn chord_pill<'a>(p: crate::theme::KilnPalette) -> iced::Element<'a, crate::shel
     .style(move |_theme: &iced::Theme| iced::widget::container::Style {
         text_color: Some(p.background),
         background: Some(iced::Background::Color(p.foreground)),
-        border: iced::Border {
-            color: p.foreground,
-            width: 1.0,
-            radius: iced::border::Radius::from(0.0),
-        },
+        border: crate::theme::rounded_border(p.foreground, 1.0, crate::theme::CONTROL_RADIUS),
         shadow: crate::theme::no_shadow(),
     })
     .into()

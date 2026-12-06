@@ -48,7 +48,7 @@ fn keyboard_shortcuts_respect_rio_focus_and_reject_alt_and_altgr() -> Result<(),
         iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
         iced::keyboard::Modifiers::empty(),
     )));
-    assert!(!app.dark_mode);
+    assert!(app.dark_mode, "Carbon-Obsidian dark mode is the default");
     assert!(!app.modules_drawer_open);
     assert_eq!(app.tab, crate::core::CockpitTab::Panes);
     assert_eq!(app.filter, "aspen3");
@@ -67,7 +67,7 @@ fn keyboard_shortcuts_respect_rio_focus_and_reject_alt_and_altgr() -> Result<(),
             iced::keyboard::Key::Character("m".into()),
             mods,
         )));
-        assert!(!app.dark_mode, "mods {mods:?} must not toggle dark_mode");
+        assert!(app.dark_mode, "mods {mods:?} must not toggle dark_mode");
         assert!(
             !app.modules_drawer_open,
             "mods {mods:?} must not toggle modules_drawer"
@@ -78,13 +78,95 @@ fn keyboard_shortcuts_respect_rio_focus_and_reject_alt_and_altgr() -> Result<(),
         iced::keyboard::Key::Character("d".into()),
         iced::keyboard::Modifiers::CTRL,
     )));
-    assert!(app.dark_mode);
+    assert!(!app.dark_mode, "Ctrl+D toggles from dark to light mode");
+    drop(app.update(crate::shell::Message::ToggleTheme));
+    assert!(app.dark_mode, "ToggleTheme toggles back to dark mode");
     let prev_tab = app.tab;
     drop(app.update(crate::shell::Message::KeyPressed(
         iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
         iced::keyboard::Modifiers::CTRL | iced::keyboard::Modifiers::SHIFT,
     )));
     assert_ne!(app.tab, prev_tab);
+    Ok(())
+}
+
+#[test]
+fn single_key_digits_switch_tabs_matching_sidebar_indices() -> Result<(), String> {
+    let mut app = make_cockpit(
+        crate::core::DEFAULT_LOCAL_URL,
+        crate::core::CockpitTab::Factory,
+    );
+    let expected = [
+        ("1", crate::core::CockpitTab::Factory),
+        ("2", crate::core::CockpitTab::Machines),
+        ("3", crate::core::CockpitTab::Inbox),
+        ("4", crate::core::CockpitTab::Claims),
+        ("5", crate::core::CockpitTab::Work),
+        ("6", crate::core::CockpitTab::MergeQueue),
+        ("7", crate::core::CockpitTab::Panes),
+        ("8", crate::core::CockpitTab::Cairn),
+        ("9", crate::core::CockpitTab::Editor),
+    ];
+    for (digit, tab) in expected {
+        drop(app.update(crate::shell::Message::KeyPressed(
+            iced::keyboard::Key::Character(digit.into()),
+            iced::keyboard::Modifiers::empty(),
+        )));
+        assert_eq!(app.tab, tab, "plain key '{digit}' must jump to {tab:?}");
+    }
+    // From Editor (9), plain '1' jumps back to Factory unless import box is open.
+    app.editor_import_open = true;
+    drop(app.update(crate::shell::Message::KeyPressed(
+        iced::keyboard::Key::Character("1".into()),
+        iced::keyboard::Modifiers::empty(),
+    )));
+    assert_eq!(
+        app.tab,
+        crate::core::CockpitTab::Editor,
+        "import box open must block plain digit navigation"
+    );
+    app.editor_import_open = false;
+    drop(app.update(crate::shell::Message::KeyPressed(
+        iced::keyboard::Key::Character("1".into()),
+        iced::keyboard::Modifiers::empty(),
+    )));
+    assert_eq!(app.tab, crate::core::CockpitTab::Factory);
+
+    // Alt or Shift modifiers must not trigger plain digit switching.
+    for mods in [
+        iced::keyboard::Modifiers::ALT,
+        iced::keyboard::Modifiers::SHIFT,
+    ] {
+        drop(app.update(crate::shell::Message::KeyPressed(
+            iced::keyboard::Key::Character("3".into()),
+            mods,
+        )));
+        assert_eq!(
+            app.tab,
+            crate::core::CockpitTab::Factory,
+            "mods {mods:?} must not trigger plain digit tab switch"
+        );
+    }
+
+    // Palette open must block plain digit switching.
+    app.hud.palette_open = true;
+    drop(app.update(crate::shell::Message::KeyPressed(
+        iced::keyboard::Key::Character("2".into()),
+        iced::keyboard::Modifiers::empty(),
+    )));
+    assert_eq!(app.tab, crate::core::CockpitTab::Factory);
+    app.hud.palette_open = false;
+
+    // Focused interactive Rio terminal must block plain digit switching.
+    app.tab = crate::core::CockpitTab::Panes;
+    app.rio_session = Some(make_headless_rio("ready\r\n")?);
+    app.rio_interactive = true;
+    app.rio_focused = true;
+    drop(app.update(crate::shell::Message::KeyPressed(
+        iced::keyboard::Key::Character("1".into()),
+        iced::keyboard::Modifiers::empty(),
+    )));
+    assert_eq!(app.tab, crate::core::CockpitTab::Panes);
     Ok(())
 }
 

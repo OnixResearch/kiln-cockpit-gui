@@ -19,15 +19,15 @@ fn segment_style(
         iced::widget::button::Style {
             background,
             text_color,
-            border: iced::Border {
-                color: if is_active || is_hovered {
+            border: crate::theme::rounded_border(
+                if is_active || is_hovered {
                     crate::theme::SIDEBAR_FG
                 } else {
                     crate::theme::SIDEBAR_MUTED
                 },
-                width: 1.0,
-                radius: iced::border::Radius::from(0.0),
-            },
+                1.0,
+                crate::theme::CONTROL_RADIUS,
+            ),
             shadow: crate::theme::no_shadow(),
         }
     }
@@ -145,14 +145,9 @@ impl crate::shell::CockpitApp {
 
     /// Keyboard hint line plus the subtle `DBG` debug-HUD toggle.
     fn render_sidebar_hint(&self) -> iced::Element<'_, crate::shell::Message> {
-        let hints = iced::widget::column![caption(crate::views::chrome::shortcut_hint())]
+        let hints = iced::widget::column![caption("1-9 · / · ⌘K · R")]
             .spacing(2)
             .width(iced::Length::Fill);
-        #[cfg(not(target_arch = "wasm32"))]
-        let hints = hints.push(caption(format!(
-            "CTRL+1..{} · CTRL+TAB",
-            self.modules.enabled_tabs().len()
-        )));
         let debug_btn = iced::widget::button(
             iced::widget::text("DBG")
                 .font(crate::views::FONT_MONO)

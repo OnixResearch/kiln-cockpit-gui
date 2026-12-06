@@ -76,6 +76,7 @@ impl crate::shell::CockpitApp {
             crate::core::CockpitTab::Editor | crate::core::CockpitTab::Egglog
         );
         if is_plain
+            && !modifiers.shift()
             && !is_text_surface
             && !self.hud.chord_armed(crate::client::unix_now_ms())
             && let Some(task) = self.on_factory_or_hotbar_key(key)
