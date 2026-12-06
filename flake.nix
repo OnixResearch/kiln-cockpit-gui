@@ -44,7 +44,7 @@
           "kiln-ui-core-0.1.0" = "sha256-9/4+MEvJSYpGMJS74YpKk8RAKChDG2VWCJfm1myYIPE=";
         };
       };
-      kilnCockpitGui = pkgs.rustPlatform.buildRustPackage {
+      kilnCockpitGuiCommon = {
         pname = "kiln-cockpit-gui";
         version = "0.1.0";
         src = ./.;
@@ -63,6 +63,18 @@
           platforms = platforms.linux;
         };
       };
+      # Host builds compile the desktop binary once without re-running the
+      # release-mode headless UI Explorer test suite; full test coverage stays
+      # in `checks.${system}.default`.
+      kilnCockpitGui = pkgs.rustPlatform.buildRustPackage (
+        kilnCockpitGuiCommon // { doCheck = false; }
+      );
+      kilnCockpitGuiCheck = pkgs.rustPlatform.buildRustPackage (
+        kilnCockpitGuiCommon // {
+          pname = "kiln-cockpit-gui-check";
+          doCheck = true;
+        }
+      );
       kilnCockpitWeb = pkgs.stdenv.mkDerivation {
         pname = "kiln-cockpit-gui-web";
         version = "0.1.0";
@@ -166,7 +178,10 @@
         default = kilnCockpitGui;
         web = kilnCockpitWeb;
       };
-      checks.${system}.octet-deny-all = octetDenyAll;
+      checks.${system} = {
+        default = kilnCockpitGuiCheck;
+        octet-deny-all = octetDenyAll;
+      };
       apps.${system}.default = {
         type = "app";
         program = "${kilnCockpitGui}/bin/kiln-cockpit-gui";
