@@ -125,6 +125,11 @@
             "$out/kiln_cockpit_gui_bg.wasm"
           mv "$out/kiln_cockpit_gui_bg.opt.wasm" "$out/kiln_cockpit_gui_bg.wasm"
           install -Dm644 ${./web/index.html} "$out/index.html"
+          asset_ver="$(sha256sum "$out/kiln_cockpit_gui.js" "$out/kiln_cockpit_gui_bg.wasm" | sha256sum | cut -c1-16)"
+          sed -i \
+            -e "s|\"./kiln_cockpit_gui\.js\"|\"./kiln_cockpit_gui.js?v=$asset_ver\"|g" \
+            -e "s|\"./kiln_cockpit_gui_bg\.wasm\"|\"./kiln_cockpit_gui_bg.wasm?v=$asset_ver\"|g" \
+            "$out/index.html"
           for asset in "$out/kiln_cockpit_gui_bg.wasm" "$out/kiln_cockpit_gui.js"; do
             brotli --best --keep --force "$asset"
             gzip --best --keep --force "$asset"

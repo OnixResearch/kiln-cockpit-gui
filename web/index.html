@@ -456,7 +456,7 @@
       };
 
       const wasmFetch = fetch("./kiln_cockpit_gui_bg.wasm", { credentials: "same-origin" });
-      const bootCockpit = async () => {
+      const bootCockpit = async (bustTs = null) => {
         if (!forceWebGpu) {
           hideNavigatorGpu();
           if (!hasWebGl2()) {
@@ -464,22 +464,43 @@
             return;
           }
         }
-        const [mod, wasmResp] = await Promise.all([import("./kiln_cockpit_gui.js"), wasmFetch]);
+        const jsUrl = bustTs
+          ? `./kiln_cockpit_gui.js?bust=${bustTs}`
+          : "./kiln_cockpit_gui.js";
+        const respPromise = bustTs
+          ? fetch(`./kiln_cockpit_gui_bg.wasm?bust=${bustTs}`, {
+              credentials: "same-origin",
+              cache: "reload",
+            })
+          : wasmFetch;
+        const [mod, wasmResp] = await Promise.all([import(jsUrl), respPromise]);
         await mod.default({ module_or_path: wasmResp });
         if (document.querySelector("canvas") && !fatalShown) {
           hideOverlay();
         }
       };
 
-      bootCockpit().catch((err) => {
+      const handleBootError = (err, retried) => {
         const msg = String(err || "");
         if (msg.includes("Using exceptions for control flow")) {
           // winit yields control to the browser event loop via this sentinel exception;
           // wait for MutationObserver to hide the overlay once <canvas> mounts.
           return;
         }
+        if (
+          !retried &&
+          (err instanceof WebAssembly.LinkError ||
+            msg.includes("LinkError") ||
+            msg.includes("must be callable"))
+        ) {
+          // Self-heal once if browser/proxy cache served a mismatched JS/WASM pair across a hot-ship swap.
+          bootCockpit(Date.now()).catch((retryErr) => handleBootError(retryErr, true));
+          return;
+        }
         showFatal(msg);
-      });
+      };
+
+      bootCockpit().catch((err) => handleBootError(err, false));
     </script>
   </body>
 </html>
