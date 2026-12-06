@@ -130,11 +130,18 @@
             -e "s|\"./kiln_cockpit_gui\.js\"|\"./kiln_cockpit_gui.js?v=$asset_ver\"|g" \
             -e "s|\"./kiln_cockpit_gui_bg\.wasm\"|\"./kiln_cockpit_gui_bg.wasm?v=$asset_ver\"|g" \
             "$out/index.html"
+          # Fail-closed build gate: forbid unversioned or mismatched JS/WASM asset URLs
+          grep -Fq "\"./kiln_cockpit_gui.js?v=$asset_ver\"" "$out/index.html"
+          grep -Fq "\"./kiln_cockpit_gui_bg.wasm?v=$asset_ver\"" "$out/index.html"
+          ! grep -Fq '"./kiln_cockpit_gui.js"' "$out/index.html"
+          ! grep -Fq '"./kiln_cockpit_gui_bg.wasm"' "$out/index.html"
           for asset in "$out/kiln_cockpit_gui_bg.wasm" "$out/kiln_cockpit_gui.js"; do
             brotli --best --keep --force "$asset"
             gzip --best --keep --force "$asset"
             test -s "$asset.br"
             test -s "$asset.gz"
+            gzip -dc "$asset.gz" | cmp -s - "$asset"
+            brotli -dc "$asset.br" | cmp -s - "$asset"
           done
           test -s "$out/index.html"
           test -s "$out/kiln_cockpit_gui.js"

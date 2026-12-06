@@ -345,6 +345,7 @@
         if (msg.includes("Using exceptions for control flow")) {
           return;
         }
+        console.error("[kiln-cockpit-fatal]", msg);
         fatalShown = true;
         booted = false;
         if (overlay) {
