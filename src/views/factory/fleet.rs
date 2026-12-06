@@ -1,9 +1,10 @@
 //! Center column of the Tactical Command Deck: Active Agents, Live Panes, and Live Swarm Feed.
 
-const DECK_ACTIVE_AGENTS_PREVIEW: usize = 3;
-const DECK_PANES_PREVIEW: usize = 3;
-const DECK_SWARM_FEED_PREVIEW: usize = 4;
-const DECK_CLAIMS_FALLBACK_PREVIEW: usize = 4;
+const DECK_ACTIVE_AGENTS_PREVIEW: usize = 8;
+const DECK_PANES_PREVIEW: usize = 8;
+const DECK_SWARM_FEED_PREVIEW: usize = 8;
+const DECK_CLAIMS_FALLBACK_PREVIEW: usize = 8;
+const ACTIVE_AGENT_TOUCHED_PREVIEW: usize = 3;
 
 struct PaneDisplay<'a> {
     pane: &'a crate::core::PaneRow,
@@ -41,6 +42,7 @@ impl crate::shell::CockpitApp {
         );
 
         let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
+        let mut footer = None;
         if agents.is_empty() {
             let msg = if self.snapshot.fleet_pulse.is_none() {
                 "Awaiting live GET /api/cockpit/pulse telemetry."
@@ -57,20 +59,20 @@ impl crate::shell::CockpitApp {
                             .style(crate::theme::hairline_rule_style(p)),
                     );
                 }
-                list = list.push(
-                    crate::views::machines::mission::render_active_agent_mission_row(p, agent),
-                );
+                let focus = resolve_agent_focus(agent, &self.snapshot);
+                let is_selected = self.hud.deck_focus.as_ref() == Some(&focus);
+                list = list.push(render_active_agent_row(p, agent, focus, is_selected));
             }
             if total_agents > DECK_ACTIVE_AGENTS_PREVIEW {
                 let remaining = total_agents.saturating_sub(DECK_ACTIVE_AGENTS_PREVIEW);
-                list = list.push(render_overflow_footer(
+                footer = Some(render_overflow_footer(
                     p,
                     format!("+{remaining} MORE ACTIVE AGENTS ->"),
                     crate::core::CockpitTab::Machines,
                 ));
             }
         }
-        super::pane_shell(p, header, list.into())
+        super::pane_shell_with_footer(p, header, list.into(), footer)
     }
 
     pub(super) fn render_panes_pane(
@@ -149,17 +151,18 @@ impl crate::shell::CockpitApp {
             ));
         }
 
+        let mut footer = None;
         if shown == 0 {
             list = list.push(super::empty_label(p, "No active agent panes match the filter."));
         } else if total_matching > DECK_PANES_PREVIEW {
             let remaining = total_matching.saturating_sub(DECK_PANES_PREVIEW);
-            list = list.push(render_overflow_footer(
+            footer = Some(render_overflow_footer(
                 p,
                 format!("+{remaining} MORE PANES ->"),
                 crate::core::CockpitTab::Panes,
             ));
         }
-        super::pane_shell(p, header, list.into())
+        super::pane_shell_with_footer(p, header, list.into(), footer)
     }
 
     pub(super) fn render_claims_feed_pane(
@@ -203,17 +206,25 @@ impl crate::shell::CockpitApp {
                             .style(crate::theme::hairline_rule_style(p)),
                     );
                 }
-                list = list.push(crate::views::machines::mission::render_swarm_news_row(p, news));
+                let action = resolve_swarm_news_action(news, &self.snapshot.machines);
+                let is_selected = matches!(
+                    (&action, &self.hud.deck_focus),
+                    (
+                        crate::shell::Message::Ui(crate::shell::UiMsg::DeckSelect(target)),
+                        Some(current),
+                    ) if target == current
+                );
+                list = list.push(render_clickable_swarm_news_row(p, news, action, is_selected));
             }
-            if total_news > DECK_SWARM_FEED_PREVIEW {
+            let footer = (total_news > DECK_SWARM_FEED_PREVIEW).then(|| {
                 let remaining = total_news.saturating_sub(DECK_SWARM_FEED_PREVIEW);
-                list = list.push(render_overflow_footer(
+                render_overflow_footer(
                     p,
                     format!("+{remaining} MORE POSTS ->"),
                     crate::core::CockpitTab::Machines,
-                ));
-            }
-            return super::pane_shell(p, header, list.into());
+                )
+            });
+            return super::pane_shell_with_footer(p, header, list.into(), footer);
         }
 
         // Fallback gracefully to open claims + event feed only when `swarm_news` is empty.
@@ -254,14 +265,14 @@ impl crate::shell::CockpitApp {
             );
             list = list.push(render_claim_row(p, claim, meta, now_ms, is_selected));
         }
-        if total_claims > DECK_CLAIMS_FALLBACK_PREVIEW {
+        let footer = (total_claims > DECK_CLAIMS_FALLBACK_PREVIEW).then(|| {
             let remaining = total_claims.saturating_sub(DECK_CLAIMS_FALLBACK_PREVIEW);
-            list = list.push(render_overflow_footer(
+            render_overflow_footer(
                 p,
                 format!("+{remaining} MORE CLAIMS ->"),
                 crate::core::CockpitTab::Claims,
-            ));
-        }
+            )
+        });
 
         if total_claims == 0 {
             let feed = crate::core::factory::build_event_feed(&self.snapshot, &self.hud.audit);
@@ -276,7 +287,7 @@ impl crate::shell::CockpitApp {
                 }
             }
         }
-        super::pane_shell(p, header, list.into())
+        super::pane_shell_with_footer(p, header, list.into(), footer)
     }
 }
 
@@ -489,25 +500,217 @@ fn render_event_row<'a>(
     .into()
 }
 
+/// Resolve an active agent summary to its underlying Claim or Host focus in the Action Deck.
+#[must_use]
+pub(super) fn resolve_agent_focus(
+    agent: &crate::core::ActiveAgentSummary,
+    snapshot: &crate::core::CockpitSnapshot,
+) -> crate::core::factory::DeckFocus {
+    let claim_id = agent.claim_id.trim();
+    if let Some(claim) = snapshot.claims.iter().find(|c| {
+        (!claim_id.is_empty() && c.identity == claim_id)
+            || (agent.fence > 0 && c.fence == agent.fence)
+    }) {
+        return crate::core::factory::DeckFocus::Claim(claim.identity.clone());
+    }
+    if !claim_id.is_empty() {
+        return crate::core::factory::DeckFocus::Claim(claim_id.to_owned());
+    }
+    let host = agent.host.trim();
+    if let Some(machine) = snapshot
+        .machines
+        .iter()
+        .find(|m| !host.is_empty() && m.name.eq_ignore_ascii_case(host))
+    {
+        return crate::core::factory::DeckFocus::Machine(machine.name.clone());
+    }
+    crate::core::factory::DeckFocus::Machine(host.to_owned())
+}
+
+/// Resolve a swarm-news post click to focusing the mentioned host in the Action Deck
+/// or navigating to Claims / Machines cleanly.
+#[must_use]
+pub(super) fn resolve_swarm_news_action(
+    news: &crate::core::SwarmNewsSummary,
+    machines: &[crate::core::MachineRow],
+) -> crate::shell::Message {
+    let author_lc = news.author.to_ascii_lowercase();
+    let subject_lc = news.subject.to_ascii_lowercase();
+    let snippet_lc = news.snippet.to_ascii_lowercase();
+    if let Some(machine) = machines.iter().find(|m| {
+        let name_lc = m.name.trim().to_ascii_lowercase();
+        !name_lc.is_empty()
+            && (author_lc.contains(&name_lc)
+                || subject_lc.contains(&name_lc)
+                || snippet_lc.contains(&name_lc))
+    }) {
+        return crate::shell::Message::Ui(crate::shell::UiMsg::DeckSelect(
+            crate::core::factory::DeckFocus::Machine(machine.name.clone()),
+        ));
+    }
+    if news.group.trim().eq_ignore_ascii_case("bots.claims") {
+        crate::shell::Message::SelectTab(crate::core::CockpitTab::Claims)
+    } else {
+        crate::shell::Message::SelectTab(crate::core::CockpitTab::Machines)
+    }
+}
+
+fn render_active_agent_row<'a>(
+    p: crate::theme::KilnPalette,
+    agent: &'a crate::core::ActiveAgentSummary,
+    focus: crate::core::factory::DeckFocus,
+    is_selected: bool,
+) -> iced::Element<'a, crate::shell::Message> {
+    let host_short = crate::core::abbreviate_id(
+        if agent.host.trim().is_empty() {
+            "unknown-host"
+        } else {
+            agent.host.trim()
+        },
+        18,
+    );
+    let tool_short = crate::core::abbreviate_id(
+        if agent.tool.trim().is_empty() {
+            "agent"
+        } else {
+            agent.tool.trim()
+        },
+        14,
+    );
+    let exp_tone = if agent.expires_in_secs < 300 {
+        crate::theme::SignalTone::Warning
+    } else {
+        crate::theme::SignalTone::Success
+    };
+
+    let badges = crate::views::wrap_row(vec![
+        crate::views::signal_badge(p, crate::theme::SignalTone::Info, host_short),
+        crate::views::signal_badge(p, crate::theme::SignalTone::Queued, tool_short),
+        crate::views::signal_badge(p, exp_tone, format!("EXP {}", agent.format_expires_label())),
+    ])
+    .spacing(5.0)
+    .line_spacing(3.0);
+
+    let mut col = iced::widget::column![
+        badges,
+        iced::widget::text(agent.format_detail_line())
+            .font(if is_selected {
+                crate::views::FONT_MONO_BOLD
+            } else {
+                crate::views::FONT_MONO
+            })
+            .size(10)
+            .color(if is_selected {
+                crate::theme::BRAND_RED
+            } else {
+                p.foreground
+            })
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .width(iced::Length::Fill),
+    ]
+    .spacing(3)
+    .width(iced::Length::Fill);
+
+    if !agent.touched_sample.is_empty() {
+        let sample: Vec<&str> = agent
+            .touched_sample
+            .iter()
+            .take(ACTIVE_AGENT_TOUCHED_PREVIEW)
+            .map(String::as_str)
+            .collect();
+        col = col.push(
+            iced::widget::text(format!("TOUCHED: {}", sample.join(", ")))
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(iced::Length::Fill),
+        );
+    }
+
+    iced::widget::button(col)
+        .padding([5, 10])
+        .width(iced::Length::Fill)
+        .style(super::row_btn_style(p, is_selected))
+        .on_press(crate::shell::Message::Ui(crate::shell::UiMsg::DeckSelect(
+            focus,
+        )))
+        .into()
+}
+
+fn render_clickable_swarm_news_row<'a>(
+    p: crate::theme::KilnPalette,
+    news: &'a crate::core::SwarmNewsSummary,
+    action: crate::shell::Message,
+    is_selected: bool,
+) -> iced::Element<'a, crate::shell::Message> {
+    let mut top_chips: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(2);
+    if news.article_num > 0 {
+        top_chips.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Info,
+            format!("#{}", news.article_num),
+        ));
+    }
+    if !news.posted_at.trim().is_empty() {
+        top_chips.push(
+            iced::widget::text(crate::core::abbreviate_id(news.posted_at.trim(), 24))
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into(),
+        );
+    }
+
+    let mut col = iced::widget::column![].spacing(2).width(iced::Length::Fill);
+    if !top_chips.is_empty() {
+        col = col.push(
+            crate::views::wrap_row(top_chips)
+                .spacing(5.0)
+                .line_spacing(3.0),
+        );
+    }
+    col = col.push(
+        iced::widget::text(news.format_feed_line())
+            .font(if is_selected {
+                crate::views::FONT_MONO_BOLD
+            } else {
+                crate::views::FONT_MONO
+            })
+            .size(10)
+            .color(if is_selected {
+                crate::theme::BRAND_RED
+            } else {
+                p.foreground
+            })
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .width(iced::Length::Fill),
+    );
+
+    iced::widget::button(col)
+        .padding([5, 10])
+        .width(iced::Length::Fill)
+        .style(super::row_btn_style(p, is_selected))
+        .on_press(action)
+        .into()
+}
+
 fn render_overflow_footer<'a>(
     p: crate::theme::KilnPalette,
     label: String,
     tab: crate::core::CockpitTab,
 ) -> iced::Element<'a, crate::shell::Message> {
-    iced::widget::column![
-        iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-        iced::widget::button(
-            iced::widget::text(label)
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(9)
-                .color(p.info)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .padding([5, 10])
-        .width(iced::Length::Fill)
-        .style(crate::theme::ghost_button_style(p))
-        .on_press(crate::shell::Message::SelectTab(tab)),
-    ]
+    iced::widget::button(
+        iced::widget::text(label)
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(9)
+            .color(p.info)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([5, 10])
     .width(iced::Length::Fill)
+    .style(crate::theme::ghost_button_style(p))
+    .on_press(crate::shell::Message::SelectTab(tab))
     .into()
 }

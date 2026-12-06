@@ -2,6 +2,12 @@
 
 const DESKTOP_HOST_STRIP_COLS: usize = 3;
 const HOST_STRIP_BREAKPOINTS: (f32, f32) = (960.0, 1220.0);
+const TELEMETRY_WARN_PCT: u64 = 65;
+const TELEMETRY_ERR_PCT: u64 = 85;
+const MINI_BAR_WIDTH: f32 = 34.0;
+const MINI_BAR_HEIGHT: f32 = 6.0;
+const GPU_BAR_WIDTH: f32 = 40.0;
+const GPU_BAR_HEIGHT: f32 = 7.0;
 
 impl crate::shell::CockpitApp {
     pub(super) fn render_host_strip(
@@ -123,9 +129,12 @@ impl crate::shell::CockpitApp {
         let mem_pts = self.hud.telemetry.mem_series(&machine.name);
         let cpu_val = machine.cpu_pct.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
         let mem_val = machine.mem_pct.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
-        let cpu_f = u16::try_from(machine.cpu_pct.unwrap_or(0).min(100)).map_or(0.0, f32::from);
-        let mem_f = u16::try_from(machine.mem_pct.unwrap_or(0).min(100)).map_or(0.0, f32::from);
-        let is_mem_hot = machine.mem_pct.unwrap_or(0) >= 85;
+        let cpu_pct = machine.cpu_pct.unwrap_or(0).min(100);
+        let mem_pct = machine.mem_pct.unwrap_or(0).min(100);
+        let cpu_f = u16::try_from(cpu_pct).map_or(0.0, f32::from);
+        let mem_f = u16::try_from(mem_pct).map_or(0.0, f32::from);
+        let cpu_color = telemetry_threshold_color(p, machine.cpu_pct);
+        let mem_color = telemetry_threshold_color(p, machine.mem_pct);
         let is_paused = machine.pause_reason.is_some();
         let unavail: std::collections::BTreeSet<String> = self
             .snapshot
@@ -244,55 +253,66 @@ impl crate::shell::CockpitApp {
             .spacing(6.0)
             .line_spacing(4.0);
 
-        let cpu_ram = iced::widget::row![
+        let cpu_group = iced::widget::row![
             iced::widget::text("CPU")
                 .font(crate::views::FONT_MONO)
                 .size(9)
                 .color(p.muted_foreground)
                 .wrapping(iced::widget::text::Wrapping::None),
-            crate::views::chrome::render_sparkline(p, cpu_pts, cpu_f, 44.0, 14.0),
+            crate::views::chrome::render_sparkline(p, cpu_pts, cpu_f, 38.0, 12.0),
+            iced::widget::progress_bar(0.0..=100.0, cpu_f)
+                .style(telemetry_bar_style(p, cpu_pct))
+                .width(iced::Length::Fixed(MINI_BAR_WIDTH))
+                .height(iced::Length::Fixed(MINI_BAR_HEIGHT)),
             iced::widget::text(cpu_val)
                 .font(crate::views::FONT_MONO_BOLD)
                 .size(9)
-                .color(p.foreground)
+                .color(cpu_color)
                 .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
+
+        let ram_group = iced::widget::row![
             iced::widget::text("RAM")
                 .font(crate::views::FONT_MONO)
                 .size(9)
                 .color(p.muted_foreground)
                 .wrapping(iced::widget::text::Wrapping::None),
-            crate::views::chrome::render_sparkline(p, mem_pts, mem_f, 44.0, 14.0),
+            crate::views::chrome::render_sparkline(p, mem_pts, mem_f, 38.0, 12.0),
+            iced::widget::progress_bar(0.0..=100.0, mem_f)
+                .style(telemetry_bar_style(p, mem_pct))
+                .width(iced::Length::Fixed(MINI_BAR_WIDTH))
+                .height(iced::Length::Fixed(MINI_BAR_HEIGHT)),
             iced::widget::text(mem_val)
                 .font(crate::views::FONT_MONO_BOLD)
                 .size(9)
-                .color(if is_mem_hot { p.danger } else { p.foreground })
+                .color(mem_color)
                 .wrapping(iced::widget::text::Wrapping::None),
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center);
 
         let mut spark_groups: Vec<iced::Element<'a, crate::shell::Message>> =
-            vec![cpu_ram.into()];
+            vec![cpu_group.into(), ram_group.into()];
         if let Some(hp) = pulse_host
             && let Some(gpu_readout) = hp.format_gpu_vram_readout()
         {
-            let bar_pct = f32::from(
-                hp.gpu_util_pct
-                    .or_else(|| hp.vram_util_pct())
-                    .unwrap_or(0)
-                    .min(100),
-            );
+            let gpu_pct_opt = hp.gpu_util_pct.or_else(|| hp.vram_util_pct()).map(u64::from);
+            let gpu_pct = gpu_pct_opt.unwrap_or(0).min(100);
+            let bar_pct = u16::try_from(gpu_pct).map_or(0.0, f32::from);
+            let gpu_color = telemetry_threshold_color(p, gpu_pct_opt);
             spark_groups.push(
                 iced::widget::row![
                     iced::widget::text(gpu_readout)
                         .font(crate::views::FONT_MONO_BOLD)
                         .size(9)
-                        .color(p.info)
+                        .color(gpu_color)
                         .wrapping(iced::widget::text::Wrapping::None),
                     iced::widget::progress_bar(0.0..=100.0, bar_pct)
-                        .style(crate::theme::meter_bar_style(p, bar_pct))
-                        .width(iced::Length::Fixed(40.0))
-                        .height(iced::Length::Fixed(7.0)),
+                        .style(telemetry_bar_style(p, gpu_pct))
+                        .width(iced::Length::Fixed(GPU_BAR_WIDTH))
+                        .height(iced::Length::Fixed(GPU_BAR_HEIGHT)),
                 ]
                 .spacing(5)
                 .align_y(iced::Alignment::Center)
@@ -372,7 +392,37 @@ fn render_slurm_tile<'a>(
     .into()
 }
 
-fn host_status_color(p: crate::theme::KilnPalette, m: &crate::core::MachineRow) -> iced::Color {
+/// Semantic utilization threshold color:
+/// `< 65%` -> `p.success`, `65..=85%` -> `p.warning`, `> 85%` -> `p.danger`.
+#[must_use]
+pub(super) fn telemetry_threshold_color(
+    p: crate::theme::KilnPalette,
+    pct: Option<u64>,
+) -> iced::Color {
+    match pct {
+        None => p.muted_foreground,
+        Some(v) if v > TELEMETRY_ERR_PCT => p.danger,
+        Some(v) if v >= TELEMETRY_WARN_PCT => p.warning,
+        Some(_) => p.success,
+    }
+}
+
+fn telemetry_bar_style(
+    p: crate::theme::KilnPalette,
+    pct: u64,
+) -> impl Fn(&iced::Theme) -> iced::widget::progress_bar::Style {
+    let fill = telemetry_threshold_color(p, Some(pct));
+    move |_theme| iced::widget::progress_bar::Style {
+        background: iced::Background::Color(p.muted),
+        bar: iced::Background::Color(fill),
+        border: crate::theme::square_border(p.border_emphasis, 1.0),
+    }
+}
+
+pub(super) fn host_status_color(
+    p: crate::theme::KilnPalette,
+    m: &crate::core::MachineRow,
+) -> iced::Color {
     if m.pause_reason.is_some() || m.draining {
         p.warning
     } else if m.overloaded || !m.health.eq_ignore_ascii_case("available") {

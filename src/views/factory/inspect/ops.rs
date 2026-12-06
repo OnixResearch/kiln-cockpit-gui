@@ -44,12 +44,16 @@ pub(super) fn render_machine_action<'a>(
         col = col.push(crate::views::machines::mission::render_host_pulse_strip(p, hp));
     }
 
+    let cpu_color = super::super::hosts::telemetry_threshold_color(p, m.cpu_pct);
+    let mem_color = super::super::hosts::telemetry_threshold_color(p, m.mem_pct);
+
     col = col
         .push(
             iced::widget::row![
                 iced::widget::text(format!("CPU {}%", m.cpu_pct.unwrap_or(0)))
                     .font(crate::views::FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .color(cpu_color),
                 crate::views::chrome::render_sparkline(p, cpu_pts, cpu_f, 110.0, 22.0),
             ]
             .spacing(8)
@@ -59,7 +63,8 @@ pub(super) fn render_machine_action<'a>(
             iced::widget::row![
                 iced::widget::text(format!("RAM {}%", m.mem_pct.unwrap_or(0)))
                     .font(crate::views::FONT_MONO_BOLD)
-                    .size(10),
+                    .size(10)
+                    .color(mem_color),
                 crate::views::chrome::render_sparkline(p, mem_pts, mem_f, 110.0, 22.0),
             ]
             .spacing(8)
@@ -164,17 +169,52 @@ pub(super) fn render_claim_action<'a>(
     p: crate::theme::KilnPalette,
     id: &str,
 ) -> iced::Element<'a, crate::shell::Message> {
-    let Some(claim) = app.snapshot.claims.iter().find(|c| c.identity == id) else {
-        return super::detail::empty_hint(p, "Claim released or expired.");
+    let claim_opt = app.snapshot.claims.iter().find(|c| c.identity == id);
+    let agent_opt = app.snapshot.fleet_pulse.as_ref().and_then(|pulse| {
+        pulse.active_agents.iter().find(|a| {
+            (!a.claim_id.trim().is_empty() && a.claim_id == id)
+                || claim_opt.is_some_and(|c| a.fence > 0 && a.fence == c.fence)
+        })
+    });
+
+    let Some(claim) = claim_opt else {
+        return match agent_opt {
+            Some(agent) => render_pulse_agent_fallback_action(app, p, agent),
+            None => super::detail::empty_hint(p, "Claim released or expired."),
+        };
     };
+
+    let now_ms = crate::client::unix_now_ms();
     let meta = app.snapshot.claim_meta.get(&claim.identity);
     let auth = app.caller_auth_context();
     let is_open = claim.state.as_deref().is_none_or(|s| {
         s.trim().eq_ignore_ascii_case("open") || s.trim().eq_ignore_ascii_case("active")
     });
+    let expires_ms = meta.and_then(|m| m.expires_ms).or(claim.expires_ms);
     let holder_host = meta
         .and_then(|m| m.host.as_deref())
+        .or_else(|| agent_opt.map(|a| a.host.as_str()).filter(|h| !h.trim().is_empty()))
         .or_else(|| claim.holder.rsplit_once('@').map(|(_, h)| h));
+
+    let renew_msg = crate::core::prove_claim_renew(
+        &auth,
+        &kiln_fleet_core::action_witnesses::ClaimRenewInput {
+            identity: &claim.identity,
+            fence: claim.fence,
+            is_open,
+            expires_ms,
+            now_ms,
+            holder_host,
+        },
+    )
+    .ok()
+    .map(|witness| {
+        crate::shell::Message::RequestMutation(crate::core::PendingMutation::RenewClaim {
+            witness,
+            scope: claim.scope.clone(),
+        })
+    });
+
     let release_msg = crate::core::prove_claim_release(
         &auth,
         &claim.identity,
@@ -190,43 +230,293 @@ pub(super) fn render_claim_action<'a>(
         })
     });
 
-    iced::widget::container(
-        iced::widget::column![
-            iced::widget::text(&claim.scope)
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(12)
-                .color(p.foreground)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    let mut badges: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(4);
+    if let Some(exp) = expires_ms {
+        let ttl = crate::core::classify_claim_ttl_badge(exp, now_ms);
+        badges.push(crate::views::signal_badge(p, ttl.tone, ttl.label));
+    }
+    if let Some(host) = holder_host.filter(|h| !h.trim().is_empty()) {
+        badges.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Info,
+            host.to_owned(),
+        ));
+    }
+    if let Some(tool) = meta
+        .and_then(|m| m.tool.as_deref())
+        .or_else(|| agent_opt.map(|a| a.tool.as_str()))
+        .filter(|t| !t.trim().is_empty())
+    {
+        badges.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Queued,
+            tool.to_owned(),
+        ));
+    }
+    if let Some(agent) = agent_opt
+        && agent.renew_count > 0
+    {
+        badges.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Queued,
+            format!("RENEW ×{}", agent.renew_count),
+        ));
+    }
+
+    let mut col = iced::widget::column![
+        iced::widget::text(&claim.scope)
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(12)
+            .color(p.foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(8)
+    .width(iced::Length::Fill);
+
+    if !badges.is_empty() {
+        col = col.push(
+            crate::views::wrap_row(badges)
+                .spacing(5.0)
+                .line_spacing(3.0),
+        );
+    }
+
+    col = col
+        .push(
             iced::widget::text(format!("HOLDER {} · FENCE #{}", claim.holder, claim.fence))
                 .font(crate::views::FONT_MONO)
                 .size(10)
                 .color(p.muted_foreground)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .push(
             iced::widget::text(&claim.purpose)
                 .font(crate::views::FONT_MONO)
                 .size(10)
                 .color(p.foreground)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            crate::views::chrome::copy_chip(
-                p,
-                crate::core::abbreviate_id(&claim.identity, 14),
-                claim.identity.clone(),
-            ),
-            iced::widget::button(
-                iced::widget::text("RELEASE CLAIM")
-                    .font(crate::views::FONT_MONO_BOLD)
-                    .size(10),
-            )
-            .style(crate::theme::danger_button_style(p))
-            .padding([5, 9])
-            .on_press_maybe(release_msg),
-        ]
-        .spacing(8)
-        .width(iced::Length::Fill),
+        );
+
+    if let Some(agent) = agent_opt {
+        col = push_touched_files_section(col, p, agent);
+    }
+
+    col = col.push(crate::views::chrome::copy_chip(
+        p,
+        crate::core::abbreviate_id(&claim.identity, 14),
+        claim.identity.clone(),
+    ));
+
+    let mut actions: Vec<iced::Element<'a, crate::shell::Message>> = vec![
+        iced::widget::button(
+            iced::widget::text("+60M RENEW")
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .style(crate::theme::primary_button_style(p))
+        .padding([5, 9])
+        .on_press_maybe(renew_msg)
+        .into(),
+        iced::widget::button(
+            iced::widget::text("RELEASE")
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .style(crate::theme::danger_button_style(p))
+        .padding([5, 9])
+        .on_press_maybe(release_msg)
+        .into(),
+    ];
+
+    if let Some(host_btn) = view_host_button(app, p, holder_host) {
+        actions.push(host_btn);
+    }
+
+    col = col.push(
+        crate::views::wrap_row(actions)
+            .spacing(6.0)
+            .line_spacing(4.0),
+    );
+
+    iced::widget::container(col)
+        .padding(10)
+        .width(iced::Length::Fill)
+        .into()
+}
+
+fn render_pulse_agent_fallback_action<'a>(
+    app: &'a crate::shell::CockpitApp,
+    p: crate::theme::KilnPalette,
+    agent: &'a crate::core::ActiveAgentSummary,
+) -> iced::Element<'a, crate::shell::Message> {
+    let exp_tone = if agent.expires_in_secs < 300 {
+        crate::theme::SignalTone::Warning
+    } else {
+        crate::theme::SignalTone::Success
+    };
+    let mut badges: Vec<iced::Element<'a, crate::shell::Message>> = vec![
+        crate::views::signal_badge(p, exp_tone, format!("EXP {}", agent.format_expires_label())),
+    ];
+    if !agent.host.trim().is_empty() {
+        badges.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Info,
+            agent.host.clone(),
+        ));
+    }
+    if !agent.tool.trim().is_empty() {
+        badges.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Queued,
+            agent.tool.clone(),
+        ));
+    }
+
+    let mut col = iced::widget::column![
+        iced::widget::text(agent.format_scope_label())
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(12)
+            .color(p.foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        crate::views::wrap_row(badges)
+            .spacing(5.0)
+            .line_spacing(3.0),
+        iced::widget::text(format!("SESSION {} · FENCE #{}", agent.session, agent.fence))
+            .font(crate::views::FONT_MONO)
+            .size(10)
+            .color(p.muted_foreground)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(8)
+    .width(iced::Length::Fill);
+
+    if !agent.purpose.trim().is_empty() {
+        col = col.push(
+            iced::widget::text(&agent.purpose)
+                .font(crate::views::FONT_MONO)
+                .size(10)
+                .color(p.foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        );
+    }
+
+    col = push_touched_files_section(col, p, agent);
+
+    if !agent.claim_id.trim().is_empty() {
+        col = col.push(crate::views::chrome::copy_chip(
+            p,
+            crate::core::abbreviate_id(&agent.claim_id, 14),
+            agent.claim_id.clone(),
+        ));
+    }
+
+    let mut actions: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(2);
+    if let Some(host_btn) = view_host_button(app, p, Some(agent.host.as_str())) {
+        actions.push(host_btn);
+    }
+    actions.push(
+        iced::widget::button(
+            iced::widget::text("ALL CLAIMS ->")
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .style(crate::theme::secondary_button_style(p))
+        .padding([5, 9])
+        .on_press(crate::shell::Message::SelectTab(
+            crate::core::CockpitTab::Claims,
+        ))
+        .into(),
+    );
+    col = col.push(
+        crate::views::wrap_row(actions)
+            .spacing(6.0)
+            .line_spacing(4.0),
+    );
+
+    iced::widget::container(col)
+        .padding(10)
+        .width(iced::Length::Fill)
+        .into()
+}
+
+fn push_touched_files_section<'a>(
+    mut col: iced::widget::Column<'a, crate::shell::Message>,
+    p: crate::theme::KilnPalette,
+    agent: &'a crate::core::ActiveAgentSummary,
+) -> iced::widget::Column<'a, crate::shell::Message> {
+    if agent.touched_count == 0 && agent.touched_sample.is_empty() {
+        return col;
+    }
+    let count = agent.touched_count.max(agent.touched_sample.len());
+    let mut files_col = iced::widget::column![
+        iced::widget::text(format!("TOUCHED FILES ({count})"))
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(9)
+            .color(p.muted_foreground),
+    ]
+    .spacing(2)
+    .width(iced::Length::Fill);
+
+    for path in &agent.touched_sample {
+        files_col = files_col.push(
+            iced::widget::text(format!("· {path}"))
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        );
+    }
+    if count > agent.touched_sample.len() {
+        let extra = count.saturating_sub(agent.touched_sample.len());
+        files_col = files_col.push(
+            iced::widget::text(format!("+{extra} more touched paths"))
+                .font(crate::views::FONT_MONO)
+                .size(9)
+                .color(p.muted_foreground),
+        );
+    }
+
+    col = col.push(
+        iced::widget::container(files_col)
+            .padding([6, 8])
+            .width(iced::Length::Fill)
+            .style(crate::theme::table_head_style(p)),
+    );
+    col
+}
+
+fn view_host_button<'a>(
+    app: &'a crate::shell::CockpitApp,
+    p: crate::theme::KilnPalette,
+    holder_host: Option<&str>,
+) -> Option<iced::Element<'a, crate::shell::Message>> {
+    let host = holder_host?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let resolved = app
+        .snapshot
+        .machines
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(host))
+        .map_or_else(|| host.to_owned(), |m| m.name.clone());
+    Some(
+        iced::widget::button(
+            iced::widget::text("VIEW HOST ->")
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(10)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .style(crate::theme::secondary_button_style(p))
+        .padding([5, 9])
+        .on_press(crate::shell::Message::Ui(crate::shell::UiMsg::DeckSelect(
+            crate::core::factory::DeckFocus::Machine(resolved),
+        )))
+        .into(),
     )
-    .padding(10)
-    .width(iced::Length::Fill)
-    .into()
 }
 
 pub(super) fn render_work_action<'a>(
