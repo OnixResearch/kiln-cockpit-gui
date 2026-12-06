@@ -55,6 +55,7 @@ pub(super) fn build_node_adder_strip<'a>(
             .into(),
         );
     }
+    node_items.extend(super::bar::build_preset_buttons(ed, p));
 
     let (diag_tone, diag_text) = if err_count > 0 {
         (

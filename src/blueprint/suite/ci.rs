@@ -236,3 +236,55 @@ fn lattice_diagnostics_flag_missing_command_duplicate_id_and_disconnected_node()
             .any(|d| d.code == "node.duplicate_id" && d.node_id == Some(orphan))
     );
 }
+
+#[test]
+fn factory_os_lattice_presets_validate_cleanly_and_switch_via_loader_key() -> Result<(), String> {
+    let expected = [
+        (super::super::store::LatticePreset::ShipMantle, "kiln-ship-mantle", 9usize, 9usize),
+        (
+            super::super::store::LatticePreset::CoevolutionGate,
+            "kiln-coevolution-gate",
+            10usize,
+            15usize,
+        ),
+        (super::super::store::LatticePreset::HotShip, "kiln-hot-ship", 4usize, 3usize),
+    ];
+
+    for (preset, workflow_id, nodes, edges) in expected {
+        assert_eq!(
+            super::super::store::LatticePreset::from_loader_key(preset.loader_key()),
+            Some(preset)
+        );
+        let ed = super::super::store::GraphEditorState::new_lattice_preset(preset);
+        assert_eq!(ed.domain, super::super::defs::modes::EditorDomain::Lattice);
+        assert_eq!(ed.workflow_name, workflow_id);
+        assert_eq!(ed.graph().node_count(), nodes);
+        assert_eq!(ed.graph().edge_count(), edges);
+        let diags = ed.validate();
+        assert!(
+            diags.is_empty(),
+            "preset {workflow_id} had unexpected diagnostics: {diags:?}"
+        );
+        let json = ed.export_lattice_json()?;
+        let roundtrip = super::super::store::GraphEditorState::import_lattice_json(&json)?;
+        assert_eq!(roundtrip.graph().node_count(), nodes);
+        assert_eq!(roundtrip.graph().edge_count(), edges);
+    }
+
+    let mut ed = super::super::store::GraphEditorState::new_cairn_template();
+    assert_eq!(ed.domain, super::super::defs::modes::EditorDomain::Cairn);
+    let summary = super::super::defs::records::CairnProjectSummary::from_cockpit_snapshot(
+        super::super::store::LatticePreset::CoevolutionGate.loader_key(),
+        &[],
+        &[],
+        None,
+    );
+    ed.load_cairn_project_into(&summary);
+    assert_eq!(ed.domain, super::super::defs::modes::EditorDomain::Lattice);
+    assert_eq!(ed.workflow_name, "kiln-coevolution-gate");
+    assert_eq!(ed.graph().node_count(), 10);
+    assert!(ed.can_undo());
+    assert!(ed.undo());
+    assert_eq!(ed.domain, super::super::defs::modes::EditorDomain::Cairn);
+    Ok(())
+}
