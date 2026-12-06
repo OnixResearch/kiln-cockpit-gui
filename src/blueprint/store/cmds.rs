@@ -24,12 +24,36 @@ impl super::GraphEditorState {
         self.finish_graph_replacement();
     }
 
+    /// Replace current graph with a built-in Factory OS Lattice workflow preset (undoable).
+    pub fn load_lattice_preset(&mut self, preset: super::seeds::LatticePreset) {
+        self.push_undo_checkpoint();
+        let next = Self::new_lattice_preset(preset);
+        self.domain = next.domain;
+        self.workflow_name = next.workflow_name;
+        self.graph = next.graph;
+        self.meta = next.meta;
+        self.layout_direction = next.layout_direction;
+        self.next_slug_seq = next.next_slug_seq;
+        self.export_format = next.export_format;
+        self.pan_x = next.pan_x;
+        self.pan_y = next.pan_y;
+        self.zoom = next.zoom;
+        self.last_error = None;
+        self.last_status = next.last_status;
+        self.finish_graph_replacement();
+    }
+
     /// Replace current graph with a live [`crate::blueprint::CairnProjectSummary`] projection
-    /// (undoable).
+    /// (undoable), or with a built-in [`super::seeds::LatticePreset`] when `repository` carries
+    /// a preset loader key.
     pub fn load_cairn_project_into(
         &mut self,
         summary: &super::super::defs::records::CairnProjectSummary,
     ) {
+        if let Some(preset) = super::seeds::LatticePreset::from_loader_key(&summary.repository) {
+            self.load_lattice_preset(preset);
+            return;
+        }
         self.push_undo_checkpoint();
         let next = Self::load_from_cairn_project(summary);
         self.domain = super::super::defs::modes::EditorDomain::Cairn;

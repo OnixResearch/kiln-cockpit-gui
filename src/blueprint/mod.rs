@@ -28,4 +28,4 @@ pub use defs::records::{CairnProjectSummary, DiagnosticSeverity, GraphDiagnostic
 pub use geom::{
     describe_incident_edges, node_card_height, port_world_position, resolve_export_file_path,
 };
-pub use store::GraphEditorState;
+pub use store::{GraphEditorState, LatticePreset};

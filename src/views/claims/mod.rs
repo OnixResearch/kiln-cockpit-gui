@@ -152,19 +152,40 @@ impl crate::shell::CockpitApp {
         now_ms: u64,
     ) -> iced::Element<'a, crate::shell::Message> {
         let claim_meta = self.snapshot.claim_meta.get(&claim.identity);
-        let title_row = Self::view_claim_title_row(p, claim, claim_meta, now_ms);
+        let pulse_agent = find_pulse_agent(self.snapshot.fleet_pulse.as_ref(), claim);
+        let title_row = Self::view_claim_title_row(p, claim, claim_meta, pulse_agent, now_ms);
         let (renew_msg, release_msg) = Self::prove_claim_actions(claim, claim_meta, auth, now_ms);
 
-        let claim_row = iced::widget::row![
-            iced::widget::column![
-                title_row,
-                iced::widget::text(format!("{}  ·  {}", claim.holder, claim.purpose))
-                    .size(12)
+        let mut info_col = iced::widget::column![
+            title_row,
+            iced::widget::text(format!("{}  ·  {}", claim.holder, claim.purpose))
+                .size(12)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(4)
+        .width(iced::Length::Fill);
+
+        if let Some(agent) = pulse_agent
+            && !agent.touched_sample.is_empty()
+        {
+            let sample: Vec<&str> = agent
+                .touched_sample
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            info_col = info_col.push(
+                iced::widget::text(format!("TOUCHED: {}", sample.join(", ")))
+                    .font(crate::views::FONT_MONO)
+                    .size(10)
                     .color(p.muted_foreground)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(4)
-            .width(iced::Length::Fill),
+            );
+        }
+
+        let claim_row = iced::widget::row![
+            info_col,
             iced::widget::button(
                 iced::widget::text(format!(
                     "+{}M RENEW",
@@ -200,6 +221,7 @@ impl crate::shell::CockpitApp {
         p: crate::theme::KilnPalette,
         claim: &'a crate::core::ClaimRow,
         claim_meta: Option<&crate::core::ClaimItemMeta>,
+        pulse_agent: Option<&crate::core::ActiveAgentSummary>,
         now_ms: u64,
     ) -> iced::Element<'a, crate::shell::Message> {
         let short_id = crate::core::abbreviate_id(&claim.identity, 8);
@@ -209,9 +231,27 @@ impl crate::shell::CockpitApp {
             crate::views::chrome::copy_chip(p, short_id, claim.identity.clone()),
         ];
 
-        if let Some(expires_ms) = claim_meta.and_then(|m| m.expires_ms) {
+        if let Some(expires_ms) = claim_meta.and_then(|m| m.expires_ms).or(claim.expires_ms) {
             let ttl = crate::core::classify_claim_ttl_badge(expires_ms, now_ms);
             chips.push(crate::views::signal_badge(p, ttl.tone, ttl.label));
+        }
+        if let Some(extra_badge) =
+            pulse_agent.and_then(|a| format_extra_scopes_badge(a.extra_scope_count))
+        {
+            chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Queued,
+                extra_badge,
+            ));
+        }
+        if let Some(touched_badge) =
+            pulse_agent.and_then(|a| format_touched_files_badge(a.touched_count))
+        {
+            chips.push(crate::views::signal_badge(
+                p,
+                crate::theme::SignalTone::Success,
+                touched_badge,
+            ));
         }
         iced::widget::column![
             crate::views::wrap_row(chips)
@@ -275,5 +315,97 @@ impl crate::shell::CockpitApp {
             })
         });
         (renew_msg, release_msg)
+    }
+}
+
+/// Match a claim row against the live `fleet_pulse` active-agent telemetry by `claim_id`
+/// or positive `fence` number.
+fn find_pulse_agent<'a>(
+    pulse: Option<&'a crate::core::FleetPulseSnapshot>,
+    claim: &crate::core::ClaimRow,
+) -> Option<&'a crate::core::ActiveAgentSummary> {
+    let agents = &pulse?.active_agents;
+    agents
+        .iter()
+        .find(|a| !a.claim_id.is_empty() && a.claim_id == claim.identity)
+        .or_else(|| {
+            (claim.fence > 0)
+                .then(|| agents.iter().find(|a| a.fence == claim.fence))
+                .flatten()
+        })
+}
+
+fn format_extra_scopes_badge(extra_scope_count: usize) -> Option<String> {
+    match extra_scope_count {
+        0 => None,
+        1 => Some("+1 SCOPE".to_owned()),
+        n => Some(format!("+{n} SCOPES")),
+    }
+}
+
+fn format_touched_files_badge(touched_count: usize) -> Option<String> {
+    match touched_count {
+        0 => None,
+        1 => Some("1 FILE TOUCHED".to_owned()),
+        n => Some(format!("{n} FILES TOUCHED")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_extra_scopes_and_touched_files_badges() {
+        assert_eq!(format_extra_scopes_badge(0), None);
+        assert_eq!(format_extra_scopes_badge(1), Some("+1 SCOPE".to_owned()));
+        assert_eq!(format_extra_scopes_badge(4), Some("+4 SCOPES".to_owned()));
+
+        assert_eq!(format_touched_files_badge(0), None);
+        assert_eq!(
+            format_touched_files_badge(1),
+            Some("1 FILE TOUCHED".to_owned())
+        );
+        assert_eq!(
+            format_touched_files_badge(7),
+            Some("7 FILES TOUCHED".to_owned())
+        );
+    }
+
+    #[test]
+    fn matches_pulse_agent_by_claim_id_or_fence() {
+        let pulse = crate::core::FleetPulseSnapshot {
+            active_agents: vec![crate::core::ActiveAgentSummary {
+                claim_id: "claim-abc".to_owned(),
+                fence: 4248,
+                extra_scope_count: 3,
+                touched_count: 5,
+                ..crate::core::ActiveAgentSummary::default()
+            }],
+            ..crate::core::FleetPulseSnapshot::default()
+        };
+        let by_id = crate::core::ClaimRow {
+            identity: "claim-abc".to_owned(),
+            scope: "onixresearch/kiln-cockpit-gui src".to_owned(),
+            holder: "antigravity@britton-desktop".to_owned(),
+            fence: 0,
+            purpose: "pass 11".to_owned(),
+            expires_ms: None,
+            state: None,
+        };
+        assert_eq!(
+            find_pulse_agent(Some(&pulse), &by_id).map(|a| (a.extra_scope_count, a.touched_count)),
+            Some((3, 5))
+        );
+
+        let by_fence = crate::core::ClaimRow {
+            identity: "different-id".to_owned(),
+            fence: 4248,
+            ..by_id
+        };
+        assert_eq!(
+            find_pulse_agent(Some(&pulse), &by_fence).map(|a| a.fence),
+            Some(4248)
+        );
     }
 }

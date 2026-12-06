@@ -8,6 +8,8 @@ mod ops;
 mod seeds;
 mod topo;
 
+pub use seeds::LatticePreset;
+
 /// Snapshot stored in the bounded undo/redo stack.
 #[derive(Clone, Debug)]
 pub(super) struct EditorSnapshot {

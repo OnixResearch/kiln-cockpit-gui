@@ -9,6 +9,39 @@ const GPU_MINI_BAR_WIDTH: f32 = 52.0;
 const GPU_MINI_BAR_HEIGHT: f32 = 8.0;
 const TOUCHED_SAMPLE_PREVIEW: usize = 3;
 const GEN_SHORT_CHARS: usize = 24;
+/// Maximum height for Mission Control scrollable feed bodies so `02 MACHINES`
+/// stays compact and scannable while allowing smooth scrolling through all items.
+const MISSION_FEED_MAX_HEIGHT: f32 = 360.0;
+
+/// Wraps a Mission Control feed body in a bounded vertical `scrollable` container.
+fn scrollable_mission_body<'a>(
+    p: crate::theme::KilnPalette,
+    rows: iced::widget::Column<'a, crate::shell::Message>,
+) -> iced::Element<'a, crate::shell::Message> {
+    iced::widget::container(
+        iced::widget::scrollable(
+            iced::widget::container(rows.width(iced::Length::Fill))
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 6.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(iced::Length::Fill),
+        )
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            iced::widget::scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .spacing(2),
+        ))
+        .style(crate::theme::scrollable_style(p))
+        .width(iced::Length::Fill),
+    )
+    .max_height(MISSION_FEED_MAX_HEIGHT)
+    .width(iced::Length::Fill)
+    .into()
+}
 
 /// Mobile-safe panel header that stacks title & subtitle cleanly instead of
 /// squeezing the subtitle into a narrow vertical column at `390x844`.
@@ -401,15 +434,17 @@ impl crate::shell::CockpitApp {
                 .width(iced::Length::Fill),
             );
         } else {
+            let mut body = iced::widget::column![].width(iced::Length::Fill);
             for (idx, agent) in agents.into_iter().enumerate() {
                 if idx > 0 {
-                    panel = panel.push(
+                    body = body.push(
                         iced::widget::horizontal_rule(1)
                             .style(crate::theme::hairline_rule_style(p)),
                     );
                 }
-                panel = panel.push(render_active_agent_mission_row(p, agent));
+                body = body.push(render_active_agent_mission_row(p, agent));
             }
+            panel = panel.push(scrollable_mission_body(p, body));
         }
 
         iced::widget::container(panel)
@@ -488,15 +523,17 @@ impl crate::shell::CockpitApp {
                 .width(iced::Length::Fill),
             );
         } else {
+            let mut body = iced::widget::column![].width(iced::Length::Fill);
             for (idx, item) in news.iter().enumerate() {
                 if idx > 0 {
-                    panel = panel.push(
+                    body = body.push(
                         iced::widget::horizontal_rule(1)
                             .style(crate::theme::hairline_rule_style(p)),
                     );
                 }
-                panel = panel.push(render_swarm_news_row(p, item));
+                body = body.push(render_swarm_news_row(p, item));
             }
+            panel = panel.push(scrollable_mission_body(p, body));
         }
 
         iced::widget::container(panel)
@@ -542,23 +579,24 @@ impl crate::shell::CockpitApp {
                 .width(iced::Length::Fill),
             );
         } else {
+            let mut body = iced::widget::column![].width(iced::Length::Fill);
             for (idx, receipt) in receipts.iter().enumerate() {
                 if idx > 0 {
-                    panel = panel.push(
+                    body = body.push(
                         iced::widget::horizontal_rule(1)
                             .style(crate::theme::hairline_rule_style(p)),
                     );
                 }
-                panel = panel.push(render_deploy_receipt_row(p, receipt));
+                body = body.push(render_deploy_receipt_row(p, receipt));
             }
             if !runs.is_empty() {
                 if !receipts.is_empty() {
-                    panel = panel.push(
+                    body = body.push(
                         iced::widget::horizontal_rule(1)
                             .style(crate::theme::hairline_rule_style(p)),
                     );
                 }
-                panel = panel.push(
+                body = body.push(
                     iced::widget::container(
                         iced::widget::text("LATTICE WORKFLOW VERDICTS")
                             .font(crate::views::FONT_MONO_BOLD)
@@ -572,14 +610,15 @@ impl crate::shell::CockpitApp {
                 );
                 for (idx, run) in runs.iter().enumerate() {
                     if idx > 0 {
-                        panel = panel.push(
+                        body = body.push(
                             iced::widget::horizontal_rule(1)
                                 .style(crate::theme::hairline_rule_style(p)),
                         );
                     }
-                    panel = panel.push(render_lattice_run_row(p, run));
+                    body = body.push(render_lattice_run_row(p, run));
                 }
             }
+            panel = panel.push(scrollable_mission_body(p, body));
         }
 
         iced::widget::container(panel)

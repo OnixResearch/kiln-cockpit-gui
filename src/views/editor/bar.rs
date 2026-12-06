@@ -47,6 +47,35 @@ pub(super) fn build_controls_panel<'a>(
         .into()
 }
 
+pub(super) fn build_preset_buttons<'a>(
+    ed: &'a crate::blueprint::GraphEditorState,
+    p: crate::theme::KilnPalette,
+) -> Vec<iced::Element<'a, crate::shell::Message>> {
+    let mut items: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(4);
+    items.push(
+        iced::widget::text("PRESETS")
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(10)
+            .color(p.muted_foreground)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into(),
+    );
+    for preset in crate::blueprint::LatticePreset::ALL {
+        let is_active = ed.domain == crate::blueprint::EditorDomain::Lattice
+            && ed.workflow_name == preset.workflow_id();
+        items.push(
+            iced::widget::button(mono_label(preset.button_label(), true))
+                .style(crate::theme::action_button_style(p, is_active))
+                .padding([5, 8])
+                .on_press(crate::shell::Message::EditorLoadCairnProject(
+                    preset.loader_key().to_owned(),
+                ))
+                .into(),
+        );
+    }
+    items
+}
+
 fn mono_label<'a>(label: impl Into<String>, is_bold: bool) -> iced::widget::Text<'a> {
     iced::widget::text(label.into())
         .font(if is_bold {
