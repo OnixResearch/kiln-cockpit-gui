@@ -8,13 +8,46 @@ pub(crate) struct HeaderPanelSpec<'a> {
     pub(crate) actor: Option<String>,
 }
 
+/// Returns `true` when the merge train is not paused/bisecting, has no active batch or
+/// queued PRs, and has an empty/`pending` target base SHA.
+#[must_use]
+pub(crate) fn is_merge_train_idle(mt: &crate::core::MergeTrainStatusView) -> bool {
+    let base_pending = mt
+        .target_base_sha
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("pending"));
+    !mt.paused
+        && mt.bisect.is_none()
+        && !mt.active_batch_is_bisect
+        && mt.active_batch.is_none()
+        && mt.active_batch_id.is_none()
+        && mt.queue.is_empty()
+        && base_pending
+}
+
+/// Count `(passed, total)` recent Lattice gate runs from `fleet_pulse.lattice_runs`.
+#[must_use]
+pub(crate) fn summarize_lattice_verdicts(
+    pulse: Option<&crate::core::FleetPulseSnapshot>,
+) -> (usize, usize) {
+    let Some(runs) = pulse.map(|fp| fp.lattice_runs.as_slice()) else {
+        return (0, 0);
+    };
+    let passed = runs
+        .iter()
+        .filter(|r| r.verdict_tone() == crate::core::SignalTone::Success)
+        .count();
+    (passed, runs.len())
+}
+
 pub(crate) fn build_header_panel<'a>(
     app: &'a crate::shell::CockpitApp,
     p: crate::theme::KilnPalette,
     spec: &HeaderPanelSpec<'a>,
 ) -> iced::Element<'a, crate::shell::Message> {
     let mt = spec.mt;
-    let top_row = build_status_row(p, mt, spec.can_mutate, spec.max_fifo_skips);
+    let top_row = build_status_row(app, p, mt, spec.can_mutate, spec.max_fifo_skips);
     let countdown_line = build_countdown_line(p, mt, spec.batch_wait_ms);
     let action_items = build_action_items(app, p, spec);
 
@@ -50,21 +83,25 @@ pub(crate) fn build_header_panel<'a>(
 }
 
 fn build_status_row<'a>(
+    app: &'a crate::shell::CockpitApp,
     p: crate::theme::KilnPalette,
     mt: &crate::core::MergeTrainStatusView,
     can_mutate: bool,
     max_fifo_skips: u32,
 ) -> iced::Element<'a, crate::shell::Message> {
     let repo_label = mt.repository.as_deref().unwrap_or("unassigned");
-    let base_sha = mt.target_base_sha.as_deref().map_or_else(
-        || "pending".to_owned(),
-        |s| crate::core::abbreviate_id(s, 8),
-    );
+    let is_idle = is_merge_train_idle(mt);
 
     let status_badge = if mt.paused {
         crate::views::signal_badge(p, crate::theme::SignalTone::Warning, "PAUSED".to_owned())
     } else if mt.bisect.is_some() || mt.active_batch_is_bisect {
         crate::views::signal_badge(p, crate::theme::SignalTone::Warning, "BISECT".to_owned())
+    } else if is_idle {
+        crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Success,
+            "IDLE · READY FOR PRs".to_owned(),
+        )
     } else {
         crate::views::signal_badge(p, crate::theme::SignalTone::Success, "ACTIVE".to_owned())
     };
@@ -74,21 +111,55 @@ fn build_status_row<'a>(
         _ => format!("CONFLICT-AWARE · SKIPS<={max_fifo_skips}"),
     };
 
-    let left_items: Vec<iced::Element<'a, crate::shell::Message>> = vec![
+    let mut left_items: Vec<iced::Element<'a, crate::shell::Message>> = vec![
         iced::widget::text(format!("{repo_label} -> {}", mt.target_branch))
             .font(crate::views::FONT_MONO_BOLD)
             .size(13)
             .color(p.foreground)
             .wrapping(iced::widget::text::Wrapping::None)
             .into(),
-        crate::views::signal_badge(
+    ];
+    if !is_idle {
+        let base_sha = mt.target_base_sha.as_deref().map_or_else(
+            || "pending".to_owned(),
+            |s| crate::core::abbreviate_id(s, 8),
+        );
+        left_items.push(crate::views::signal_badge(
             p,
             crate::theme::SignalTone::Queued,
             format!("BASE {base_sha}"),
-        ),
-        status_badge,
-        crate::views::signal_badge(p, crate::theme::SignalTone::Info, policy_label),
-    ];
+        ));
+    }
+    left_items.push(status_badge);
+    left_items.push(crate::views::signal_badge(
+        p,
+        crate::theme::SignalTone::Info,
+        policy_label,
+    ));
+
+    if is_idle {
+        let enrolled_repos = app.snapshot.projects.len();
+        let (lattice_passed, lattice_total) =
+            summarize_lattice_verdicts(app.snapshot.fleet_pulse.as_ref());
+        left_items.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Queued,
+            format!("{enrolled_repos} ENROLLED REPOS"),
+        ));
+        let lattice_tone = if lattice_total == 0 {
+            crate::theme::SignalTone::Queued
+        } else if lattice_passed == lattice_total {
+            crate::theme::SignalTone::Success
+        } else {
+            crate::theme::SignalTone::Warning
+        };
+        let lattice_label = if lattice_total > 0 {
+            format!("{lattice_passed}/{lattice_total} LATTICE GATES PASS")
+        } else {
+            "0 LATTICE GATES".to_owned()
+        };
+        left_items.push(crate::views::signal_badge(p, lattice_tone, lattice_label));
+    }
 
     let mut row = iced::widget::row![
         crate::views::wrap_row(left_items)

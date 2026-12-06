@@ -37,7 +37,11 @@ fn stepper_tones(
         } else {
             crate::theme::SignalTone::Queued
         };
-    let ready = if !change.archived && change.stage.eq_ignore_ascii_case("ready") {
+    let ready = if matches!(
+        super::classify::effective_cairn_stage(change),
+        super::classify::EffectiveCairnStage::Ready
+            | super::classify::EffectiveCairnStage::Completed
+    ) {
         crate::theme::SignalTone::Success
     } else {
         crate::theme::SignalTone::Queued
@@ -105,12 +109,9 @@ fn title_row<'a>(
     p: crate::theme::KilnPalette,
     change: &'a crate::core::CairnChangeSummaryView,
 ) -> iced::Element<'a, crate::shell::Message> {
-    let stage_tone = crate::core::classify_cairn_stage_tone(&change.stage, change.archived);
-    let stage_label = if change.archived {
-        "ARCHIVED".to_owned()
-    } else {
-        change.stage.to_uppercase()
-    };
+    let eff_stage = super::classify::effective_cairn_stage(change);
+    let stage_tone = eff_stage.tone();
+    let stage_label = eff_stage.badge_label().to_owned();
     let mut items: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(4);
     items.push(crate::views::signal_badge(p, stage_tone, stage_label));
     items.push(
@@ -163,13 +164,16 @@ pub(super) fn render_entry<'a>(
         .width(iced::Length::Fill);
 
     if !change.summary.is_empty() {
-        info_col = info_col.push(
-            iced::widget::text(crate::core::abbreviate_id(&change.summary, 140))
-                .font(crate::views::FONT_SANS)
-                .size(12)
-                .color(p.foreground)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-        );
+        let clean_summary = super::classify::sanitize_cairn_summary(&change.summary);
+        if !clean_summary.is_empty() {
+            info_col = info_col.push(
+                iced::widget::text(crate::core::abbreviate_id(&clean_summary, 140))
+                    .font(crate::views::FONT_SANS)
+                    .size(12)
+                    .color(p.foreground)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            );
+        }
     }
 
     let entry_col = iced::widget::column![

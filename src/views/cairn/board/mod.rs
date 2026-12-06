@@ -2,6 +2,7 @@
 
 mod actions;
 mod card;
+mod classify;
 mod controls;
 mod create;
 
@@ -166,10 +167,10 @@ pub(super) fn render_panel(
     p: crate::theme::KilnPalette,
 ) -> iced::Element<'_, crate::shell::Message> {
     let auth = app.caller_auth_context();
-    let counts = crate::core::summarize_cairn_stages(&app.snapshot.cairn_changes);
+    let counts = classify::summarize_effective_cairn_stages(&app.snapshot.cairn_changes);
     let scoped = scope_changes(app, app.cairn_stage_filter);
     let top_repos = crate::core::summarize_cairn_repos(&scoped);
-    let filtered_all = crate::core::filter_cairn_changes(
+    let filtered_all = classify::filter_effective_cairn_changes(
         &app.snapshot.cairn_changes,
         app.cairn_stage_filter,
         app.cairn_repo_filter.as_deref(),

@@ -178,6 +178,7 @@ impl crate::shell::CockpitApp {
                 Some(crate::shell::Message::KeyPressed(key, modifiers))
             }),
             iced::event::listen_with(crate::shell::actions::tactical::keys::captured_hud_key),
+            crate::shell::webnav::browser_route_subscription(),
         ];
         if self.tab == crate::core::CockpitTab::Panes
             && let Some(session) = &self.rio_session

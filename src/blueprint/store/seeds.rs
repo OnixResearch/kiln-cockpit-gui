@@ -1,13 +1,15 @@
 //! Built-in Lattice CI workflow and Cairn lifecycle starter DAG templates.
 
 struct LatticeStarterIds {
-    trigger: rat_nodegraph::model::NodeId,
-    build: rat_nodegraph::model::NodeId,
-    test: rat_nodegraph::model::NodeId,
-    artifact: rat_nodegraph::model::NodeId,
-    gate: rat_nodegraph::model::NodeId,
-    deploy: rat_nodegraph::model::NodeId,
-    hook: rat_nodegraph::model::NodeId,
+    kiln_doctor: rat_nodegraph::model::NodeId,
+    mantle_build: rat_nodegraph::model::NodeId,
+    cas_publish: rat_nodegraph::model::NodeId,
+    microvm_gate: rat_nodegraph::model::NodeId,
+    onixos_bundle: rat_nodegraph::model::NodeId,
+    host_switch: rat_nodegraph::model::NodeId,
+    smoke_gate: rat_nodegraph::model::NodeId,
+    receipt_sign: rat_nodegraph::model::NodeId,
+    swarm_announce: rat_nodegraph::model::NodeId,
 }
 
 struct CairnStarterIds {
@@ -28,59 +30,75 @@ const LATTICE_STARTER_ROWS: [(
     &str,
     &str,
     u64,
-); 7] = [
+); 9] = [
     (
-        "push-candidate",
+        "kiln-doctor",
         super::super::defs::ci::LatticeNodeKind::Trigger,
-        "Merge Candidate",
-        "event: candidate_ready | branch: main",
-        "event-source",
+        "Kiln Doctor",
+        "kiln doctor --json",
+        "preflight",
         60_000,
     ),
     (
-        "nix-build",
+        "mantle-build",
         super::super::defs::ci::LatticeNodeKind::Build,
-        "Nix Build",
-        "nix build path:. --no-link --option builders ''",
-        "nix-local",
+        "Mantle Build",
+        "mantle build --store /mantle/store",
+        "mantle-unit",
         600_000,
     ),
     (
-        "unit-clippy-test",
-        super::super::defs::ci::LatticeNodeKind::Test,
-        "Unit + Clippy Test",
-        "cargo test --offline && cargo clippy --offline --all-targets -- -D warnings",
-        "ci-strict",
-        300_000,
-    ),
-    (
-        "release-bundle",
+        "cas-publish",
         super::super::defs::ci::LatticeNodeKind::Artifact,
-        "Release Bundle",
-        "artifact: result/bin/kiln-cockpit-gui",
-        "nix-store",
+        "CAS Publish",
+        "mantle rust-cache cas-serve --bind :7780",
+        "mantle-cas",
         120_000,
     ),
     (
-        "cairn-gate",
-        super::super::defs::ci::LatticeNodeKind::Gate,
-        "Cairn Gate",
-        "cairn validate --strict --require-tasks",
-        "cairn-policy",
+        "microvm-gate",
+        super::super::defs::ci::LatticeNodeKind::Test,
+        "MicroVM Gate",
+        "kiln microvm-gate --deterministic",
+        "chaoscontrol-kvm",
+        300_000,
+    ),
+    (
+        "onixos-bundle",
+        super::super::defs::ci::LatticeNodeKind::Artifact,
+        "OnixOS Bundle",
+        "kiln ship --bundle kiln.onixos-service-bundle.v1",
+        "onixos-bundle",
         180_000,
     ),
     (
-        "deploy-host",
+        "host-switch",
         super::super::defs::ci::LatticeNodeKind::Deploy,
-        "Deploy Host",
-        "onix-deploy britton-desktop",
+        "Host Switch",
+        "onix-deploy britton-desktop && onix-deploy aspen3",
         "onix-deploy",
         600_000,
     ),
     (
-        "swarm-hook",
+        "smoke-gate",
+        super::super::defs::ci::LatticeNodeKind::Gate,
+        "Smoke Gate",
+        "kiln doctor --json --verify-smoke",
+        "smoke-verify",
+        120_000,
+    ),
+    (
+        "receipt-sign",
+        super::super::defs::ci::LatticeNodeKind::Artifact,
+        "Receipt Sign",
+        "kiln ship --sign-receipt --cas :7780",
+        "aspen-receipt",
+        60_000,
+    ),
+    (
+        "swarm-announce",
         super::super::defs::ci::LatticeNodeKind::Hook,
-        "Swarm Announce Hook",
+        "Swarm Announce",
         "swarm-news post bots.announce",
         "swarm-notify",
         30_000,
@@ -162,12 +180,12 @@ const CAIRN_STARTER_ROWS: [(
 ];
 
 impl super::GraphEditorState {
-    /// Build the default Lattice CI workflow starter DAG with Sugiyama layout.
+    /// Build the default OnixResearch Factory OS (`kiln-ship-mantle`) Lattice starter DAG.
     #[must_use]
     pub fn new_lattice_template() -> Self {
         let mut ed = Self::empty(
             super::super::defs::modes::EditorDomain::Lattice,
-            "kiln-factory-gate",
+            "kiln-ship-mantle",
         );
         let ids = insert_lattice_starter_nodes(&mut ed);
         wire_lattice_starter(&mut ed, &ids);
@@ -178,9 +196,10 @@ impl super::GraphEditorState {
             crate::views::editor::DEFAULT_FIT_HEIGHT,
         );
         ed.sync_interaction();
-        ed.select_node(ids.build, false);
-        ed.last_status =
-            Some("Loaded Lattice starter workflow (7 nodes, Sugiyama layout).".to_owned());
+        ed.select_node(ids.mantle_build, false);
+        ed.last_status = Some(
+            "Loaded kiln-ship-mantle starter workflow (9 nodes, Sugiyama layout).".to_owned(),
+        );
         ed
     }
 
@@ -207,7 +226,17 @@ impl super::GraphEditorState {
 }
 
 fn insert_lattice_starter_nodes(ed: &mut super::GraphEditorState) -> LatticeStarterIds {
-    let ids = LATTICE_STARTER_ROWS.map(|(slug, kind, label, detail, profile, timeout_ms)| {
+    let [
+        kiln_doctor,
+        mantle_build,
+        cas_publish,
+        microvm_gate,
+        onixos_bundle,
+        host_switch,
+        smoke_gate,
+        receipt_sign,
+        swarm_announce,
+    ] = LATTICE_STARTER_ROWS.map(|(slug, kind, label, detail, profile, timeout_ms)| {
         ed.insert_node_raw(super::NodeInsertSpec {
             slug,
             kind: super::super::defs::pkg::EditorNodeKind::Lattice(kind),
@@ -219,24 +248,28 @@ fn insert_lattice_starter_nodes(ed: &mut super::GraphEditorState) -> LatticeStar
         })
     });
     LatticeStarterIds {
-        trigger: ids[0],
-        build: ids[1],
-        test: ids[2],
-        artifact: ids[3],
-        gate: ids[4],
-        deploy: ids[5],
-        hook: ids[6],
+        kiln_doctor,
+        mantle_build,
+        cas_publish,
+        microvm_gate,
+        onixos_bundle,
+        host_switch,
+        smoke_gate,
+        receipt_sign,
+        swarm_announce,
     }
 }
 
 fn wire_lattice_starter(ed: &mut super::GraphEditorState, ids: &LatticeStarterIds) {
-    ed.wire_best_effort(ids.trigger, "fire", ids.build, "trigger");
-    ed.wire_best_effort(ids.build, "artifact", ids.test, "artifact");
-    ed.wire_best_effort(ids.build, "artifact", ids.artifact, "artifact");
-    ed.wire_best_effort(ids.test, "verdict", ids.gate, "verdict");
-    ed.wire_best_effort(ids.artifact, "bundle", ids.gate, "artifact");
-    ed.wire_best_effort(ids.gate, "approved", ids.deploy, "approved");
-    ed.wire_best_effort(ids.deploy, "deployed", ids.hook, "on_event");
+    ed.wire_best_effort(ids.kiln_doctor, "fire", ids.mantle_build, "trigger");
+    ed.wire_best_effort(ids.mantle_build, "artifact", ids.cas_publish, "artifact");
+    ed.wire_best_effort(ids.mantle_build, "artifact", ids.microvm_gate, "artifact");
+    ed.wire_best_effort(ids.cas_publish, "bundle", ids.onixos_bundle, "artifact");
+    ed.wire_best_effort(ids.microvm_gate, "dep", ids.onixos_bundle, "dep");
+    ed.wire_best_effort(ids.onixos_bundle, "bundle", ids.host_switch, "artifact");
+    ed.wire_best_effort(ids.host_switch, "dep", ids.smoke_gate, "dep");
+    ed.wire_best_effort(ids.smoke_gate, "dep", ids.receipt_sign, "dep");
+    ed.wire_best_effort(ids.smoke_gate, "approved", ids.swarm_announce, "approved");
 }
 
 fn insert_cairn_starter_nodes(ed: &mut super::GraphEditorState) -> CairnStarterIds {

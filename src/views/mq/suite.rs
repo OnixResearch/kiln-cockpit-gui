@@ -189,3 +189,53 @@ fn recent_events_order_newest_first_and_canvas_hitboxes_include_bisect_lane() {
     assert!(hits.iter().any(|h| h.pr_number == 399));
     assert!(hits.iter().any(|h| h.pr_number == 400));
 }
+
+#[test]
+fn idle_merge_train_detection_and_lattice_verdict_summary() {
+    let idle = crate::core::MergeTrainStatusView {
+        target_branch: "main".to_owned(),
+        target_base_sha: None,
+        ..crate::core::MergeTrainStatusView::default()
+    };
+    assert!(super::top::banner::is_merge_train_idle(&idle));
+
+    let pending_sha = crate::core::MergeTrainStatusView {
+        target_base_sha: Some("pending".to_owned()),
+        ..idle.clone()
+    };
+    assert!(super::top::banner::is_merge_train_idle(&pending_sha));
+
+    let non_idle_sha = crate::core::MergeTrainStatusView {
+        target_base_sha: Some("deadbeef".to_owned()),
+        ..idle.clone()
+    };
+    assert!(!super::top::banner::is_merge_train_idle(&non_idle_sha));
+
+    let paused = crate::core::MergeTrainStatusView {
+        paused: true,
+        ..idle
+    };
+    assert!(!super::top::banner::is_merge_train_idle(&paused));
+
+    let pulse = crate::core::FleetPulseSnapshot {
+        lattice_runs: vec![
+            crate::core::LatticeRunSummary {
+                workflow: "workflows/kiln-ship-mantle.ncl".to_owned(),
+                verdict: "PASS".to_owned(),
+                nodes_passed: 9,
+                nodes_total: 9,
+                ..crate::core::LatticeRunSummary::default()
+            },
+            crate::core::LatticeRunSummary {
+                workflow: "workflows/kiln-coevolution-gate.ncl".to_owned(),
+                verdict: "FAILED".to_owned(),
+                nodes_passed: 5,
+                nodes_total: 6,
+                ..crate::core::LatticeRunSummary::default()
+            },
+        ],
+        ..crate::core::FleetPulseSnapshot::default()
+    };
+    assert_eq!(super::top::banner::summarize_lattice_verdicts(Some(&pulse)), (1, 2));
+    assert_eq!(super::top::banner::summarize_lattice_verdicts(None), (0, 0));
+}

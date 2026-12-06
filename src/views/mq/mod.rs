@@ -224,6 +224,76 @@ fn build_body_sections<'a>(
     (train_canvas_card, table_card, detail_split)
 }
 
+fn build_idle_fleet_context_panel<'a>(
+    app: &'a crate::shell::CockpitApp,
+    p: crate::theme::KilnPalette,
+) -> iced::Element<'a, crate::shell::Message> {
+    let enrolled_repos = app.snapshot.projects.len();
+    let (lattice_passed, lattice_total) =
+        top::banner::summarize_lattice_verdicts(app.snapshot.fleet_pulse.as_ref());
+    let right_label = format!(
+        "{enrolled_repos} ENROLLED REPOS · {lattice_passed}/{lattice_total} LATTICE GATES"
+    );
+
+    let mut body = iced::widget::column![
+        crate::views::panel_header(p, "IDLE · READY FOR PRs", right_label),
+        iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+    ]
+    .width(iced::Length::Fill);
+
+    let mut content = iced::widget::column![
+        iced::widget::text(format!(
+            "Merge train is idle across {enrolled_repos} enrolled repositories. Recent Lattice gate verdicts:"
+        ))
+        .font(crate::views::FONT_MONO)
+        .size(11)
+        .color(p.muted_foreground)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(6)
+    .width(iced::Length::Fill);
+
+    let runs = app
+        .snapshot
+        .fleet_pulse
+        .as_ref()
+        .map_or(&[][..], |fp| fp.lattice_runs.as_slice());
+    if runs.is_empty() {
+        content = content.push(
+            iced::widget::text("No recent Lattice gate runs recorded in fleet pulse yet.")
+                .font(crate::views::FONT_MONO)
+                .size(11)
+                .color(p.muted_foreground),
+        );
+    } else {
+        for run in runs.iter().take(5) {
+            content = content.push(
+                iced::widget::row![
+                    crate::views::signal_badge(p, run.verdict_tone(), run.verdict.to_uppercase()),
+                    iced::widget::text(run.format_run_line())
+                        .font(crate::views::FONT_MONO)
+                        .size(11)
+                        .color(p.foreground)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+    }
+
+    body = body.push(
+        iced::widget::container(content)
+            .padding([10, 16])
+            .width(iced::Length::Fill),
+    );
+
+    iced::widget::container(body)
+        .width(iced::Length::Fill)
+        .style(crate::theme::framed_panel_style(p))
+        .into()
+}
+
 impl crate::shell::CockpitApp {
     pub(crate) fn view_merge_queue(
         &self,
@@ -260,6 +330,9 @@ impl crate::shell::CockpitApp {
             .width(iced::Length::Fill);
         if self.mq_show_enqueue_form {
             page = page.push(top::drawer::build_enqueue_panel(self, p, mt));
+        }
+        if top::banner::is_merge_train_idle(mt) {
+            page = page.push(build_idle_fleet_context_panel(self, p));
         }
         page.push(kpi_strip)
             .push(train_canvas_card)

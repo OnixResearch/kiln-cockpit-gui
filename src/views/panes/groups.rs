@@ -1,5 +1,125 @@
 //! Grouped Herdr pane rows and linked attempt actions.
 
+/// Normalize a pane/workspace/tab label (`"aspen / 1"` vs `"aspen:1"`) into a canonical
+/// lowercase key for redundancy detection.
+fn normalize_pane_identity(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '/' || ch == ':' {
+            if !prev_sep && !out.is_empty() {
+                out.push(':');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    out
+}
+
+/// Format a non-redundant group header (`britton-desktop  /  aspen:1` instead of
+/// `britton-desktop  /  aspen  /  aspen:1`).
+fn format_pane_group_heading(machine: &str, workspace_id: &str, tab_id: &str) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    let m = machine.trim();
+    if !m.is_empty() {
+        parts.push(m);
+    }
+    let ws = workspace_id.trim();
+    let tab = tab_id.trim();
+    let tab_includes_ws = !ws.is_empty()
+        && !tab.is_empty()
+        && {
+            let norm_ws = normalize_pane_identity(ws);
+            let norm_tab = normalize_pane_identity(tab);
+            norm_tab == norm_ws || norm_tab.starts_with(&format!("{norm_ws}:"))
+        };
+    if !ws.is_empty() && !tab_includes_ws {
+        parts.push(ws);
+    }
+    if !tab.is_empty() {
+        parts.push(tab);
+    }
+    parts.join("  /  ")
+}
+
+/// Choose a single crisp primary header label for a pane row (`aspen:1` or agent name).
+fn select_pane_primary_label(
+    attempt_agent: Option<&str>,
+    tab_id: &str,
+    meta: Option<&crate::core::HerdrPaneMeta>,
+    pane_id: &str,
+) -> String {
+    if let Some(agent) = attempt_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        return agent.to_owned();
+    }
+    let tab = tab_id.trim();
+    if !tab.is_empty() {
+        return tab.to_owned();
+    }
+    meta.and_then(|m| m.name.as_deref().or(m.pane_label.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(pane_id)
+        .to_owned()
+}
+
+/// Strip segments from the formatted Herdr subtitle that merely repeat the pane header
+/// (`aspen / 1`, `aspen:1`, `t11`) so the metadata line stays crisp (`omp  ·  ~/.../aspen`).
+fn deduplicate_pane_subtitle(
+    raw_subtitle: &str,
+    primary_label: &str,
+    workspace_id: &str,
+    tab_id: &str,
+    pane_id: &str,
+    repo: Option<&str>,
+) -> String {
+    let redundant_keys = [
+        normalize_pane_identity(primary_label),
+        normalize_pane_identity(workspace_id),
+        normalize_pane_identity(tab_id),
+        normalize_pane_identity(pane_id),
+    ];
+    let mut kept: Vec<String> = Vec::with_capacity(6);
+    if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        kept.push(r.to_owned());
+    }
+    for seg in raw_subtitle.split('·') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_pane_identity(trimmed);
+        if key.is_empty()
+            || redundant_keys
+                .iter()
+                .any(|rk| !rk.is_empty() && *rk == key)
+            || kept.iter().any(|existing| normalize_pane_identity(existing) == key)
+        {
+            continue;
+        }
+        kept.push(trimmed.to_owned());
+    }
+    kept.join("  ·  ")
+}
+
+const fn pane_action_button_label(is_capturing: bool, is_viewing: bool, is_wasm: bool) -> &'static str {
+    if is_capturing {
+        "OPENING…"
+    } else if is_viewing {
+        "VIEWING"
+    } else if is_wasm {
+        "INSPECT"
+    } else {
+        "OPEN RIO"
+    }
+}
+
 impl crate::shell::CockpitApp {
     pub(super) fn view_pane_group_section<'a>(
         &'a self,
@@ -7,14 +127,8 @@ impl crate::shell::CockpitApp {
         group: &crate::core::HerdrPaneGroup<'a>,
         auth: &crate::core::CallerAuthContext<'_>,
     ) -> iced::Element<'a, crate::shell::Message> {
-        let mut group_path_parts = vec![group.machine.clone()];
-        if !group.workspace_id.is_empty() {
-            group_path_parts.push(group.workspace_id.clone());
-        }
-        if !group.tab_id.is_empty() {
-            group_path_parts.push(group.tab_id.clone());
-        }
-        let group_heading = group_path_parts.join("  /  ");
+        let group_heading =
+            format_pane_group_heading(&group.machine, &group.workspace_id, &group.tab_id);
         let group_count_label = if group.items.len() == 1 {
             "1 PANE".to_owned()
         } else {
@@ -48,7 +162,7 @@ impl crate::shell::CockpitApp {
         for item in &group.items {
             col = col
                 .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
-                .push(self.view_linked_pane_row(p, item, auth));
+                .push(self.view_linked_pane_row(p, group, item, auth));
         }
 
         col.into()
@@ -57,30 +171,45 @@ impl crate::shell::CockpitApp {
     fn view_linked_pane_row<'a>(
         &'a self,
         p: crate::theme::KilnPalette,
+        group: &crate::core::HerdrPaneGroup<'a>,
         item: &crate::core::LinkedPaneItem<'a>,
         auth: &crate::core::CallerAuthContext<'_>,
     ) -> iced::Element<'a, crate::shell::Message> {
         let pane = item.pane;
         let meta = item.meta;
-        let title_items = self.build_linked_pane_title_items(p, item);
-        let subtitle = crate::core::format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
-        let subtitle_text = match item.attempt {
-            Some(attempt) => format!("{}  ·  {subtitle}", attempt.repository),
-            None => subtitle,
-        };
+        let primary_label = select_pane_primary_label(
+            item.attempt.map(|a| a.agent_name.as_str()),
+            &group.tab_id,
+            meta,
+            &pane.pane_id,
+        );
+        let title_items = self.build_linked_pane_title_items(p, item, &primary_label);
+        let raw_subtitle = crate::core::format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
+        let subtitle_text = deduplicate_pane_subtitle(
+            &raw_subtitle,
+            &primary_label,
+            &group.workspace_id,
+            &group.tab_id,
+            &pane.pane_id,
+            item.attempt.map(|a| a.repository.as_str()),
+        );
 
-        let left_col = iced::widget::column![
+        let mut left_col = iced::widget::column![
             crate::views::wrap_row(title_items)
                 .spacing(8.0)
                 .line_spacing(4.0),
-            iced::widget::text(subtitle_text)
-                .font(crate::views::FONT_MONO)
-                .size(11)
-                .color(p.muted_foreground)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
         ]
         .spacing(4)
         .width(iced::Length::Fill);
+        if !subtitle_text.is_empty() {
+            left_col = left_col.push(
+                iced::widget::text(subtitle_text)
+                    .font(crate::views::FONT_MONO)
+                    .size(11)
+                    .color(p.muted_foreground)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            );
+        }
 
         let mut action_row = iced::widget::row![left_col]
             .spacing(8)
@@ -110,13 +239,8 @@ impl crate::shell::CockpitApp {
             .capture_in_flight
             .as_ref()
             .is_some_and(|(m, pid)| m == &pane.machine && pid == &pane.pane_id);
-        let capture_label = if is_capturing {
-            "OPENING…"
-        } else if is_viewing {
-            "VIEWING"
-        } else {
-            "OPEN RIO"
-        };
+        let capture_label =
+            pane_action_button_label(is_capturing, is_viewing, cfg!(target_arch = "wasm32"));
         let is_capture_highlighted = is_viewing || is_capturing;
 
         iced::widget::button(
@@ -138,20 +262,15 @@ impl crate::shell::CockpitApp {
         &'a self,
         p: crate::theme::KilnPalette,
         item: &crate::core::LinkedPaneItem<'a>,
+        primary_label: &str,
     ) -> Vec<iced::Element<'a, crate::shell::Message>> {
         let pane = item.pane;
         let meta = item.meta;
         let (badge_label, badge_tone) = crate::core::format_herdr_status_badge(meta);
-        let primary_label = item
-            .attempt
-            .map(|a| a.agent_name.clone())
-            .or_else(|| meta.and_then(|m| m.name.clone()))
-            .or_else(|| meta.and_then(|m| m.pane_label.clone()))
-            .unwrap_or_else(|| pane.pane_id.clone());
 
         let mut title_items: Vec<iced::Element<'a, crate::shell::Message>> = vec![
             crate::views::signal_badge(p, badge_tone, badge_label),
-            iced::widget::text(primary_label.clone())
+            iced::widget::text(primary_label.to_owned())
                 .font(crate::views::FONT_MONO_BOLD)
                 .size(13)
                 .color(p.foreground)
@@ -161,7 +280,7 @@ impl crate::shell::CockpitApp {
 
         if primary_label != pane.pane_id {
             title_items.push(
-                iced::widget::text(&pane.pane_id)
+                iced::widget::text(format!("· {}", pane.pane_id))
                     .font(crate::views::FONT_MONO)
                     .size(11)
                     .color(p.muted_foreground)
@@ -310,5 +429,56 @@ impl crate::shell::CockpitApp {
             );
         }
         title_items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_pane_group_heading_and_subtitle() {
+        assert_eq!(
+            format_pane_group_heading("britton-desktop", "aspen", "aspen:1"),
+            "britton-desktop  /  aspen:1"
+        );
+        assert_eq!(
+            format_pane_group_heading("aspen3", "fleet", "t11"),
+            "aspen3  /  fleet  /  t11"
+        );
+        assert_eq!(
+            select_pane_primary_label(None, "aspen:1", None, "t11"),
+            "aspen:1"
+        );
+        assert_eq!(
+            deduplicate_pane_subtitle(
+                "aspen / 1  ·  omp  ·  ~/.../OnixResearch/aspen",
+                "aspen:1",
+                "aspen",
+                "aspen:1",
+                "t11",
+                None,
+            ),
+            "omp  ·  ~/.../OnixResearch/aspen"
+        );
+        assert_eq!(
+            deduplicate_pane_subtitle(
+                "aspen:1  ·  omp  ·  ~/.../OnixResearch/aspen",
+                "aspen:1",
+                "aspen",
+                "aspen:1",
+                "t11",
+                Some("onixresearch/aspen"),
+            ),
+            "onixresearch/aspen  ·  omp  ·  ~/.../OnixResearch/aspen"
+        );
+    }
+
+    #[test]
+    fn pane_action_label_uses_inspect_on_wasm_and_open_rio_on_native() {
+        assert_eq!(pane_action_button_label(false, false, true), "INSPECT");
+        assert_eq!(pane_action_button_label(false, false, false), "OPEN RIO");
+        assert_eq!(pane_action_button_label(true, false, true), "OPENING…");
+        assert_eq!(pane_action_button_label(false, true, true), "VIEWING");
     }
 }
