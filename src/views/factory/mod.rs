@@ -11,6 +11,9 @@ mod inspect;
 mod queue;
 mod topbar;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const INBOX_COMPACT_MAX_ITEMS: usize = 2;
 const INBOX_EXPANDED_HEIGHT: f32 = 240.0;
 
@@ -33,6 +36,7 @@ impl crate::shell::CockpitApp {
         }
 
         frame = frame.push(self.render_host_strip(p));
+        frame = frame.push(self.render_host_filter_bar(p));
 
         let grid = iced::widget::container(self.build_responsive_grid(p))
             .padding([6, 8])
@@ -182,6 +186,15 @@ pub(super) fn pane_shell<'a>(
     header: iced::Element<'a, crate::shell::Message>,
     body: iced::Element<'a, crate::shell::Message>,
 ) -> iced::Element<'a, crate::shell::Message> {
+    pane_shell_with_footer(p, header, body, None)
+}
+
+pub(super) fn pane_shell_with_footer<'a>(
+    p: crate::theme::KilnPalette,
+    header: iced::Element<'a, crate::shell::Message>,
+    body: iced::Element<'a, crate::shell::Message>,
+    footer: Option<iced::Element<'a, crate::shell::Message>>,
+) -> iced::Element<'a, crate::shell::Message> {
     let scroller = iced::widget::scrollable(body)
         .direction(iced::widget::scrollable::Direction::Vertical(
             iced::widget::scrollable::Scrollbar::new()
@@ -192,20 +205,26 @@ pub(super) fn pane_shell<'a>(
         .height(iced::Length::Fill)
         .style(crate::theme::scrollable_style(p));
 
-    iced::widget::container(
-        iced::widget::column![
-            header,
-            iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-            scroller,
-        ]
-        .width(iced::Length::Fill)
-        .height(iced::Length::Fill),
-    )
-    .clip(true)
+    let mut content = iced::widget::column![
+        header,
+        iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+        scroller,
+    ]
     .width(iced::Length::Fill)
-    .height(iced::Length::Fill)
-    .style(crate::theme::framed_panel_style(p))
-    .into()
+    .height(iced::Length::Fill);
+
+    if let Some(footer_el) = footer {
+        content = content
+            .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
+            .push(footer_el);
+    }
+
+    iced::widget::container(content)
+        .clip(true)
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .style(crate::theme::framed_panel_style(p))
+        .into()
 }
 
 pub(super) fn pane_shell_shrink<'a>(

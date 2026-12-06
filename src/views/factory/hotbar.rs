@@ -1,5 +1,36 @@
 //! Bottom pitch-black 1-9 docked hotbar using cached O(1) fleet counts.
 
+/// Count live Herdr panes currently classified as `WORKING`.
+#[must_use]
+pub(super) fn working_herdr_pane_count(
+    panes: &[crate::core::PaneRow],
+    pane_meta: &std::collections::BTreeMap<String, crate::core::HerdrPaneMeta>,
+) -> usize {
+    panes
+        .iter()
+        .filter(|pane| {
+            let key = crate::core::pane_meta_key(&pane.machine, &pane.pane_id);
+            let meta = pane_meta.get(&key);
+            let (label, _) = crate::core::classify_herdr_pane_badge(
+                meta.and_then(|m| m.agent_status.as_deref()),
+                meta.is_none_or(|m| m.seen),
+            );
+            label == "WORKING"
+        })
+        .count()
+}
+
+/// Effective live active count matching `shell/layout/strip.rs`:
+/// `max(active_attempts, working_herdr_panes)`.
+#[must_use]
+pub(super) fn live_active_pane_count(
+    active_attempts: usize,
+    panes: &[crate::core::PaneRow],
+    pane_meta: &std::collections::BTreeMap<String, crate::core::HerdrPaneMeta>,
+) -> usize {
+    active_attempts.max(working_herdr_pane_count(panes, pane_meta))
+}
+
 impl crate::shell::CockpitApp {
     pub(super) fn render_deck_hotbar(
         &self,
@@ -123,7 +154,12 @@ impl crate::shell::CockpitApp {
                 crate::core::format_merge_queue_sidebar_badge(self.snapshot.merge_train.as_ref())
             }
             crate::core::CockpitTab::Panes => {
-                format!("{}/{}", sum.active_attempts, sum.live_panes)
+                let live_active = live_active_pane_count(
+                    sum.active_attempts,
+                    &self.snapshot.panes,
+                    &self.snapshot.pane_meta,
+                );
+                format!("{live_active}/{}", sum.live_panes)
             }
             crate::core::CockpitTab::Cairn => format!("{}", sum.cairn_active),
             crate::core::CockpitTab::Editor => {

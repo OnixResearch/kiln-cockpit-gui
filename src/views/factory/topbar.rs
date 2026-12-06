@@ -6,8 +6,13 @@ impl crate::shell::CockpitApp {
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
         let sum = &self.hud.deck_summary;
+        let live_active = super::hotbar::live_active_pane_count(
+            sum.active_attempts,
+            &self.snapshot.panes,
+            &self.snapshot.pane_meta,
+        );
         let is_paused = self.snapshot.dispatch_state.eq_ignore_ascii_case("paused");
-        let is_firing = sum.active_attempts > 0
+        let is_firing = live_active > 0
             || self.snapshot.dispatch_state.eq_ignore_ascii_case("running");
 
         let dispatch_btn = self.render_dispatch_toggle_btn(p, is_paused);
@@ -50,7 +55,12 @@ impl crate::shell::CockpitApp {
                 format!("{}/{}", sum.free_slots, sum.cap_slots),
                 if sum.free_slots > 0 { p.foreground } else { p.warning },
             ),
-            metric_pill(p, "PANES", format!("{}", sum.live_panes), p.info),
+            metric_pill(
+                p,
+                "PANES",
+                format!("{live_active}/{}", sum.live_panes),
+                if live_active > 0 { p.info } else { p.foreground },
+            ),
             metric_pill(p, "CLAIMS", format!("{}", sum.active_claims), p.foreground),
             metric_pill(p, "WORK", format!("{}", sum.total_work), p.foreground),
             metric_pill(
@@ -92,6 +102,73 @@ impl crate::shell::CockpitApp {
 
         iced::widget::container(bar)
             .padding([5, 10])
+            .width(iced::Length::Fill)
+            .style(crate::theme::framed_panel_style(p))
+            .into()
+    }
+
+    pub(super) fn render_host_filter_bar(
+        &self,
+        p: crate::theme::KilnPalette,
+    ) -> iced::Element<'_, crate::shell::Message> {
+        let active_filter = self.filter.trim();
+        let all_active = active_filter.is_empty();
+
+        let mut chips: Vec<iced::Element<'_, crate::shell::Message>> =
+            Vec::with_capacity(self.snapshot.machines.len() + 3);
+
+        chips.push(
+            iced::widget::text("FLEET FILTER")
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(9)
+                .color(p.muted_foreground)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        );
+
+        chips.push(host_filter_chip(
+            p,
+            None,
+            "ALL FLEET",
+            all_active,
+            crate::shell::Message::FilterChanged(String::new()),
+        ));
+
+        for machine in &self.snapshot.machines {
+            let is_active = active_filter.eq_ignore_ascii_case(&machine.name);
+            let dot = super::hosts::host_status_color(p, machine);
+            let next_query = next_host_filter_query(active_filter, &machine.name);
+            chips.push(host_filter_chip(
+                p,
+                Some(dot),
+                &machine.name,
+                is_active,
+                crate::shell::Message::FilterChanged(next_query),
+            ));
+        }
+
+        if !all_active {
+            chips.push(
+                iced::widget::button(
+                    iced::widget::text("CLEAR")
+                        .font(crate::views::FONT_MONO_BOLD)
+                        .size(9)
+                        .color(crate::theme::BRAND_RED)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .style(crate::theme::ghost_button_style(p))
+                .padding([3, 7])
+                .on_press(crate::shell::Message::FilterChanged(String::new()))
+                .into(),
+            );
+        }
+
+        let row = crate::views::wrap_row(chips)
+            .spacing(5.0)
+            .line_spacing(4.0);
+
+        iced::widget::container(row)
+            .padding([4, 10])
             .width(iced::Length::Fill)
             .style(crate::theme::framed_panel_style(p))
             .into()
@@ -172,4 +249,49 @@ fn compact_btn<'a>(
     .padding([3, 7])
     .on_press(msg)
     .into()
+}
+
+/// Computes the next filter string when a host quick-filter chip is clicked:
+/// clicking the already-active host clears the filter; clicking another host selects it.
+#[must_use]
+pub(super) fn next_host_filter_query(current_filter: &str, host: &str) -> String {
+    if current_filter.trim().eq_ignore_ascii_case(host.trim()) {
+        String::new()
+    } else {
+        host.to_owned()
+    }
+}
+
+fn host_filter_chip<'a>(
+    p: crate::theme::KilnPalette,
+    dot_color: Option<iced::Color>,
+    label: &'a str,
+    is_active: bool,
+    msg: crate::shell::Message,
+) -> iced::Element<'a, crate::shell::Message> {
+    let mut inner = iced::widget::row![]
+        .spacing(5)
+        .align_y(iced::Alignment::Center);
+    if let Some(dot) = dot_color {
+        inner = inner.push(crate::theme::status_dot(dot, 6.0));
+    }
+    inner = inner.push(
+        iced::widget::text(label)
+            .font(crate::views::FONT_MONO_BOLD)
+            .size(9)
+            .wrapping(iced::widget::text::Wrapping::None),
+    );
+    iced::widget::button(inner)
+        .padding([3, 8])
+        .style(move |t: &iced::Theme, s: iced::widget::button::Status| {
+            if is_active {
+                let mut style = crate::theme::primary_button_style(p)(t, s);
+                style.border = crate::theme::square_border(crate::theme::BRAND_RED, 1.0);
+                style
+            } else {
+                crate::theme::secondary_button_style(p)(t, s)
+            }
+        })
+        .on_press(msg)
+        .into()
 }
