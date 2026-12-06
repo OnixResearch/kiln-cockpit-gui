@@ -71,6 +71,11 @@ fn phase6_mission_control_host_truth_panels_and_mobile_390x844_pass_invariants()
             tab.as_str()
         );
         assert!(
+            has_substr("4 SESS"),
+            "expected '4 SESS' live host sessions badge on {}",
+            tab.as_str()
+        );
+        assert!(
             has_substr("GPU 42% · VRAM 18/24G"),
             "expected 'GPU 42% · VRAM 18/24G' on {}",
             tab.as_str()
@@ -116,6 +121,18 @@ fn phase6_mission_control_host_truth_panels_and_mobile_390x844_pass_invariants()
             assert!(
                 has_substr("workflows/kiln-coevolution-gate.ncl"),
                 "expected Lattice workflow run readout on Machines"
+            );
+            assert!(
+                has_substr("CAS MESH: 2/2 ONLINE"),
+                "expected CAS MESH pill on Machines Mantle Executor panel"
+            );
+            assert!(
+                has_substr("britton-desktop :7780 OK"),
+                "expected britton-desktop CAS peer chip on Machines Mantle Executor panel"
+            );
+            assert!(
+                has_substr("aspen3 :7780 OK"),
+                "expected aspen3 CAS peer chip on Machines Mantle Executor panel"
             );
         }
 

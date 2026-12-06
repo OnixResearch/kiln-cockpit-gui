@@ -30,6 +30,13 @@ pub(crate) struct MantleTriggerButtonVm {
     pub(crate) enabled: bool,
 }
 
+/// Pure view-model for one Tailscale Mantle CAS `:7780` peer status chip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MantleCasPeerChipVm {
+    pub(crate) label: String,
+    pub(crate) tone: crate::theme::SignalTone,
+}
+
 /// Pure view-model projection for the upgraded `MANTLE EXECUTOR` panel.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MantlePanelViewModel {
@@ -37,6 +44,8 @@ pub(crate) struct MantlePanelViewModel {
     pub(crate) sse_tone: crate::theme::SignalTone,
     pub(crate) reproducibility_badge: String,
     pub(crate) reproducibility_tone: crate::theme::SignalTone,
+    pub(crate) cas_mesh_badge: Option<(String, crate::theme::SignalTone)>,
+    pub(crate) cas_peer_chips: Vec<MantleCasPeerChipVm>,
     pub(crate) recent_builds_line: String,
     pub(crate) cache_diff_line: String,
     pub(crate) provenance_line: String,
@@ -55,6 +64,16 @@ pub(crate) fn project_mantle_panel_view_model(
     let sse_tone = sse_state.signal_tone();
     let reproducibility_badge = format!("REPRO: {}", mantle.reproducibility.badge_label());
     let reproducibility_tone = mantle.reproducibility.signal_tone();
+    let cas_mesh_badge = mantle.cas_mesh_badge();
+    let cas_peer_chips: Vec<MantleCasPeerChipVm> = mantle
+        .cas_peer_health
+        .iter()
+        .take(crate::core::MAX_CAS_PEERS)
+        .map(|peer| MantleCasPeerChipVm {
+            label: peer.format_chip_label(),
+            tone: peer.signal_tone(),
+        })
+        .collect();
     let recent_builds_line = mantle.format_recent_builds_summary();
     let cache_diff_line = match &mantle.last_cache_diff {
         Some(diff) => format!("CACHE DIFF: {}", diff.format_readout()),
@@ -97,6 +116,8 @@ pub(crate) fn project_mantle_panel_view_model(
         sse_tone,
         reproducibility_badge,
         reproducibility_tone,
+        cas_mesh_badge,
+        cas_peer_chips,
         recent_builds_line,
         cache_diff_line,
         provenance_line,
@@ -200,7 +221,7 @@ impl crate::shell::CockpitApp {
             None => "CACHE HIT: -- (0/0)".to_owned(),
         };
 
-        let summary_badges = crate::views::wrap_row(vec![
+        let mut summary_items = vec![
             crate::views::signal_badge(p, status_tone, status_label.to_owned()),
             crate::views::signal_badge(p, vm.sse_tone, vm.sse_badge),
             crate::views::signal_badge(p, rc_tone, rc_label.to_owned()),
@@ -209,6 +230,11 @@ impl crate::shell::CockpitApp {
                 builder_tone,
                 format!("BUILDERS: {online_builders}/{total_builders}"),
             ),
+        ];
+        if let Some((cas_label, cas_tone)) = vm.cas_mesh_badge {
+            summary_items.push(crate::views::signal_badge(p, cas_tone, cas_label));
+        }
+        summary_items.extend([
             crate::views::signal_badge(
                 p,
                 crate::theme::SignalTone::Info,
@@ -216,9 +242,10 @@ impl crate::shell::CockpitApp {
             ),
             crate::views::signal_badge(p, crate::theme::SignalTone::Info, cache_label),
             crate::views::signal_badge(p, vm.reproducibility_tone, vm.reproducibility_badge),
-        ])
-        .spacing(6.0)
-        .line_spacing(4.0);
+        ]);
+        let summary_badges = crate::views::wrap_row(summary_items)
+            .spacing(6.0)
+            .line_spacing(4.0);
 
         let mut body = iced::widget::column![summary_badges].spacing(6);
 
@@ -268,6 +295,19 @@ impl crate::shell::CockpitApp {
                 .collect();
             body = body.push(
                 crate::views::wrap_row(host_badges)
+                    .spacing(6.0)
+                    .line_spacing(4.0),
+            );
+        }
+
+        if !vm.cas_peer_chips.is_empty() {
+            let cas_chips: Vec<iced::Element<'a, crate::shell::Message>> = vm
+                .cas_peer_chips
+                .into_iter()
+                .map(|chip| crate::views::signal_badge(p, chip.tone, chip.label))
+                .collect();
+            body = body.push(
+                crate::views::wrap_row(cas_chips)
                     .spacing(6.0)
                     .line_spacing(4.0),
             );
@@ -528,6 +568,64 @@ mod tests {
         assert_eq!(
             vm_busy.triggers.first().map(|b| b.label.as_str()),
             Some("CANARY RUNNING…")
+        );
+    }
+
+    #[test]
+    fn projects_cas_mesh_badge_and_per_peer_chips() {
+        let snap = crate::core::MantleStatusSnapshot {
+            available: true,
+            doctor_ok: true,
+            cas_peer_health: vec![
+                crate::core::MantleCasPeerHealth {
+                    host: "britton-desktop".to_owned(),
+                    address: "100.110.43.11".to_owned(),
+                    cache_endpoint: "http://100.110.43.11:7780".to_owned(),
+                    reachable: true,
+                    healthy: true,
+                    status_code: Some(200),
+                    error: None,
+                },
+                crate::core::MantleCasPeerHealth {
+                    host: "aspen3".to_owned(),
+                    address: "100.110.43.12".to_owned(),
+                    cache_endpoint: "http://100.110.43.12:7780".to_owned(),
+                    reachable: false,
+                    healthy: false,
+                    status_code: None,
+                    error: Some("connection refused".to_owned()),
+                },
+            ],
+            ..crate::core::MantleStatusSnapshot::default()
+        };
+
+        let vm = project_mantle_panel_view_model(
+            &snap,
+            crate::sse::SseConnectionState::Live {
+                last_heartbeat_ms: 1_000,
+                events_received: 2,
+            },
+            false,
+        );
+        assert_eq!(
+            vm.cas_mesh_badge,
+            Some((
+                "CAS MESH: 1/2 ONLINE".to_owned(),
+                crate::theme::SignalTone::Warning
+            ))
+        );
+        assert_eq!(
+            vm.cas_peer_chips,
+            vec![
+                MantleCasPeerChipVm {
+                    label: "britton-desktop :7780 OK".to_owned(),
+                    tone: crate::theme::SignalTone::Success,
+                },
+                MantleCasPeerChipVm {
+                    label: "aspen3 :7780 DOWN".to_owned(),
+                    tone: crate::theme::SignalTone::Danger,
+                },
+            ]
         );
     }
 }

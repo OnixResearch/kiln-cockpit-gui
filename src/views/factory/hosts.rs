@@ -104,7 +104,7 @@ impl crate::shell::CockpitApp {
                 })
         };
 
-        let mut header_items: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(7);
+        let mut header_items: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(8);
         header_items.push(
             iced::widget::row![
                 crate::theme::status_dot(dot_color, 7.0),
@@ -133,6 +133,13 @@ impl crate::shell::CockpitApp {
                 hp.agents_tone(),
                 hp.format_agents_badge(),
             ));
+            if let Some(sessions_badge) = hp.format_sessions_badge() {
+                header_items.push(crate::views::signal_badge(
+                    p,
+                    crate::theme::SignalTone::Info,
+                    sessions_badge,
+                ));
+            }
             header_items.push(
                 iced::widget::text(format!("{} · {panes_on_host}P", hp.format_vms_badge()))
                     .font(crate::views::FONT_MONO)

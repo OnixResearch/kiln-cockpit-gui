@@ -207,6 +207,16 @@ impl HostPulseSummary {
         }
     }
 
+    /// Formats live host session count (`10 SESS`, `1 SESS`), returning `None` when zero.
+    #[must_use]
+    pub fn format_sessions_badge(&self) -> Option<String> {
+        if self.sessions == 0 {
+            None
+        } else {
+            Some(format!("{} SESS", self.sessions))
+        }
+    }
+
     /// Formats GPU utilization and VRAM GiB usage (`GPU 42% · VRAM 18/24G`) when reported.
     #[must_use]
     pub fn format_gpu_vram_readout(&self) -> Option<String> {
@@ -578,6 +588,7 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert_eq!(host.format_agents_badge(), "6 ACTIVE AGENTS");
+        assert_eq!(host.format_sessions_badge().as_deref(), Some("4 SESS"));
         assert_eq!(
             host.format_gpu_vram_readout().as_deref(),
             Some("GPU 42% · VRAM 18/24G")
@@ -678,6 +689,38 @@ mod tests {
                 .first()
                 .map(LatticeRunSummary::verdict_tone),
             Some(crate::core::SignalTone::Danger)
+        );
+    }
+
+    #[test]
+    fn formats_sessions_badge_for_zero_one_and_many() {
+        let zero = HostPulseSummary::default();
+        assert_eq!(zero.format_sessions_badge(), None);
+
+        let one = HostPulseSummary {
+            sessions: 1,
+            ..HostPulseSummary::default()
+        };
+        assert_eq!(one.format_sessions_badge().as_deref(), Some("1 SESS"));
+
+        let ten = HostPulseSummary {
+            sessions: 10,
+            ..HostPulseSummary::default()
+        };
+        assert_eq!(ten.format_sessions_badge().as_deref(), Some("10 SESS"));
+
+        // Missing `sessions` field on older pulse JSON defaults cleanly to 0 -> None.
+        let legacy = parse_fleet_pulse_json(&serde_json::json!({
+            "schema": "kiln.fleet-pulse.v1",
+            "hosts": [{ "host": "aspen1" }]
+        }))
+        .unwrap_or_default();
+        assert_eq!(
+            legacy
+                .hosts
+                .first()
+                .and_then(HostPulseSummary::format_sessions_badge),
+            None
         );
     }
 }

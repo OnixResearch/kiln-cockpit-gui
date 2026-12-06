@@ -9,6 +9,11 @@ pub const MAX_RECENT_BUILDS: usize = 16;
 /// Maximum changed-input reasons retained in [`MantleCacheDiffSummary::changed_inputs`].
 pub const MAX_DIFF_REASONS: usize = 16;
 
+/// Maximum Tailscale Mantle CAS `:7780` peers retained in [`MantleStatusSnapshot::cas_peer_health`].
+pub const MAX_CAS_PEERS: usize = 32;
+
+const DEFAULT_CAS_PORT: &str = "7780";
+
 /// Maximum recent build outcomes previewed in compact UI readouts.
 const MAX_RECENT_BUILD_PREVIEW: usize = 4;
 
@@ -210,6 +215,79 @@ pub struct MantleBuilderNode {
     pub online: bool,
 }
 
+/// Live reachability and health telemetry for one Tailscale Mantle CAS `:7780` peer.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MantleCasPeerHealth {
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub host: String,
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub address: String,
+    #[serde(default = "crate::core::schema::empty_string")]
+    pub cache_endpoint: String,
+    #[serde(default = "crate::core::schema::bool_false")]
+    pub reachable: bool,
+    #[serde(default = "crate::core::schema::bool_false")]
+    pub healthy: bool,
+    #[serde(default = "crate::core::schema::none_option")]
+    pub status_code: Option<u16>,
+    #[serde(default = "crate::core::schema::none_option")]
+    pub error: Option<String>,
+}
+
+impl MantleCasPeerHealth {
+    /// Returns `true` when this CAS peer is both reachable and healthy.
+    #[must_use]
+    pub const fn is_online(&self) -> bool {
+        self.reachable && self.healthy
+    }
+
+    /// Formats a compact per-peer status chip label (`britton-desktop :7780 OK`, `aspen3 :7780 DOWN`).
+    #[must_use]
+    pub fn format_chip_label(&self) -> String {
+        let host = if self.host.trim().is_empty() {
+            "peer"
+        } else {
+            self.host.trim()
+        };
+        let port = extract_endpoint_port(&self.cache_endpoint);
+        let state = if self.is_online() {
+            "OK"
+        } else if self.reachable {
+            "DEGRADED"
+        } else {
+            "DOWN"
+        };
+        format!("{host} :{port} {state}")
+    }
+
+    /// Semantic signal tone for cockpit CAS peer chip rendering.
+    #[must_use]
+    pub const fn signal_tone(&self) -> crate::core::SignalTone {
+        if self.is_online() {
+            crate::core::SignalTone::Success
+        } else if self.reachable {
+            crate::core::SignalTone::Warning
+        } else {
+            crate::core::SignalTone::Danger
+        }
+    }
+}
+
+fn extract_endpoint_port(endpoint: &str) -> &str {
+    let trimmed = endpoint.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if let Some((_, port)) = authority.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return port;
+    }
+    DEFAULT_CAS_PORT
+}
+
 /// Summary of the most recent Mantle build execution observed by Kiln.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MantleLastBuildSummary {
@@ -268,12 +346,15 @@ pub struct MantleStatusSnapshot {
     pub reproducibility: MantleReproducibilityState,
     #[serde(default = "crate::core::schema::none_option")]
     pub provenance: Option<MantleProvenanceChain>,
+    #[serde(default = "crate::core::schema::empty_vec")]
+    pub cas_peer_health: Vec<MantleCasPeerHealth>,
 }
 
 impl MantleStatusSnapshot {
-    /// Enforces [`MAX_RECENT_BUILDS`] and [`MAX_DIFF_REASONS`] bounds in place.
+    /// Enforces [`MAX_RECENT_BUILDS`], [`MAX_DIFF_REASONS`], and [`MAX_CAS_PEERS`] bounds in place.
     pub fn enforce_bounds(&mut self) {
         self.recent_builds.truncate(MAX_RECENT_BUILDS);
+        self.cas_peer_health.truncate(MAX_CAS_PEERS);
         if let Some(diff) = &mut self.last_cache_diff {
             diff.enforce_bounds();
         }
@@ -307,6 +388,33 @@ impl MantleStatusSnapshot {
     #[must_use]
     pub fn online_builder_count(&self) -> usize {
         self.builder_pool.iter().filter(|node| node.online).count()
+    }
+
+    /// Returns the count of reachable and healthy peers in [`Self::cas_peer_health`].
+    #[must_use]
+    pub fn online_cas_peer_count(&self) -> usize {
+        self.cas_peer_health
+            .iter()
+            .filter(|peer| peer.is_online())
+            .count()
+    }
+
+    /// Formats the concise `CAS MESH: X/Y ONLINE` badge label and signal tone when peers are reported.
+    #[must_use]
+    pub fn cas_mesh_badge(&self) -> Option<(String, crate::core::SignalTone)> {
+        if self.cas_peer_health.is_empty() {
+            return None;
+        }
+        let online = self.online_cas_peer_count();
+        let total = self.cas_peer_health.len();
+        let tone = if online == total {
+            crate::core::SignalTone::Success
+        } else if online > 0 {
+            crate::core::SignalTone::Warning
+        } else {
+            crate::core::SignalTone::Danger
+        };
+        Some((format!("CAS MESH: {online}/{total} ONLINE"), tone))
     }
 
     /// Formats a compact, single-line NASA-1975 status indicator.
@@ -431,6 +539,8 @@ mod tests {
         assert_eq!(snap.last_cache_diff, None);
         assert_eq!(snap.reproducibility, MantleReproducibilityState::None);
         assert_eq!(snap.provenance, None);
+        assert!(snap.cas_peer_health.is_empty());
+        assert_eq!(snap.cas_mesh_badge(), None);
     }
 
     #[test]
@@ -557,5 +667,111 @@ mod tests {
             MantleReproducibilityState::from_wire_str("unexpected"),
             MantleReproducibilityState::None
         );
+    }
+
+    #[test]
+    fn parses_cas_peer_health_enforces_bounds_and_formats_mesh_badges() {
+        let raw = serde_json::json!({
+            "schema": "kiln.mantle-status.v1",
+            "available": true,
+            "doctor_ok": true,
+            "cas_peer_health": [
+                {
+                    "host": "britton-desktop",
+                    "address": "100.110.43.11",
+                    "cache_endpoint": "http://100.110.43.11:7780",
+                    "reachable": true,
+                    "healthy": true,
+                    "status_code": 200,
+                    "store_prefix": "/mantle/store",
+                    "objects_count": 412
+                },
+                {
+                    "host": "aspen3",
+                    "address": "100.110.43.12",
+                    "cache_endpoint": "http://100.110.43.12:7780",
+                    "reachable": false,
+                    "healthy": false,
+                    "error": "connection refused"
+                }
+            ]
+        });
+        let snap = parse_mantle_status_json(&raw).unwrap_or_default();
+        assert_eq!(snap.cas_peer_health.len(), 2);
+        assert_eq!(snap.online_cas_peer_count(), 1);
+        assert_eq!(
+            snap.cas_mesh_badge(),
+            Some((
+                "CAS MESH: 1/2 ONLINE".to_owned(),
+                crate::core::SignalTone::Warning
+            ))
+        );
+        let first = snap.cas_peer_health.first().cloned().unwrap_or_default();
+        assert_eq!(first.format_chip_label(), "britton-desktop :7780 OK");
+        assert_eq!(first.signal_tone(), crate::core::SignalTone::Success);
+        assert_eq!(first.status_code, Some(200));
+
+        let second = snap.cas_peer_health.get(1).cloned().unwrap_or_default();
+        assert_eq!(second.format_chip_label(), "aspen3 :7780 DOWN");
+        assert_eq!(second.signal_tone(), crate::core::SignalTone::Danger);
+        assert_eq!(second.error.as_deref(), Some("connection refused"));
+
+        let degraded = MantleCasPeerHealth {
+            host: "aspen2".to_owned(),
+            cache_endpoint: "http://100.110.43.13:8890/healthz".to_owned(),
+            reachable: true,
+            healthy: false,
+            status_code: Some(503),
+            ..MantleCasPeerHealth::default()
+        };
+        assert_eq!(degraded.format_chip_label(), "aspen2 :8890 DEGRADED");
+        assert_eq!(degraded.signal_tone(), crate::core::SignalTone::Warning);
+
+        let fallback = MantleCasPeerHealth::default();
+        assert_eq!(fallback.format_chip_label(), "peer :7780 DOWN");
+        assert_eq!(fallback.signal_tone(), crate::core::SignalTone::Danger);
+
+        let all_down = MantleStatusSnapshot {
+            cas_peer_health: vec![second],
+            ..MantleStatusSnapshot::default()
+        };
+        assert_eq!(
+            all_down.cas_mesh_badge(),
+            Some((
+                "CAS MESH: 0/1 ONLINE".to_owned(),
+                crate::core::SignalTone::Danger
+            ))
+        );
+
+        let all_up = MantleStatusSnapshot {
+            cas_peer_health: vec![first],
+            ..MantleStatusSnapshot::default()
+        };
+        assert_eq!(
+            all_up.cas_mesh_badge(),
+            Some((
+                "CAS MESH: 1/1 ONLINE".to_owned(),
+                crate::core::SignalTone::Success
+            ))
+        );
+
+        let oversize_peers: Vec<_> = (0..(MAX_CAS_PEERS + 6))
+            .map(|idx| {
+                serde_json::json!({
+                    "host": format!("node-{idx}"),
+                    "address": format!("100.110.43.{idx}"),
+                    "cache_endpoint": format!("http://100.110.43.{idx}:7780"),
+                    "reachable": true,
+                    "healthy": true
+                })
+            })
+            .collect();
+        let bounded = parse_mantle_status_json(&serde_json::json!({
+            "schema": "kiln.mantle-status.v1",
+            "cas_peer_health": oversize_peers
+        }))
+        .unwrap_or_default();
+        assert_eq!(bounded.cas_peer_health.len(), MAX_CAS_PEERS);
+        assert_eq!(bounded.online_cas_peer_count(), MAX_CAS_PEERS);
     }
 }

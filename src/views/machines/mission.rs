@@ -46,13 +46,21 @@ pub(crate) fn render_host_pulse_strip<'a>(
     p: crate::theme::KilnPalette,
     hp: &'a crate::core::HostPulseSummary,
 ) -> iced::Element<'a, crate::shell::Message> {
-    let mut items: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(6);
+    let mut items: Vec<iced::Element<'a, crate::shell::Message>> = Vec::with_capacity(7);
 
     items.push(crate::views::signal_badge(
         p,
         hp.agents_tone(),
         hp.format_agents_badge(),
     ));
+
+    if let Some(sessions_badge) = hp.format_sessions_badge() {
+        items.push(crate::views::signal_badge(
+            p,
+            crate::theme::SignalTone::Info,
+            sessions_badge,
+        ));
+    }
 
     if hp.is_synced() {
         items.push(crate::views::signal_badge(
