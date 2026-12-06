@@ -127,20 +127,20 @@ impl ActiveAgentSummary {
         )
     }
 
-    /// Formats the trailing detail metadata when `host`/`tool` badges are rendered separately.
+    /// Formats the trailing detail metadata when `host`/`tool`/`EXP` badges are rendered separately:
+    /// `[REPO/SCOPE] — purpose · fence #N · M files touched`.
     #[must_use]
     pub fn format_detail_line(&self) -> String {
         let scope = self.format_scope_label();
         let purpose_raw = non_empty_or(&self.purpose, "active claim");
         let purpose = crate::core::abbreviate_id(purpose_raw, PURPOSE_MAX_CHARS);
-        let exp = self.format_expires_label();
         let files_word = if self.touched_count == 1 {
             "file"
         } else {
             "files"
         };
         format!(
-            "[{scope}] — {purpose} · fence #{} · expires in {exp} · {} {files_word} touched",
+            "[{scope}] — {purpose} · fence #{} · {} {files_word} touched",
             self.fence, self.touched_count
         )
     }
@@ -393,15 +393,30 @@ pub struct LatticeRunSummary {
 }
 
 impl LatticeRunSummary {
-    /// Formats a single-line Lattice run readout: `workflow · verdict · X/Y nodes`.
+    /// Formats a compact node-count badge (`6/6 NODES`), returning `None` when `nodes_total == 0`.
+    #[must_use]
+    pub fn format_nodes_badge(&self) -> Option<String> {
+        if self.nodes_total == 0 {
+            None
+        } else {
+            Some(format!("{}/{} NODES", self.nodes_passed, self.nodes_total))
+        }
+    }
+
+    /// Formats a single-line Lattice run readout: `workflow · verdict · X/Y nodes`
+    /// (omitting the node ratio when `nodes_total == 0`).
     #[must_use]
     pub fn format_run_line(&self) -> String {
         let workflow = non_empty_or(&self.workflow, "workflow.ncl");
         let verdict = non_empty_or(&self.verdict, "UNKNOWN").to_uppercase();
-        format!(
-            "{workflow} · {verdict} · {}/{} nodes",
-            self.nodes_passed, self.nodes_total
-        )
+        if self.nodes_total == 0 {
+            format!("{workflow} · {verdict}")
+        } else {
+            format!(
+                "{workflow} · {verdict} · {}/{} nodes",
+                self.nodes_passed, self.nodes_total
+            )
+        }
     }
 
     /// Signal tone for the Lattice run verdict.
@@ -582,6 +597,10 @@ mod tests {
             agent.format_mission_line(),
             "[britton-desktop] [antigravity] [onixresearch/kiln-cockpit-gui src (+2)] — Wire live fleet-pulse Mission Control UI · fence #4162 · expires in 42m · 5 files touched"
         );
+        assert_eq!(
+            agent.format_detail_line(),
+            "[onixresearch/kiln-cockpit-gui src (+2)] — Wire live fleet-pulse Mission Control UI · fence #4162 · 5 files touched"
+        );
 
         let host = snap
             .host_pulse("britton-desktop-primary-workstation")
@@ -618,7 +637,21 @@ mod tests {
             run.format_run_line(),
             "workflows/kiln-coevolution-gate.ncl · PASS · 6/6 nodes"
         );
+        assert_eq!(run.format_nodes_badge().as_deref(), Some("6/6 NODES"));
         assert_eq!(run.verdict_tone(), crate::core::SignalTone::Success);
+
+        let zero_node_run = LatticeRunSummary {
+            workflow: "workflows/kiln-ship-mantle.ncl".to_owned(),
+            verdict: "PASS".to_owned(),
+            nodes_passed: 0,
+            nodes_total: 0,
+            ..LatticeRunSummary::default()
+        };
+        assert_eq!(zero_node_run.format_nodes_badge(), None);
+        assert_eq!(
+            zero_node_run.format_run_line(),
+            "workflows/kiln-ship-mantle.ncl · PASS"
+        );
     }
 
     #[test]

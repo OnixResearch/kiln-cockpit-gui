@@ -101,10 +101,26 @@ fn phase6_mission_control_host_truth_panels_and_mobile_390x844_pass_invariants()
             tab.as_str()
         );
         assert!(
-            has_substr("[britton-desktop] [antigravity]"),
-            "expected live active agent mission line on {}",
+            has_substr("britton-desktop") && has_substr("antigravity"),
+            "expected host & tool badges on active agent row on {}",
             tab.as_str()
         );
+        assert!(
+            has_substr("[onixresearch/kiln-cockpit-gui src] —"),
+            "expected live active agent detail line starting with [scope] on {}",
+            tab.as_str()
+        );
+        assert!(
+            !has_substr("[britton-desktop] [antigravity]"),
+            "active agent row must not duplicate [host] [tool] prefix on {}",
+            tab.as_str()
+        );
+        if tab == crate::core::CockpitTab::Factory {
+            assert!(
+                has_substr("LIVE SWARM FEED (bots.announce)"),
+                "expected LIVE SWARM FEED panel on Factory Command Deck"
+            );
+        }
         if tab == crate::core::CockpitTab::Machines {
             assert!(
                 has_substr("LIVE SWARM FEED (bots.announce)"),

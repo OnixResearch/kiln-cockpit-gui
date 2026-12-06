@@ -1,5 +1,8 @@
 //! Compact horizontal live Host & Slurm Telemetry Strip with 60s CPU/RAM sparklines.
 
+const DESKTOP_HOST_STRIP_COLS: usize = 3;
+const HOST_STRIP_BREAKPOINTS: (f32, f32) = (960.0, 1220.0);
+
 impl crate::shell::CockpitApp {
     pub(super) fn render_host_strip(
         &self,
@@ -7,32 +10,82 @@ impl crate::shell::CockpitApp {
     ) -> iced::Element<'_, crate::shell::Message> {
         let now_ms = crate::client::unix_now_ms();
         let auth = self.caller_auth_context();
-        let mut cards: Vec<iced::Element<'_, crate::shell::Message>> =
+
+        let narrow = self.build_host_strip_grid(p, &auth, now_ms, 1);
+        let medium = self.build_host_strip_grid(p, &auth, now_ms, DESKTOP_HOST_STRIP_COLS);
+        let wide = self.build_host_strip_grid(p, &auth, now_ms, DESKTOP_HOST_STRIP_COLS);
+
+        iced::widget::container(crate::views::width_switch(
+            [narrow, medium, wide],
+            HOST_STRIP_BREAKPOINTS,
+        ))
+        .padding([5, 8])
+        .width(iced::Length::Fill)
+        .style(crate::theme::table_head_style(p))
+        .into()
+    }
+
+    fn build_host_strip_grid<'a>(
+        &'a self,
+        p: crate::theme::KilnPalette,
+        auth: &crate::core::CallerAuthContext<'_>,
+        now_ms: u64,
+        cols: usize,
+    ) -> iced::Element<'a, crate::shell::Message> {
+        let mut cards: Vec<iced::Element<'a, crate::shell::Message>> =
             Vec::with_capacity(self.snapshot.machines.len() + 1);
 
         for machine in &self.snapshot.machines {
-            cards.push(self.render_host_tile(p, machine, &auth, now_ms));
+            cards.push(self.render_host_tile(p, machine, auth, now_ms));
         }
         if let Some(slurm) = &self.snapshot.slurm_status {
             cards.push(render_slurm_tile(p, slurm));
         }
         if cards.is_empty() {
-            cards.push(
-                iced::widget::text("No enrolled hosts yet.")
-                    .font(crate::views::FONT_MONO)
-                    .size(10)
-                    .color(p.muted_foreground)
+            return iced::widget::text("No enrolled hosts yet.")
+                .font(crate::views::FONT_MONO)
+                .size(10)
+                .color(p.muted_foreground)
+                .into();
+        }
+        if cols <= 1 {
+            return iced::widget::Column::with_children(cards)
+                .spacing(4)
+                .width(iced::Length::Fill)
+                .into();
+        }
+
+        let mut rows: Vec<iced::Element<'a, crate::shell::Message>> = Vec::new();
+        let mut current_row: Vec<iced::Element<'a, crate::shell::Message>> =
+            Vec::with_capacity(cols);
+        for card in cards {
+            current_row.push(
+                iced::widget::container(card)
+                    .width(iced::Length::FillPortion(1))
+                    .into(),
+            );
+            if current_row.len() == cols {
+                rows.push(
+                    iced::widget::Row::with_children(std::mem::take(&mut current_row))
+                        .spacing(6)
+                        .width(iced::Length::Fill)
+                        .into(),
+                );
+            }
+        }
+        if !current_row.is_empty() {
+            rows.push(
+                iced::widget::Row::with_children(current_row)
+                    .spacing(6)
+                    .width(iced::Length::Fill)
                     .into(),
             );
         }
 
-        iced::widget::container(
-            crate::views::wrap_row(cards).spacing(6.0).line_spacing(4.0),
-        )
-        .padding([5, 8])
-        .width(iced::Length::Fill)
-        .style(crate::theme::table_head_style(p))
-        .into()
+        iced::widget::Column::with_children(rows)
+            .spacing(6)
+            .width(iced::Length::Fill)
+            .into()
     }
 
     fn render_host_tile<'a>(
@@ -163,14 +216,12 @@ impl crate::shell::CockpitApp {
                 .into(),
             );
         }
-        header_items.push(
-            iced::widget::text(drift_label)
-                .font(crate::views::FONT_MONO_BOLD)
-                .size(9)
-                .color(if is_drifted { p.warning } else { p.success })
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        );
+        let drift_tone = if is_drifted {
+            crate::theme::SignalTone::Warning
+        } else {
+            crate::theme::SignalTone::Success
+        };
+        header_items.push(crate::views::signal_badge(p, drift_tone, drift_label));
         header_items.push(
             iced::widget::button(
                 iced::widget::text(if is_paused { "RES" } else { "PAUSE" })
@@ -254,6 +305,7 @@ impl crate::shell::CockpitApp {
 
         iced::widget::container(iced::widget::column![header, sparks].spacing(3))
             .padding([4, 8])
+            .width(iced::Length::Fill)
             .style(move |_t: &iced::Theme| iced::widget::container::Style {
                 text_color: Some(p.foreground),
                 background: Some(iced::Background::Color(p.secondary)),
@@ -315,6 +367,7 @@ fn render_slurm_tile<'a>(
         .spacing(4),
     )
     .padding([4, 8])
+    .width(iced::Length::Fill)
     .style(crate::theme::framed_panel_style(p))
     .into()
 }

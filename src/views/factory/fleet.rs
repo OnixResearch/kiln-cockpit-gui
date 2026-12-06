@@ -1,4 +1,9 @@
-//! Center column of the Tactical Command Deck: Live Agents/Panes + Open Claims & Live Feed.
+//! Center column of the Tactical Command Deck: Active Agents, Live Panes, and Live Swarm Feed.
+
+const DECK_ACTIVE_AGENTS_PREVIEW: usize = 3;
+const DECK_PANES_PREVIEW: usize = 3;
+const DECK_SWARM_FEED_PREVIEW: usize = 4;
+const DECK_CLAIMS_FALLBACK_PREVIEW: usize = 4;
 
 struct PaneDisplay<'a> {
     pane: &'a crate::core::PaneRow,
@@ -44,7 +49,8 @@ impl crate::shell::CockpitApp {
             };
             list = list.push(super::empty_label(p, msg));
         } else {
-            for (idx, agent) in agents.into_iter().enumerate() {
+            let total_agents = agents.len();
+            for (idx, agent) in agents.into_iter().take(DECK_ACTIVE_AGENTS_PREVIEW).enumerate() {
                 if idx > 0 {
                     list = list.push(
                         iced::widget::horizontal_rule(1)
@@ -54,6 +60,14 @@ impl crate::shell::CockpitApp {
                 list = list.push(
                     crate::views::machines::mission::render_active_agent_mission_row(p, agent),
                 );
+            }
+            if total_agents > DECK_ACTIVE_AGENTS_PREVIEW {
+                let remaining = total_agents.saturating_sub(DECK_ACTIVE_AGENTS_PREVIEW);
+                list = list.push(render_overflow_footer(
+                    p,
+                    format!("+{remaining} MORE ACTIVE AGENTS ->"),
+                    crate::core::CockpitTab::Machines,
+                ));
             }
         }
         super::pane_shell(p, header, list.into())
@@ -102,10 +116,8 @@ impl crate::shell::CockpitApp {
 
         let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
         let mut shown = 0usize;
+        let mut total_matching = 0usize;
         for (pane, meta) in ranked_panes {
-            if shown >= crate::core::factory::DECK_PANE_LIMIT {
-                break;
-            }
             let label = pane_primary_label(pane, meta);
             let sub = crate::core::format_herdr_pane_subtitle(meta, &pane.command, &pane.title);
             if !self.filter.trim().is_empty()
@@ -113,6 +125,10 @@ impl crate::shell::CockpitApp {
                 && !crate::core::matches_filter(&self.filter, &label)
                 && !crate::core::matches_filter(&self.filter, &sub)
             {
+                continue;
+            }
+            total_matching += 1;
+            if shown >= DECK_PANES_PREVIEW {
                 continue;
             }
             if shown > 0 {
@@ -135,6 +151,13 @@ impl crate::shell::CockpitApp {
 
         if shown == 0 {
             list = list.push(super::empty_label(p, "No active agent panes match the filter."));
+        } else if total_matching > DECK_PANES_PREVIEW {
+            let remaining = total_matching.saturating_sub(DECK_PANES_PREVIEW);
+            list = list.push(render_overflow_footer(
+                p,
+                format!("+{remaining} MORE PANES ->"),
+                crate::core::CockpitTab::Panes,
+            ));
         }
         super::pane_shell(p, header, list.into())
     }
@@ -145,32 +168,85 @@ impl crate::shell::CockpitApp {
     ) -> iced::Element<'_, crate::shell::Message> {
         let now_ms = crate::client::unix_now_ms();
         let right = super::nav_link_btn(p, "ALL CLAIMS ->", crate::core::CockpitTab::Claims);
+
+        let swarm_news: Vec<&crate::core::SwarmNewsSummary> = self
+            .snapshot
+            .fleet_pulse
+            .as_ref()
+            .map(|pulse| {
+                pulse
+                    .swarm_news
+                    .iter()
+                    .filter(|news| {
+                        self.filter.trim().is_empty()
+                            || crate::core::matches_filter(&self.filter, &news.group)
+                            || crate::core::matches_filter(&self.filter, &news.subject)
+                            || crate::core::matches_filter(&self.filter, &news.author)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !swarm_news.is_empty() {
+            let total_news = swarm_news.len();
+            let header = super::pane_header(
+                p,
+                "LIVE SWARM FEED (bots.announce)",
+                format!("{total_news}"),
+                right,
+            );
+            let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
+            for (idx, news) in swarm_news.into_iter().take(DECK_SWARM_FEED_PREVIEW).enumerate() {
+                if idx > 0 {
+                    list = list.push(
+                        iced::widget::horizontal_rule(1)
+                            .style(crate::theme::hairline_rule_style(p)),
+                    );
+                }
+                list = list.push(crate::views::machines::mission::render_swarm_news_row(p, news));
+            }
+            if total_news > DECK_SWARM_FEED_PREVIEW {
+                let remaining = total_news.saturating_sub(DECK_SWARM_FEED_PREVIEW);
+                list = list.push(render_overflow_footer(
+                    p,
+                    format!("+{remaining} MORE POSTS ->"),
+                    crate::core::CockpitTab::Machines,
+                ));
+            }
+            return super::pane_shell(p, header, list.into());
+        }
+
+        // Fallback gracefully to open claims + event feed only when `swarm_news` is empty.
+        let matching_claims: Vec<&crate::core::ClaimRow> = self
+            .snapshot
+            .claims
+            .iter()
+            .filter(|claim| {
+                self.filter.trim().is_empty()
+                    || crate::core::matches_filter(&self.filter, &claim.scope)
+                    || crate::core::matches_filter(&self.filter, &claim.holder)
+                    || crate::core::matches_filter(&self.filter, &claim.purpose)
+            })
+            .collect();
+        let total_claims = matching_claims.len();
         let header = super::pane_header(
             p,
-            "OPEN CLAIMS & LIVE FEED",
-            format!("{}", self.snapshot.claims.len()),
+            "LIVE SWARM FEED (bots.announce)",
+            format!("{total_claims} CLAIMS"),
             right,
         );
 
         let mut list = iced::widget::column![].spacing(0).width(iced::Length::Fill);
-        let mut shown = 0usize;
-        for claim in &self.snapshot.claims {
-            if shown >= crate::core::factory::DECK_CLAIM_LIMIT {
-                break;
-            }
-            if !self.filter.trim().is_empty()
-                && !crate::core::matches_filter(&self.filter, &claim.scope)
-                && !crate::core::matches_filter(&self.filter, &claim.holder)
-                && !crate::core::matches_filter(&self.filter, &claim.purpose)
-            {
-                continue;
-            }
-            if shown > 0 {
+        for (idx, claim) in matching_claims
+            .into_iter()
+            .take(DECK_CLAIMS_FALLBACK_PREVIEW)
+            .enumerate()
+        {
+            if idx > 0 {
                 list = list.push(
                     iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
                 );
             }
-            shown += 1;
             let meta = self.snapshot.claim_meta.get(&claim.identity);
             let is_selected = matches!(
                 &self.hud.deck_focus,
@@ -178,78 +254,26 @@ impl crate::shell::CockpitApp {
             );
             list = list.push(render_claim_row(p, claim, meta, now_ms, is_selected));
         }
-
-        if let Some(pulse) = &self.snapshot.fleet_pulse {
-            if !pulse.swarm_news.is_empty() {
-                list = list
-                    .push(
-                        iced::widget::horizontal_rule(1)
-                            .style(crate::theme::hairline_rule_style(p)),
-                    )
-                    .push(
-                        iced::widget::container(
-                            iced::widget::text("LIVE SWARM FEED (bots.announce)")
-                                .font(crate::views::FONT_MONO_BOLD)
-                                .size(9)
-                                .color(p.muted_foreground)
-                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                        )
-                        .padding([4, 10])
-                        .width(iced::Length::Fill)
-                        .style(crate::theme::table_head_style(p)),
-                    );
-                for news in &pulse.swarm_news {
-                    list = list
-                        .push(crate::views::machines::mission::render_swarm_news_row(p, news));
-                }
-            }
-            if !pulse.deploy_receipts.is_empty() || !pulse.lattice_runs.is_empty() {
-                list = list
-                    .push(
-                        iced::widget::horizontal_rule(1)
-                            .style(crate::theme::hairline_rule_style(p)),
-                    )
-                    .push(
-                        iced::widget::container(
-                            iced::widget::text("RECENT DEPLOYS & LATTICE RUNS")
-                                .font(crate::views::FONT_MONO_BOLD)
-                                .size(9)
-                                .color(p.muted_foreground)
-                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                        )
-                        .padding([4, 10])
-                        .width(iced::Length::Fill)
-                        .style(crate::theme::table_head_style(p)),
-                    );
-                for receipt in &pulse.deploy_receipts {
-                    list = list.push(
-                        crate::views::machines::mission::render_deploy_receipt_row(p, receipt),
-                    );
-                }
-                for run in &pulse.lattice_runs {
-                    list = list
-                        .push(crate::views::machines::mission::render_lattice_run_row(p, run));
-                }
-            }
+        if total_claims > DECK_CLAIMS_FALLBACK_PREVIEW {
+            let remaining = total_claims.saturating_sub(DECK_CLAIMS_FALLBACK_PREVIEW);
+            list = list.push(render_overflow_footer(
+                p,
+                format!("+{remaining} MORE CLAIMS ->"),
+                crate::core::CockpitTab::Claims,
+            ));
         }
 
-        let feed = crate::core::factory::build_event_feed(&self.snapshot, &self.hud.audit);
-        if !feed.is_empty() {
-            list = list
-                .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
-                .push(
-                    iced::widget::container(
-                        iced::widget::text("LIVE EVENT & AUDIT FEED")
-                            .font(crate::views::FONT_MONO_BOLD)
-                            .size(9)
-                            .color(p.muted_foreground),
-                    )
-                    .padding([4, 10])
-                    .width(iced::Length::Fill)
-                    .style(crate::theme::table_head_style(p)),
-                );
-            for ev in feed {
-                list = list.push(render_event_row(p, ev));
+        if total_claims == 0 {
+            let feed = crate::core::factory::build_event_feed(&self.snapshot, &self.hud.audit);
+            if feed.is_empty() {
+                list = list.push(super::empty_label(
+                    p,
+                    "No swarm announcements or active claims.",
+                ));
+            } else {
+                for ev in feed {
+                    list = list.push(render_event_row(p, ev));
+                }
             }
         }
         super::pane_shell(p, header, list.into())
@@ -461,6 +485,29 @@ fn render_event_row<'a>(
         .align_y(iced::Alignment::Center),
     )
     .padding([3, 10])
+    .width(iced::Length::Fill)
+    .into()
+}
+
+fn render_overflow_footer<'a>(
+    p: crate::theme::KilnPalette,
+    label: String,
+    tab: crate::core::CockpitTab,
+) -> iced::Element<'a, crate::shell::Message> {
+    iced::widget::column![
+        iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+        iced::widget::button(
+            iced::widget::text(label)
+                .font(crate::views::FONT_MONO_BOLD)
+                .size(9)
+                .color(p.info)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .padding([5, 10])
+        .width(iced::Length::Fill)
+        .style(crate::theme::ghost_button_style(p))
+        .on_press(crate::shell::Message::SelectTab(tab)),
+    ]
     .width(iced::Length::Fill)
     .into()
 }

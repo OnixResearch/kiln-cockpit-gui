@@ -39,11 +39,27 @@ impl crate::shell::CockpitApp {
                         .size(10)
                         .color(p.success),
                 )
-                .padding([10, 10]),
+                .padding([8, 10]),
             );
         }
 
-        super::pane_shell(p, header, list.into())
+        if shown <= super::INBOX_COMPACT_MAX_ITEMS {
+            super::pane_shell_shrink(p, header, list.into())
+        } else {
+            super::pane_shell(p, header, list.into())
+        }
+    }
+
+    pub(super) fn visible_inbox_count(&self) -> usize {
+        crate::core::upgrade::build_inbox_items(&self.snapshot)
+            .into_iter()
+            .filter(|item| {
+                self.filter.trim().is_empty()
+                    || crate::core::matches_filter(&self.filter, &item.title)
+                    || crate::core::matches_filter(&self.filter, &item.detail)
+                    || crate::core::matches_filter(&self.filter, &item.id)
+            })
+            .count()
     }
 
     pub(super) fn render_work_merge_pane(

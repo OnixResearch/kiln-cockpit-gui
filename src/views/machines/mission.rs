@@ -172,7 +172,7 @@ pub(crate) fn render_active_agent_mission_row<'a>(
 
     let mut col = iced::widget::column![
         badges,
-        iced::widget::text(agent.format_mission_line())
+        iced::widget::text(agent.format_detail_line())
             .font(crate::views::FONT_MONO)
             .size(10)
             .color(p.foreground)
@@ -305,13 +305,16 @@ pub(crate) fn render_lattice_run_row<'a>(
         },
         12,
     );
+    let secondary_badge = run.format_nodes_badge().unwrap_or_else(|| {
+        if run.verdict_tone() == crate::core::SignalTone::Info {
+            "RUN".to_owned()
+        } else {
+            "VERDICT".to_owned()
+        }
+    });
     let chips = crate::views::wrap_row(vec![
         crate::views::signal_badge(p, run.verdict_tone(), verdict_short),
-        crate::views::signal_badge(
-            p,
-            crate::theme::SignalTone::Queued,
-            format!("{}/{} NODES", run.nodes_passed, run.nodes_total),
-        ),
+        crate::views::signal_badge(p, crate::theme::SignalTone::Queued, secondary_badge),
     ])
     .spacing(5.0)
     .line_spacing(3.0);

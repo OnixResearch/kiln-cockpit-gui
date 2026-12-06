@@ -11,6 +11,9 @@ mod inspect;
 mod queue;
 mod topbar;
 
+pub(super) const INBOX_COMPACT_MAX_ITEMS: usize = 2;
+const INBOX_EXPANDED_HEIGHT: f32 = 240.0;
+
 impl crate::shell::CockpitApp {
     /// Full-bleed dense multi-pane Command Deck framed by pitch-black 1-9 bar, telemetry ribbon, and host strip.
     pub(crate) fn render_factory_hud(
@@ -54,10 +57,16 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
     ) -> iced::Element<'_, crate::shell::Message> {
+        let inbox_compact = self.visible_inbox_count() <= INBOX_COMPACT_MAX_ITEMS;
+        let narrow_inbox = if inbox_compact {
+            self.render_inbox_pane(p)
+        } else {
+            fixed_pane(self.render_inbox_pane(p), 210.0)
+        };
         let narrow = iced::widget::scrollable(
             iced::widget::column![
                 fixed_pane(self.render_active_agents_pane(p), 250.0),
-                fixed_pane(self.render_inbox_pane(p), 210.0),
+                narrow_inbox,
                 fixed_pane(self.render_action_deck(p), 260.0),
                 fixed_pane(self.render_panes_pane(p), 250.0),
                 fixed_pane(self.render_work_merge_pane(p), 260.0),
@@ -70,11 +79,16 @@ impl crate::shell::CockpitApp {
         .height(iced::Length::Fill)
         .style(crate::theme::scrollable_style(p));
 
+        let medium_inbox = if inbox_compact {
+            self.render_inbox_pane(p)
+        } else {
+            fixed_pane(self.render_inbox_pane(p), 200.0)
+        };
         let medium = iced::widget::row![
             iced::widget::scrollable(
                 iced::widget::column![
                     fixed_pane(self.render_active_agents_pane(p), 240.0),
-                    fixed_pane(self.render_inbox_pane(p), 200.0),
+                    medium_inbox,
                     fixed_pane(self.render_panes_pane(p), 250.0),
                     fixed_pane(self.render_work_merge_pane(p), 270.0),
                 ]
@@ -100,22 +114,30 @@ impl crate::shell::CockpitApp {
         .width(iced::Length::Fill)
         .height(iced::Length::Fill);
 
-        let wide = self.build_wide_grid(p);
+        let wide = self.build_wide_grid(p, inbox_compact);
         crate::views::width_switch([narrow.into(), medium.into(), wide], (960.0, 1220.0)).into()
     }
 
     fn build_wide_grid(
         &self,
         p: crate::theme::KilnPalette,
+        inbox_compact: bool,
     ) -> iced::Element<'_, crate::shell::Message> {
+        let inbox_slot = if inbox_compact {
+            iced::widget::container(self.render_inbox_pane(p))
+                .width(iced::Length::Fill)
+                .height(iced::Length::Shrink)
+        } else {
+            iced::widget::container(self.render_inbox_pane(p))
+                .width(iced::Length::Fill)
+                .height(iced::Length::Fixed(INBOX_EXPANDED_HEIGHT))
+        };
         iced::widget::row![
             iced::widget::column![
-                iced::widget::container(self.render_inbox_pane(p))
-                    .width(iced::Length::Fill)
-                    .height(iced::Length::FillPortion(4)),
+                inbox_slot,
                 iced::widget::container(self.render_work_merge_pane(p))
                     .width(iced::Length::Fill)
-                    .height(iced::Length::FillPortion(6)),
+                    .height(iced::Length::Fill),
             ]
             .spacing(6)
             .width(iced::Length::FillPortion(4))
@@ -182,6 +204,26 @@ pub(super) fn pane_shell<'a>(
     .clip(true)
     .width(iced::Length::Fill)
     .height(iced::Length::Fill)
+    .style(crate::theme::framed_panel_style(p))
+    .into()
+}
+
+pub(super) fn pane_shell_shrink<'a>(
+    p: crate::theme::KilnPalette,
+    header: iced::Element<'a, crate::shell::Message>,
+    body: iced::Element<'a, crate::shell::Message>,
+) -> iced::Element<'a, crate::shell::Message> {
+    iced::widget::container(
+        iced::widget::column![
+            header,
+            iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
+            body,
+        ]
+        .width(iced::Length::Fill)
+        .height(iced::Length::Shrink),
+    )
+    .width(iced::Length::Fill)
+    .height(iced::Length::Shrink)
     .style(crate::theme::framed_panel_style(p))
     .into()
 }

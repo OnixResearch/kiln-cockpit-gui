@@ -17,9 +17,9 @@ impl crate::shell::CockpitApp {
     ) -> iced::Element<'_, crate::shell::Message> {
         iced::widget::column![
             self.view_machine_ledger_panel(p),
+            self.view_mantle_executor_panel(p),
             self.view_active_agents_mission_panel(p),
             self.view_fleet_pulse_feeds_row(p),
-            self.view_mantle_executor_panel(p),
             self.view_live_sdlc_panel(p),
             self.view_slurm_cluster_panel(p),
             self.view_workload_identity_panel(p),
