@@ -40,6 +40,39 @@ fn telemetry_cell<'a>(
     .into()
 }
 
+/// Count live Herdr panes currently classified as `WORKING`.
+#[must_use]
+pub(super) fn working_herdr_pane_count(
+    panes: &[crate::core::PaneRow],
+    pane_meta: &std::collections::BTreeMap<String, crate::core::HerdrPaneMeta>,
+) -> usize {
+    panes
+        .iter()
+        .filter(|pane| {
+            let key = crate::core::pane_meta_key(&pane.machine, &pane.pane_id);
+            let meta = pane_meta.get(&key);
+            let (label, _) = crate::core::classify_herdr_pane_badge(
+                meta.and_then(|m| m.agent_status.as_deref()),
+                meta.is_none_or(|m| m.seen),
+            );
+            label == "WORKING"
+        })
+        .count()
+}
+
+/// Effective live active count for the top `ATTEMPTS` KPI and `07 LIVE PANES` rail badge:
+/// `max(active_attempts, working_herdr_panes)`.
+#[must_use]
+pub(super) fn live_active_pane_count(
+    attempts: &[crate::core::AttemptRow],
+    panes: &[crate::core::PaneRow],
+    pane_meta: &std::collections::BTreeMap<String, crate::core::HerdrPaneMeta>,
+) -> usize {
+    let active_attempts = crate::core::active_attempt_count(attempts);
+    let working_panes = working_herdr_pane_count(panes, pane_meta);
+    active_attempts.max(working_panes)
+}
+
 /// A machine reports a drift state other than in-sync/unknown.
 fn is_drifting(machine: &crate::core::MachineRow) -> bool {
     machine.drift_state.as_deref().is_some_and(|state| {
@@ -101,14 +134,18 @@ impl crate::shell::CockpitApp {
             .iter()
             .any(|item| item.urgency == crate::core::upgrade::InboxUrgency::Critical);
         let blocked_work = self.snapshot.work.iter().filter(|w| w.blocked).count();
-        let active_attempts = crate::core::active_attempt_count(&self.snapshot.attempts);
+        let live_active = live_active_pane_count(
+            &self.snapshot.attempts,
+            &self.snapshot.panes,
+            &self.snapshot.pane_meta,
+        );
         let hosts_color = if avail_hosts > 0 { p.success } else { p.danger };
         let inbox_color = if is_inbox_critical {
             p.danger
         } else {
             p.foreground
         };
-        let attempts_color = if active_attempts > 0 {
+        let attempts_color = if live_active > 0 {
             p.info
         } else {
             p.foreground
@@ -117,7 +154,7 @@ impl crate::shell::CockpitApp {
         let hosts = format!("{avail_hosts}/{}", self.snapshot.machines.len());
         let claims = format!("{}", self.snapshot.claims.len());
         let work = format!("{}", self.snapshot.work.len());
-        let attempts = format!("{active_attempts}/{}", self.snapshot.panes.len());
+        let attempts = format!("{live_active}/{}", self.snapshot.panes.len());
         vec![
             telemetry_cell(p, "HOSTS", hosts, hosts_color, None, compact),
             telemetry_cell(
@@ -230,5 +267,82 @@ impl crate::shell::CockpitApp {
             }
             crate::core::CockpitTab::Egglog => "EGG".to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pane(machine: &str, pane_id: &str) -> crate::core::PaneRow {
+        crate::core::PaneRow {
+            machine: machine.to_owned(),
+            pane_id: pane_id.to_owned(),
+            command: "omp".to_owned(),
+            title: pane_id.to_owned(),
+            ..crate::core::PaneRow::default()
+        }
+    }
+
+    fn sample_meta(machine: &str, pane_id: &str, status: &str) -> crate::core::HerdrPaneMeta {
+        crate::core::HerdrPaneMeta {
+            machine: machine.to_owned(),
+            pane_id: pane_id.to_owned(),
+            agent_status: Some(status.to_owned()),
+            seen: true,
+            ..crate::core::HerdrPaneMeta::default()
+        }
+    }
+
+    #[test]
+    fn live_active_pane_count_takes_max_of_active_attempts_and_working_herdr_panes() {
+        let panes = vec![
+            sample_pane("britton-desktop", "t1"),
+            sample_pane("britton-desktop", "t2"),
+            sample_pane("aspen3", "t3"),
+            sample_pane("aspen3", "t4"),
+            sample_pane("aspen3", "t5"),
+        ];
+        let mut meta = std::collections::BTreeMap::new();
+        for (m, pid, st) in [
+            ("britton-desktop", "t1", "working"),
+            ("britton-desktop", "t2", "running"),
+            ("aspen3", "t3", "done"),
+            ("aspen3", "t4", "working"),
+            ("aspen3", "t5", "idle"),
+        ] {
+            let _ = meta.insert(
+                crate::core::pane_meta_key(m, pid),
+                sample_meta(m, pid, st),
+            );
+        }
+
+        // 0 attempts + 3 WORKING panes -> 3
+        assert_eq!(working_herdr_pane_count(&panes, &meta), 3);
+        assert_eq!(live_active_pane_count(&[], &panes, &meta), 3);
+
+        // 1 active attempt + 3 WORKING panes -> 3
+        let one_active = vec![crate::core::AttemptRow {
+            state: "running".to_owned(),
+            ..crate::core::AttemptRow::default()
+        }];
+        assert_eq!(live_active_pane_count(&one_active, &panes, &meta), 3);
+
+        // 4 active attempts + 3 WORKING panes -> 4
+        let four_active = vec![
+            crate::core::AttemptRow {
+                state: "running".to_owned(),
+                ..crate::core::AttemptRow::default()
+            };
+            4
+        ];
+        assert_eq!(live_active_pane_count(&four_active, &panes, &meta), 4);
+
+        // Terminal attempts do not count
+        let terminal_only = vec![crate::core::AttemptRow {
+            state: "verified".to_owned(),
+            ..crate::core::AttemptRow::default()
+        }];
+        assert_eq!(live_active_pane_count(&terminal_only, &[], &meta), 0);
     }
 }

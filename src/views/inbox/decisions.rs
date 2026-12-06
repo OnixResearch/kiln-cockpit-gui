@@ -82,8 +82,13 @@ fn item_header<'a>(
     if matches!(item.kind, crate::core::upgrade::InboxItemKind::BlockedPane)
         && let Some((machine, pane_id)) = item.id.split_once(':')
     {
+        let label = if cfg!(target_arch = "wasm32") {
+            "INSPECT"
+        } else {
+            "OPEN RIO"
+        };
         cells.push(
-            iced::widget::button(super::mono_label("OPEN RIO".to_owned(), 10))
+            iced::widget::button(super::mono_label(label.to_owned(), 10))
                 .style(crate::theme::primary_button_style(p))
                 .padding([3, 8])
                 .on_press(crate::shell::Message::OpenRioPane(

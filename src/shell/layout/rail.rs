@@ -51,8 +51,12 @@ impl crate::shell::CockpitApp {
         } else {
             NavDensity::Expanded
         };
-        let active_attempts = crate::core::active_attempt_count(&self.snapshot.attempts);
-        let nav = self.render_sidebar_nav(p, mode, active_attempts);
+        let live_active = super::strip::live_active_pane_count(
+            &self.snapshot.attempts,
+            &self.snapshot.panes,
+            &self.snapshot.pane_meta,
+        );
+        let nav = self.render_sidebar_nav(p, mode, live_active);
         let bar_width = if mode == NavDensity::Compact { 2 } else { 4 };
         let nav_scroll = iced::widget::scrollable(nav.width(iced::Length::Fill))
             .direction(iced::widget::scrollable::Direction::Vertical(
@@ -66,7 +70,7 @@ impl crate::shell::CockpitApp {
             .height(iced::Length::Fill);
 
         let body = iced::widget::column![
-            self.render_rail_brand(mode, active_attempts),
+            self.render_rail_brand(mode, live_active),
             iced::widget::horizontal_rule(1).style(crate::theme::sidebar_rule_style()),
             nav_scroll,
             iced::widget::horizontal_rule(1).style(crate::theme::sidebar_rule_style()),
@@ -143,7 +147,7 @@ impl crate::shell::CockpitApp {
         &self,
         p: crate::theme::KilnPalette,
         mode: NavDensity,
-        active_attempts: usize,
+        live_active: usize,
     ) -> iced::widget::Column<'_, crate::shell::Message> {
         let mut nav = iced::widget::column![].spacing(4);
         if mode == NavDensity::Expanded {
@@ -156,8 +160,10 @@ impl crate::shell::CockpitApp {
         }
         for (idx, &tab) in self.modules.enabled_tabs().iter().enumerate() {
             let pip = self.nav_pip(p, tab);
-            let count = self.sidebar_tab_count(tab, active_attempts);
-            nav = nav.push(self.render_sidebar_nav_item(idx, tab, mode, count, pip));
+            let count = self.sidebar_tab_count(tab, live_active);
+            let count_accent = (tab == crate::core::CockpitTab::Panes && live_active > 0)
+                .then_some(crate::theme::KilnPalette::dark().info);
+            nav = nav.push(self.render_sidebar_nav_item(idx, tab, mode, count, count_accent, pip));
         }
         nav
     }
@@ -168,6 +174,7 @@ impl crate::shell::CockpitApp {
         tab: crate::core::CockpitTab,
         mode: NavDensity,
         count: String,
+        count_accent: Option<iced::Color>,
         pip: Option<iced::Color>,
     ) -> iced::Element<'_, crate::shell::Message> {
         let is_active = self.tab == tab;
@@ -177,10 +184,10 @@ impl crate::shell::CockpitApp {
         ))
         .style(move |_theme: &iced::Theme| active_indicator_style(is_active));
         let (content, padding) = match mode {
-            NavDensity::Compact => (compact_item(tab, count, pip, is_active), [6, 2]),
+            NavDensity::Compact => (compact_item(tab, count, count_accent, pip, is_active), [6, 2]),
             NavDensity::Expanded => {
                 let label = crate::core::module_spec(tab).label.to_uppercase();
-                (expanded_item(idx, label, count, pip, is_active), [7, 8])
+                (expanded_item(idx, label, count, count_accent, pip, is_active), [7, 8])
             }
         };
         let item_btn = iced::widget::button(content)
@@ -240,6 +247,7 @@ const fn compact_code(tab: crate::core::CockpitTab) -> &'static str {
 fn compact_item<'a>(
     tab: crate::core::CockpitTab,
     count: String,
+    count_accent: Option<iced::Color>,
     pip: Option<iced::Color>,
     is_active: bool,
 ) -> iced::Element<'a, crate::shell::Message> {
@@ -248,7 +256,8 @@ fn compact_item<'a>(
     } else {
         crate::theme::SIDEBAR_FG
     };
-    let badge = iced::widget::row![nav_label(count, 8, false, nav_ink(is_active))]
+    let count_color = count_accent.unwrap_or_else(|| nav_ink(is_active));
+    let badge = iced::widget::row![nav_label(count, 8, count_accent.is_some(), count_color)]
         .push_maybe(pip.map(|color| crate::theme::status_dot(color, 5.0)))
         .spacing(3)
         .align_y(iced::Alignment::Center);
@@ -267,16 +276,18 @@ fn expanded_item<'a>(
     idx: usize,
     label: String,
     count: String,
+    count_accent: Option<iced::Color>,
     pip: Option<iced::Color>,
     is_active: bool,
 ) -> iced::Element<'a, crate::shell::Message> {
     let color = nav_ink(is_active);
+    let count_color = count_accent.unwrap_or(color);
     iced::widget::row![
         nav_index(idx, is_active),
         nav_label(label, 11, is_active, color).width(iced::Length::Fill),
     ]
     .push_maybe(pip.map(|color| crate::theme::status_dot(color, 6.0)))
-    .push(nav_label(count, 11, false, color))
+    .push(nav_label(count, 11, count_accent.is_some(), count_color))
     .spacing(6)
     .align_y(iced::Alignment::Center)
     .width(iced::Length::Fill)

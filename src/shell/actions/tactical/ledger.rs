@@ -197,7 +197,8 @@ impl crate::shell::CockpitApp {
         }
         let route = self.current_route();
         if self.hud.synced_route.as_ref() != Some(&route) {
-            crate::shell::webnav::sync_browser_route(&route);
+            let push_entry = self.hud.synced_route.is_some();
+            crate::shell::webnav::sync_browser_route_with_mode(&route, push_entry);
             self.hud.synced_route = Some(route);
         }
         let summary = self.a11y_summary();

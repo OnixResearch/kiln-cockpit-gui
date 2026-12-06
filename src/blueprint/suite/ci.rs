@@ -4,8 +4,8 @@
 fn lattice_template_creates_valid_dag_with_sugiyama_layout() {
     let ed = super::super::store::GraphEditorState::new_lattice_template();
     assert_eq!(ed.domain, super::super::defs::modes::EditorDomain::Lattice);
-    assert_eq!(ed.graph().node_count(), 7);
-    assert_eq!(ed.graph().edge_count(), 7);
+    assert_eq!(ed.graph().node_count(), 9);
+    assert_eq!(ed.graph().edge_count(), 9);
     assert!(ed.graph().dag_mode);
 
     let diags = ed.validate();
@@ -14,27 +14,27 @@ fn lattice_template_creates_valid_dag_with_sugiyama_layout() {
         "expected clean starter template, got: {diags:?}"
     );
 
-    let trigger = ed
+    let doctor = ed
         .graph()
         .nodes()
-        .find(|n| n.label == "Merge Candidate")
+        .find(|n| n.label == "Kiln Doctor")
         .map(|n| n.x);
     let build = ed
         .graph()
         .nodes()
-        .find(|n| n.label == "Nix Build")
+        .find(|n| n.label == "Mantle Build")
         .map(|n| n.x);
     let deploy = ed
         .graph()
         .nodes()
-        .find(|n| n.label == "Deploy Host")
+        .find(|n| n.label == "Host Switch")
         .map(|n| n.x);
     let hook = ed
         .graph()
         .nodes()
-        .find(|n| n.label == "Swarm Announce Hook")
+        .find(|n| n.label == "Swarm Announce")
         .map(|n| n.x);
-    assert!(trigger < build);
+    assert!(doctor < build);
     assert!(build < deploy);
     assert!(deploy < hook);
 }
@@ -156,9 +156,9 @@ fn lattice_json_export_reimport_round_trip_and_nickel_preview() -> Result<(), St
     assert!(ncl.contains(
         "let StepKind = [| 'trigger, 'build, 'test, 'gate, 'artifact, 'deploy, 'hook |]"
     ));
-    assert!(ncl.contains("workflow_id = \"kiln-factory-gate\""));
+    assert!(ncl.contains("workflow_id = \"kiln-ship-mantle\""));
     assert!(ncl.contains("kind | StepKind = 'build"));
-    assert!(ncl.contains("depends_on = [\"nix-build\"]"));
+    assert!(ncl.contains("depends_on = [\"mantle-build\"]"));
     Ok(())
 }
 
@@ -210,7 +210,7 @@ fn lattice_diagnostics_flag_missing_command_duplicate_id_and_disconnected_node()
         "   ",
     );
     assert!(
-        ed.update_node_metadata(orphan, "nix-build", "onix-deploy", 0)
+        ed.update_node_metadata(orphan, "mantle-build", "onix-deploy", 0)
             .is_ok()
     );
 
