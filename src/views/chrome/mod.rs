@@ -15,12 +15,6 @@ pub(crate) const PALETTE_KEY_LABEL: &str = "⌘K";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const PALETTE_KEY_LABEL: &str = "CTRL+K";
 
-/// Compact keyboard hint shown in the rail footer.
-#[must_use]
-pub(crate) fn shortcut_hint() -> String {
-    format!("{PALETTE_KEY_LABEL} · / · G+KEY · ?")
-}
-
 /// Flat monospace chip: transparent at rest, hairline-framed list-hover highlight under
 /// the pointer, ink-pressed feedback on click.
 fn chip_style(

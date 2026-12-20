@@ -8,6 +8,7 @@ pub(crate) mod mission;
 mod oidc;
 mod plan;
 mod policy;
+mod rising_tide;
 mod submit;
 
 impl crate::shell::CockpitApp {
@@ -20,6 +21,7 @@ impl crate::shell::CockpitApp {
             self.view_mantle_executor_panel(p),
             self.view_active_agents_mission_panel(p),
             self.view_fleet_pulse_feeds_row(p),
+            self.view_rising_tide_matrix_panel(p),
             self.view_live_sdlc_panel(p),
             self.view_slurm_cluster_panel(p),
             self.view_workload_identity_panel(p),
@@ -59,9 +61,8 @@ impl crate::shell::CockpitApp {
         } else if self.hud.rail_compact {
             rows
         } else {
-            rows.push(Self::view_ledger_columns(p)).push(
-                iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-            )
+            rows.push(Self::view_ledger_columns(p))
+                .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)))
         };
 
         for (index, machine) in visible.into_iter().enumerate() {
@@ -70,13 +71,7 @@ impl crate::shell::CockpitApp {
                     iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
                 );
             }
-            rows = rows.push(self.view_ledger_entry(
-                p,
-                machine,
-                &auth,
-                &unavailable_hosts,
-                now_ms,
-            ));
+            rows = rows.push(self.view_ledger_entry(p, machine, &auth, &unavailable_hosts, now_ms));
         }
 
         iced::widget::container(rows)

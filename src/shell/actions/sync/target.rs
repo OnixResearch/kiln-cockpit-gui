@@ -1,10 +1,7 @@
 //! Endpoint switch state reset and conflict-triggered full reload handlers.
 
 impl crate::shell::CockpitApp {
-    pub(crate) fn on_frame(
-        &mut self,
-        now: web_time::Instant,
-    ) -> iced::Task<crate::shell::Message> {
+    pub(crate) fn on_frame(&mut self, now: web_time::Instant) -> iced::Task<crate::shell::Message> {
         let dt = self
             .last_frame
             .map_or(crate::core::TARGET_FRAME_SECS, |prev| {
@@ -75,6 +72,7 @@ impl crate::shell::CockpitApp {
         self.sse_state = self.sse_state.on_reset();
         self.sse_buffer.clear();
         self.mantle_trigger_inflight = false;
+        self.hud.expanded_rising_tide_repo = None;
         self.loading = true;
         self.snapshot = crate::core::CockpitSnapshot {
             dispatch_state: "connecting".to_owned(),

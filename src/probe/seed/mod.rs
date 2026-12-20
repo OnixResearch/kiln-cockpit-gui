@@ -159,6 +159,7 @@ pub(crate) fn dense_cockpit_snapshot() -> Result<crate::core::CockpitSnapshot, S
             ],
         }),
         fleet_pulse: Some(build_fleet_pulse(now_ms)),
+        rising_tide_matrix: Some(build_rising_tide_matrix(now_ms)?),
         builders_online: 2,
         builders_total: 2,
         last_heartbeat_ms: now_ms,
@@ -172,6 +173,90 @@ pub(crate) fn dense_cockpit_snapshot() -> Result<crate::core::CockpitSnapshot, S
         hc_connections_rv: 14,
         decisions: Vec::new(),
     })
+}
+
+fn build_rising_tide_matrix(now_ms: u64) -> Result<crate::core::RisingTideMatrixSnapshot, String> {
+    let receipt_a = "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let replay_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let world_c = "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut rows = Vec::with_capacity(crate::core::CANONICAL_FLEET_REPOS.len());
+    for repo in crate::core::CANONICAL_FLEET_REPOS {
+        let (unit, cc_vm, x86, aarch64, xhost) = match repo {
+            "OnixOS" => (
+                "verified",
+                "verified",
+                "stale",
+                "not_recorded",
+                "not_recorded",
+            ),
+            "ChaosControl" => (
+                "verified",
+                "verified",
+                "not_recorded",
+                "not_applicable",
+                "not_recorded",
+            ),
+            "Tile" => (
+                "verified",
+                "not_applicable",
+                "not_recorded",
+                "not_recorded",
+                "not_applicable",
+            ),
+            "Onix-Darwin" => (
+                "verified",
+                "not_applicable",
+                "not_applicable",
+                "not_recorded",
+                "not_recorded",
+            ),
+            _ => (
+                "verified",
+                "not_recorded",
+                "not_recorded",
+                "not_recorded",
+                "not_recorded",
+            ),
+        };
+        rows.push(serde_json::json!({
+            "repo": repo,
+            "code_wired": "verified",
+            "unit_verified": unit,
+            "chaoscontrol_vm_verified": cc_vm,
+            "live_x86_64_verified": x86,
+            "live_aarch64_verified": aarch64,
+            "cross_host_verified": xhost,
+            "receipt_refs": [receipt_a],
+            "chaoscontrol_replay_digests": if cc_vm == "verified" {
+                serde_json::json!([replay_b])
+            } else {
+                serde_json::json!([])
+            },
+            "repo_rev": "f970811",
+            "observed_at_ms": now_ms,
+            "stale_reason": if x86 == "stale" {
+                serde_json::Value::String("live x86_64 receipt predates HEAD".to_owned())
+            } else {
+                serde_json::Value::Null
+            },
+            "non_claims": [format!("{repo}-static-or-partial-receipts-do-not-substitute-for-physical-hosts")]
+        }));
+    }
+    let payload = serde_json::json!({
+        "schema": crate::core::ASPEN_RISING_TIDE_MATRIX_SCHEMA_V1,
+        "evidence_schema": crate::core::RISING_TIDE_EVIDENCE_SCHEMA_V1,
+        "world_state_digest": world_c,
+        "observed_at_ms": now_ms,
+        "anti_substitution_rules": [
+            "loopback_unit-cannot-substitute-for-deterministic_chaoscontrol_vm-or-fresh_physical_host",
+            "verify_kvm-false-hosts-must-emit-not-applicable-never-pass"
+        ],
+        "rows": rows,
+        "non_claims": [
+            "not_recorded-cells-require-bound-rising-tide-receipts-matching-their-exact-provenance-class"
+        ]
+    });
+    crate::core::parse_rising_tide_matrix_json(&payload).map_err(|err| err.to_string())
 }
 
 fn build_reconcile_plan() -> crate::core::ReconcilePlanSummary {
@@ -343,8 +428,9 @@ fn build_fleet_pulse(now_ms: u64) -> crate::core::FleetPulseSnapshot {
                 article_num: 2092,
                 group: "bots.announce".to_owned(),
                 author: "antigravity on britton-desktop".to_owned(),
-                subject: "Phase 5 Swarm complete and pushed across kiln, kiln-cockpit-gui, and onix-core"
-                    .to_owned(),
+                subject:
+                    "Phase 5 Swarm complete and pushed across kiln, kiln-cockpit-gui, and onix-core"
+                        .to_owned(),
                 posted_at: "2026-12-05T20:48:16Z".to_owned(),
                 snippet: "Mantle CAS :7780 live + KVM boot gate + Mneme recall".to_owned(),
             },

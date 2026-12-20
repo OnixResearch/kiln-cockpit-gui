@@ -45,9 +45,11 @@ impl crate::shell::CockpitApp {
                         banner.title.clone(),
                         banner.current_rv,
                     ),
-                    Err(crate::client::MutationError::Message(err)) => {
-                        (crate::core::upgrade::AuditOutcome::Failed, err.clone(), None)
-                    }
+                    Err(crate::client::MutationError::Message(err)) => (
+                        crate::core::upgrade::AuditOutcome::Failed,
+                        err.clone(),
+                        None,
+                    ),
                 };
                 Effect::Finished(outcome, detail, rv)
             }
@@ -74,7 +76,8 @@ impl crate::shell::CockpitApp {
                     .record_snapshot(&self.snapshot.machines, self.snapshot.observed_at_ms);
                 self.hud.deck_summary = crate::core::factory::summarize_deck(&self.snapshot);
                 if self.hud.deck_focus.is_none() {
-                    self.hud.deck_focus = crate::core::factory::resolve_default_focus(&self.snapshot);
+                    self.hud.deck_focus =
+                        crate::core::factory::resolve_default_focus(&self.snapshot);
                 }
                 self.flush_awaiting_audit(Some(self.snapshot.head_rv));
                 if let Some(stream) = self.arm_event_stream(self.endpoint_gen) {
@@ -114,6 +117,10 @@ impl crate::shell::CockpitApp {
                 let is_open = s.hud.expanded_host.as_deref() == Some(host.as_str());
                 s.hud.expanded_host = (!is_open).then_some(host);
             }),
+            UiMsg::ToggleExpandRisingTideRepo(repo) => self.set_none(|s| {
+                let is_open = s.hud.expanded_rising_tide_repo.as_deref() == Some(repo.as_str());
+                s.hud.expanded_rising_tide_repo = (!is_open).then_some(repo);
+            }),
             UiMsg::ApplyRoute(route) => self.apply_route(route),
             UiMsg::LogSearchChanged(q) => self.on_log_search(q),
             UiMsg::LogToggleSection(id) => self.on_log_toggle_section(id),
@@ -130,7 +137,9 @@ impl crate::shell::CockpitApp {
                 let export = self.hud.audit.format_export();
                 self.copy_to_clipboard("audit log", export)
             }
-            UiMsg::TogglePaneDiff => self.set_none(|s| s.hud.pane_show_diff = !s.hud.pane_show_diff),
+            UiMsg::TogglePaneDiff => {
+                self.set_none(|s| s.hud.pane_show_diff = !s.hud.pane_show_diff)
+            }
             UiMsg::DeckSelect(focus) => self.on_deck_select(focus),
             UiMsg::DeckClearFocus => self.set_none(|s| s.hud.deck_focus = None),
             UiMsg::DeckSetWorkFilter(mode) => self.set_none(|s| s.hud.deck_work_filter = mode),

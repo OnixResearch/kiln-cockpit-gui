@@ -107,6 +107,8 @@ pub struct CockpitSnapshot {
     pub mantle_status: Option<crate::core::MantleStatusSnapshot>,
     #[serde(default = "crate::core::schema::none_option")]
     pub fleet_pulse: Option<crate::core::FleetPulseSnapshot>,
+    #[serde(default = "crate::core::schema::none_option")]
+    pub rising_tide_matrix: Option<crate::core::RisingTideMatrixSnapshot>,
     #[serde(default = "crate::core::schema::zero_usize")]
     pub builders_online: usize,
     #[serde(default = "crate::core::schema::zero_usize")]

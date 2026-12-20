@@ -34,6 +34,9 @@ pub const SSE_EVENT_FLEET_SUMMARY: &str = "fleet_summary";
 /// SSE event name carrying [`crate::core::FleetPulseSnapshot`] (`kiln.fleet-pulse.v1`).
 pub const SSE_EVENT_FLEET_PULSE: &str = "fleet_pulse";
 
+/// SSE event name carrying [`crate::core::RisingTideMatrixSnapshot`] (`aspen.rising-tide.matrix.v1` or `onixos.fleet-capability-report.v1`).
+pub const SSE_EVENT_RISING_TIDE_MATRIX: &str = crate::core::SSE_EVENT_RISING_TIDE_MATRIX;
+
 /// SSE event name carrying [`CockpitHeartbeatEvent`].
 pub const SSE_EVENT_HEARTBEAT: &str = "heartbeat";
 
@@ -95,6 +98,7 @@ pub struct CockpitHeartbeatEvent {
 pub enum CockpitSseEvent {
     MantleStatus(Box<crate::core::MantleStatusSnapshot>),
     FleetPulse(crate::core::FleetPulseSnapshot),
+    RisingTideMatrix(Box<crate::core::RisingTideMatrixSnapshot>),
     FleetSummary(CockpitFleetSummaryEvent),
     Heartbeat(CockpitHeartbeatEvent),
 }
@@ -249,6 +253,17 @@ pub fn parse_cockpit_sse_frame(raw_frame: &str) -> Result<Option<CockpitSseEvent
             }
             pulse.enforce_bounds();
             Ok(Some(CockpitSseEvent::FleetPulse(pulse)))
+        }
+        SSE_EVENT_RISING_TIDE_MATRIX => {
+            let mut matrix =
+                crate::core::parse_rising_tide_matrix_str(&payload).map_err(|err| {
+                    SseParseError::InvalidJson {
+                        event: SSE_EVENT_RISING_TIDE_MATRIX,
+                        detail: err.to_string(),
+                    }
+                })?;
+            matrix.enforce_bounds();
+            Ok(Some(CockpitSseEvent::RisingTideMatrix(Box::new(matrix))))
         }
         SSE_EVENT_FLEET_SUMMARY => {
             let summary: CockpitFleetSummaryEvent =
@@ -438,7 +453,10 @@ impl SseConnectionState {
             Self::Reconnecting {
                 attempt,
                 backoff_ms,
-            } => format!("SSE: RECONNECTING (#{attempt} · {}s)", backoff_ms.div_ceil(1_000)),
+            } => format!(
+                "SSE: RECONNECTING (#{attempt} · {}s)",
+                backoff_ms.div_ceil(1_000)
+            ),
             Self::Disconnected => "SSE: DISCONNECTED".to_owned(),
         }
     }
@@ -614,6 +632,18 @@ pub fn apply_cockpit_sse_event(
             }
             state_snapshot.fleet_pulse = Some(pulse);
         }
+        CockpitSseEvent::RisingTideMatrix(mut matrix) => {
+            matrix.enforce_bounds();
+            if let Some(observed_at_ms) = matrix.observed_at_ms {
+                if observed_at_ms > state_snapshot.observed_at_ms {
+                    state_snapshot.observed_at_ms = observed_at_ms;
+                }
+                if observed_at_ms > state_snapshot.last_heartbeat_ms {
+                    state_snapshot.last_heartbeat_ms = observed_at_ms;
+                }
+            }
+            state_snapshot.rising_tide_matrix = Some(*matrix);
+        }
         CockpitSseEvent::FleetSummary(summary) => {
             state_snapshot.builders_online = summary.builders_online;
             state_snapshot.builders_total = summary.builders_total;
@@ -677,8 +707,7 @@ mod tests {
         assert_eq!(snap.observed_at_ms, 1_765_000_001_000);
         assert_eq!(snap.last_heartbeat_ms, 1_765_000_001_000);
         assert_eq!(
-            snap.host_pulse("britton-desktop")
-                .map(|h| h.active_agents),
+            snap.host_pulse("britton-desktop").map(|h| h.active_agents),
             Some(6)
         );
 
@@ -1020,5 +1049,65 @@ mod tests {
         );
         assert_eq!(snap.last_heartbeat_ms, 15_000);
         assert!(snap.mantle_status.as_ref().is_some_and(|m| m.is_healthy()));
+    }
+
+    #[test]
+    fn parses_and_applies_rising_tide_matrix_sse_frame_and_fails_closed_on_empty_non_claims()
+    -> Result<(), String> {
+        let valid_json = serde_json::json!({
+            "schema": crate::core::ONIXOS_FLEET_CAPABILITY_REPORT_SCHEMA_V1,
+            "observed_at_ms": 20_000u64,
+            "rows": [{
+                "repo": "OnixOS",
+                "code_wired": "verified",
+                "unit_verified": "verified",
+                "chaoscontrol_vm_verified": "stale",
+                "live_x86_64_verified": "not_recorded",
+                "live_aarch64_verified": "not_applicable",
+                "cross_host_verified": "not_recorded",
+                "non_claims": ["sse-test-row-non-claim"]
+            }],
+            "non_claims": ["sse-test-matrix-non-claim"]
+        });
+        let frame = format!("event: {SSE_EVENT_RISING_TIDE_MATRIX}\ndata: {valid_json}\n");
+        let parsed = parse_cockpit_sse_frame(&frame)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "expected rising_tide_matrix event".to_owned())?;
+        let mut snap = crate::core::CockpitSnapshot::default();
+        apply_cockpit_sse_event(&mut snap, parsed);
+        assert_eq!(snap.observed_at_ms, 20_000);
+        let Some(matrix) = snap.rising_tide_matrix.as_ref() else {
+            return Err("expected rising_tide_matrix on snapshot".to_owned());
+        };
+        assert_eq!(matrix.verified_cells(), 2);
+        assert_eq!(matrix.stale_cells(), 1);
+        assert_eq!(matrix.not_recorded_cells(), 2);
+        assert_eq!(matrix.not_applicable_cells(), 1);
+        assert!(!matrix.promotion_ready());
+
+        let invalid_json = serde_json::json!({
+            "schema": crate::core::ONIXOS_FLEET_CAPABILITY_REPORT_SCHEMA_V1,
+            "rows": [{
+                "repo": "OnixOS",
+                "code_wired": "verified",
+                "unit_verified": "verified",
+                "chaoscontrol_vm_verified": "verified",
+                "live_x86_64_verified": "verified",
+                "live_aarch64_verified": "verified",
+                "cross_host_verified": "verified",
+                "non_claims": ["row-nc"]
+            }],
+            "non_claims": []
+        });
+        let bad_frame = format!("event: {SSE_EVENT_RISING_TIDE_MATRIX}\ndata: {invalid_json}\n");
+        let err = parse_cockpit_sse_frame(&bad_frame);
+        assert!(matches!(
+            err,
+            Err(SseParseError::InvalidJson {
+                event: SSE_EVENT_RISING_TIDE_MATRIX,
+                ..
+            })
+        ));
+        Ok(())
     }
 }

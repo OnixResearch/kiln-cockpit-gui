@@ -181,6 +181,9 @@ fn attach_optional_snapshot_views(
     snap.fleet_pulse = value
         .get("fleet_pulse")
         .and_then(crate::core::parse_fleet_pulse_json);
+    snap.rising_tide_matrix = value
+        .get("rising_tide_matrix")
+        .and_then(|raw| crate::core::parse_rising_tide_matrix_json(raw).ok());
 }
 
 /// Parse a unified `/v1/snapshot` (or `/api/fleet/snapshot`) JSON response via
@@ -222,6 +225,7 @@ pub fn parse_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<crate::core
         workload_identity: None,
         mantle_status: None,
         fleet_pulse: None,
+        rising_tide_matrix: None,
         builders_online: 0,
         builders_total: 0,
         last_heartbeat_ms: 0,

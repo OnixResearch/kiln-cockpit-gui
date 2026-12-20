@@ -8,6 +8,7 @@ mod codec;
 mod data;
 pub mod factory;
 mod logic;
+pub mod rising_tide_matrix;
 mod rules;
 pub(crate) mod schema;
 #[cfg(test)]
@@ -105,8 +106,7 @@ pub use data::{
     MAX_WORK_CANCEL_REASON_BYTES, MAX_WORK_PERMITTED_PATHS, MAX_WORK_PRIORITY,
     MERGE_TRAIN_GREEN_DANGER_MS, MERGE_TRAIN_GREEN_WARN_MS, MIN_SLURM_MEM_MB,
     MachineConditionSummary, MachineRow, MantleBuilderNode, MantleCacheDiffSummary,
-    MantleCasPeerHealth, MantleLastBuildSummary, MantleProvenanceChain,
-    MantleReproducibilityState,
+    MantleCasPeerHealth, MantleLastBuildSummary, MantleProvenanceChain, MantleReproducibilityState,
     MantleStatusSnapshot, MergeQueueFilter, MergeQueueRowKind, MergeQueueUnifiedRow,
     MergeTrainActiveBatchView, MergeTrainAllowlistRuleView, MergeTrainBisectPhaseView,
     MergeTrainBisectView, MergeTrainConflictLocationView, MergeTrainEnqueueForm,
@@ -118,8 +118,8 @@ pub use data::{
     SAMPLE_EGGLOG_MERGE, SAMPLE_EGGLOG_WORKFLOW, SLURM_CAIRN_DAG_AGENTS,
     SLURM_CAIRN_DAG_PARTITIONS, SlurmCairnDagForm, SlurmSubmitForm, SwarmNewsSummary,
     TARGET_FRAME_SECS, VALID_FINALIZER_KEYS, VerifiedEgglogRemoteProof, WORK_PAGE_SIZE,
-    WatchEventFrame, WatchPollBatch, WorkAdmitForm, WorkFilterQuery, WorkItemMeta,
-    WorkQueueCounts, WorkQueueSummary, WorkSortMode, WorkStatusFilter, WorkloadIdentityView,
+    WatchEventFrame, WatchPollBatch, WorkAdmitForm, WorkFilterQuery, WorkItemMeta, WorkQueueCounts,
+    WorkQueueSummary, WorkSortMode, WorkStatusFilter, WorkloadIdentityView,
     attempt_effective_state, build_compute_scale_payload, cairn_active_graph,
     cairn_detail_structural_gates_pass, cairn_launch_candidates, cairn_structural_gates_pass,
     check_freshness, claim_renew_minutes_for_scope, compute_provider_label,
@@ -150,14 +150,13 @@ pub use logic::{
     classify_egglog_output, classify_herdr_pane_badge, classify_work_badge, condition_signal_tone,
     filter_and_sort_work, finalizer_clearable_keys, format_condition_badge_label,
     format_endpoint_label, format_herdr_elapsed_age, format_herdr_pane_subtitle,
-    format_herdr_status_badge, format_http_status_error,
-    format_machine_conditions_summary, format_transport_error_message, format_work_secondary_meta,
-    herdr_attention_rank, herdr_status_filter_token, is_attempt_active, is_valid_finalizer_key,
-    machine_matches_filter, map_vt_bytes_to_window_op, matches_filter,
-    normalize_merge_train_dequeue_reason, parse_machines_json, parse_snapshot_json,
-    parse_watch_poll_batch, resolve_actor_label, resolve_egglog_url, resolve_hc_target_address,
-    short_status_kind_tag, summarize_work_queue, validate_merge_train_enqueue_form,
-    validate_work_admit_form,
+    format_herdr_status_badge, format_http_status_error, format_machine_conditions_summary,
+    format_transport_error_message, format_work_secondary_meta, herdr_attention_rank,
+    herdr_status_filter_token, is_attempt_active, is_valid_finalizer_key, machine_matches_filter,
+    map_vt_bytes_to_window_op, matches_filter, normalize_merge_train_dequeue_reason,
+    parse_machines_json, parse_snapshot_json, parse_watch_poll_batch, resolve_actor_label,
+    resolve_egglog_url, resolve_hc_target_address, short_status_kind_tag, summarize_work_queue,
+    validate_merge_train_enqueue_form, validate_work_admit_form,
 };
 #[cfg(test)]
 pub use logic::{
@@ -166,6 +165,15 @@ pub use logic::{
     build_reprioritize_work_typed, build_reset_work_budget_request, build_window_keys_request,
     build_window_send_request, extract_server_error_detail, format_pane_subtitle,
     work_matches_filter,
+};
+pub use rising_tide_matrix::{
+    ASPEN_RISING_TIDE_MATRIX_SCHEMA_V1, CANONICAL_FLEET_REPOS,
+    ONIXOS_FLEET_CAPABILITY_REPORT_SCHEMA_V1, RISING_TIDE_EVIDENCE_SCHEMA_V1,
+    RISING_TIDE_MATRIX_ROUTE, RisingTideCellEvidence, RisingTideCellStatus, RisingTideColumn,
+    RisingTideColumnSchema, RisingTideMatrixError, RisingTideMatrixRow, RisingTideMatrixSnapshot,
+    RisingTideMatrixSource, RisingTideMatrixSummary, SSE_EVENT_RISING_TIDE_MATRIX,
+    abbreviate_digest, compute_matrix_summary, is_valid_blake3_ref, parse_rising_tide_matrix_json,
+    parse_rising_tide_matrix_str,
 };
 pub use rules::{
     CairnPromoteSpec, CairnPromoteValidationSpec, CallerPermissions, ConflictBanner,

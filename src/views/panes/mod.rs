@@ -129,9 +129,8 @@ impl crate::shell::CockpitApp {
         .width(iced::Length::Fill);
 
         if !targets.is_empty() {
-            body = body.push(
-                iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)),
-            );
+            body = body
+                .push(iced::widget::horizontal_rule(1).style(crate::theme::hairline_rule_style(p)));
             body = body.push(
                 iced::widget::text("QUICK INSPECT — TOP ACTIVE PANES")
                     .font(crate::views::FONT_MONO_BOLD)
@@ -383,9 +382,9 @@ mod tests {
         let model = crate::core::build_panes_view_model(&[], &panes, &meta, "");
         let targets = collect_quick_inspect_panes(&model, 2);
         assert_eq!(targets.len(), 2);
-        assert_eq!(targets[0].pane_id, "t2");
-        assert_eq!(targets[0].status_label, "WORKING");
-        assert_eq!(targets[1].pane_id, "t3");
-        assert_eq!(targets[1].status_label, "BLOCKED");
+        assert_eq!(targets.first().map(|t| t.pane_id.as_str()), Some("t2"));
+        assert_eq!(targets.first().map(|t| t.status_label), Some("WORKING"));
+        assert_eq!(targets.get(1).map(|t| t.pane_id.as_str()), Some("t3"));
+        assert_eq!(targets.get(1).map(|t| t.status_label), Some("BLOCKED"));
     }
 }

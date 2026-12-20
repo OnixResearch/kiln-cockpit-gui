@@ -87,14 +87,12 @@ pub fn sync_browser_route(route: &crate::core::upgrade::HashRoute) {
 /// Subscribe to browser `"hashchange"` and `"popstate"` events so external hash edits
 /// (`window.location.hash = "#/claims"`) and Back/Forward buttons switch tabs cleanly.
 #[cfg(target_arch = "wasm32")]
-#[must_use]
 pub fn browser_route_subscription() -> iced::Subscription<crate::shell::Message> {
     iced::Subscription::run(browser_hash_stream)
 }
 
 /// Native builds have no browser location events.
 #[cfg(not(target_arch = "wasm32"))]
-#[must_use]
 pub fn browser_route_subscription() -> iced::Subscription<crate::shell::Message> {
     iced::Subscription::none()
 }
@@ -114,9 +112,9 @@ fn browser_hash_stream() -> impl iced::futures::Stream<Item = crate::shell::Mess
                 return;
             };
             if let Some(route) = resolve_browser_hash_route(&hash) {
-                let _ = tx.try_send(crate::shell::Message::Ui(
-                    crate::shell::UiMsg::ApplyRoute(route),
-                ));
+                let _ = tx.try_send(crate::shell::Message::Ui(crate::shell::UiMsg::ApplyRoute(
+                    route,
+                )));
             }
         });
         let listener: &js_sys::Function = wasm_bindgen::JsCast::unchecked_ref(cb.as_ref());

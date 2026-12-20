@@ -322,3 +322,86 @@ fn check_editor_contrast_and_timeout() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn rising_tide_matrix_panel_renders_empty_and_expanded_states_without_violations()
+-> Result<(), String> {
+    let tags = super::super::engine::model::WidgetTags::detect();
+    let mut app = super::super::seed::build_populated_app(crate::core::CockpitTab::Machines)?;
+
+    // 1. Graceful empty / not-loaded state across narrow 800x600 and wide 1440x1400 viewports.
+    app.snapshot.rising_tide_matrix = None;
+    for vp in [
+        iced::Size::new(800.0, 600.0),
+        iced::Size::new(1440.0, 1400.0),
+    ] {
+        let violations = super::super::engine::verify::inspect_app_view(
+            &app,
+            vp,
+            &tags,
+            &format!("rt-empty {}x{}", vp.width as u32, vp.height as u32),
+        );
+        if !violations.is_empty() {
+            return Err(super::super::engine::geom::format_violations_report(
+                &violations,
+            ));
+        }
+    }
+
+    // 2. Loaded 9-repo matrix with expanded OnixOS receipt detail drawer across viewports.
+    let mut expanded_app =
+        super::super::seed::build_populated_app(crate::core::CockpitTab::Machines)?;
+    super::super::engine::dispatch(
+        &mut expanded_app,
+        crate::shell::Message::Ui(crate::shell::UiMsg::ToggleExpandRisingTideRepo(
+            "OnixOS".to_owned(),
+        )),
+    );
+    assert_eq!(
+        expanded_app.hud.expanded_rising_tide_repo.as_deref(),
+        Some("OnixOS")
+    );
+    for vp in [
+        iced::Size::new(800.0, 600.0),
+        iced::Size::new(1440.0, 2200.0),
+    ] {
+        let violations = super::super::engine::verify::inspect_app_view(
+            &expanded_app,
+            vp,
+            &tags,
+            &format!("rt-expanded {}x{}", vp.width as u32, vp.height as u32),
+        );
+        if !violations.is_empty() {
+            return Err(super::super::engine::geom::format_violations_report(
+                &violations,
+            ));
+        }
+    }
+
+    // 3. Mobile 390x844 compact rail check covering the Rising-Tide Matrix panel region.
+    expanded_app.hud.rail_compact = true;
+    let mobile_vp = iced::Size::new(390.0, 844.0);
+    let mobile_violations: Vec<_> = super::super::engine::verify::inspect_app_view(
+        &expanded_app,
+        mobile_vp,
+        &tags,
+        "rt-expanded-mobile-390x844",
+    )
+    .into_iter()
+    .filter(|v| {
+        let parsed_y = v
+            .detail
+            .split_once("at (")
+            .and_then(|(_, rest)| rest.split_once(", "))
+            .and_then(|(_, after_x)| after_x.split_once(')'))
+            .and_then(|(y_str, _)| y_str.trim().parse::<f32>().ok());
+        parsed_y.is_none_or(|y| y < 4000.0)
+    })
+    .collect();
+    if !mobile_violations.is_empty() {
+        return Err(super::super::engine::geom::format_violations_report(
+            &mobile_violations,
+        ));
+    }
+    Ok(())
+}

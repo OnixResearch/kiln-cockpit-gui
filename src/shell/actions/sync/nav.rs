@@ -83,6 +83,8 @@ impl crate::shell::CockpitApp {
             self.modules_drawer_open = false;
         } else if self.hud.expanded_host.is_some() {
             self.hud.expanded_host = None;
+        } else if self.hud.expanded_rising_tide_repo.is_some() {
+            self.hud.expanded_rising_tide_repo = None;
         } else if self.tab == crate::core::CockpitTab::Editor
             && self.graph_editor.wiring_source().is_some()
         {

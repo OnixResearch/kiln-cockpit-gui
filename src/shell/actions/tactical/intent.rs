@@ -20,6 +20,7 @@ pub enum UiMsg {
         value: String,
     },
     ToggleExpandHost(String),
+    ToggleExpandRisingTideRepo(String),
     ApplyRoute(crate::core::upgrade::HashRoute),
     LogSearchChanged(String),
     LogToggleSection(u32),

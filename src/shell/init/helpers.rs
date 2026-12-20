@@ -45,6 +45,9 @@ impl crate::shell::CockpitApp {
         {
             self.slurm_cairn_dag_form.partition = preferred.to_owned();
         }
+        if snap.rising_tide_matrix.is_none() {
+            snap.rising_tide_matrix = self.snapshot.rising_tide_matrix.clone();
+        }
         self.snapshot = snap;
     }
 
@@ -95,9 +98,7 @@ impl crate::shell::CockpitApp {
         let machines = self.snapshot.machines.clone();
         let ep_gen = self.endpoint_gen;
         crate::shell::entry::async_task(
-            async move {
-                crate::client::fetch_panes_for_connection_fresh(&url, &conn, &machines).await
-            },
+            async move { crate::client::fetch_panes_for_connection_fresh(&url, &conn, &machines).await },
             move |res| crate::shell::Message::HcWindowsLoaded(ep_gen, conn_resp.clone(), res),
         )
     }
